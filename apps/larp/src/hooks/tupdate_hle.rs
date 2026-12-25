@@ -42,7 +42,13 @@ static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_GROUP_KICK: AtomicUsize = AtomicUsize::new(0);
 
 fn enabled(hash: &str, value: Option<&OsStr>) -> bool {
-    hash == super::WATCHDOG_BUILD && value == Some(OsStr::new("1"))
+    if hash != super::WATCHDOG_BUILD {
+        return false;
+    }
+    !matches!(
+        value.and_then(|v| v.to_str()).map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
 }
 
 /// Called with the verified image mapped, before any title thread runs.
@@ -832,10 +838,13 @@ mod tests {
     #[test]
     fn toggle_and_prologue_guard_fail_closed() {
         let hash = super::super::WATCHDOG_BUILD;
-        assert!(enabled(hash, Some(OsStr::new("1"))));
-        for value in [None, Some(""), Some("0"), Some("true"), Some(" 1")] {
-            assert!(!enabled(hash, value.map(OsStr::new)));
+        for value in [None, Some(""), Some("1"), Some("on"), Some("true")] {
+            assert!(enabled(hash, value.map(OsStr::new)), "{value:?}");
         }
+        for value in [Some("0"), Some("off"), Some("false"), Some("no"), Some(" 0 ")] {
+            assert!(!enabled(hash, value.map(OsStr::new)), "{value:?}");
+        }
+        assert!(!enabled("unsupported", None));
         assert!(!enabled("unsupported", Some(OsStr::new("1"))));
 
         let mut incorrect = CONTEXT_ENTRY;

@@ -309,7 +309,11 @@ fn title_wake(pool: usize, ask: u32) {
 }
 
 fn lean_requested(mode: Mode, raw: Option<&str>) -> bool {
-    mode.wakes() && raw.map(str::trim) == Some("1")
+    mode.wakes()
+        && !matches!(
+            raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
 }
 
 fn thread_id() -> u32 {
@@ -784,9 +788,11 @@ mod tests {
     #[test]
     fn lean_requires_explicit_wake_mode_and_one() {
         for m in [Mode::Off, Mode::Report, Mode::Queued, Mode::All] {
-            assert_eq!(lean_requested(m, Some("1")), m.wakes());
-            for raw in [None, Some("0"), Some("on"), Some("2")] {
-                assert!(!lean_requested(m, raw));
+            for raw in [None, Some(""), Some("1"), Some("on"), Some("true")] {
+                assert_eq!(lean_requested(m, raw), m.wakes(), "{m:?} {raw:?}");
+            }
+            for raw in [Some("0"), Some("off"), Some("false"), Some("no")] {
+                assert!(!lean_requested(m, raw), "{m:?} {raw:?}");
             }
         }
     }

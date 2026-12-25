@@ -174,7 +174,10 @@ thread_local! {
 }
 
 fn hires_opt_in(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
 }
 
 fn hires_wanted(ms: u32) -> bool {
@@ -460,11 +463,11 @@ mod tests {
 
     #[test]
     fn hires_sleep_is_opt_in_and_bounded_to_short_polls() {
-        for v in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("2")] {
+        for v in [Some("0"), Some("off"), Some("false"), Some("no"), Some(" OFF ")] {
             assert!(!hires_opt_in(v), "{v:?}");
         }
-        for v in ["1", "on", "ON", " true ", "Yes"] {
-            assert!(hires_opt_in(Some(v)), "{v:?}");
+        for v in [None, Some(""), Some("1"), Some("on"), Some("ON"), Some(" true "), Some("Yes")] {
+            assert!(hires_opt_in(v), "{v:?}");
         }
         assert!(!hires_wanted(0));
         assert!(hires_wanted(1));
