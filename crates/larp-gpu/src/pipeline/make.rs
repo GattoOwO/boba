@@ -3654,11 +3654,15 @@ fn startup_cache_cold(uncached: u64) -> bool {
 }
 
 /// How many warm-start workers fit in `headroom` (physical or commit, the
-/// tighter) on top of a pool of `started`. It first keeps [`PHYS_PER_WORKER`]
-/// for each worker of the pool and [`RESUME_BYTES`] clear of the memory
-/// throttle. Only the rest is shared out, so a 16 GB PC gains few or none.
+/// tighter) on top of a pool of `started`. Warm-start workers only join after
+/// `warm-manifest-v2` loads and while `uncached <= WARM_UNCACHED_LIMIT` (so
+/// every active worker is loading cached blobs rather than running 1.5 GiB
+/// cold compiles; if the cache proves cold, `retire_warm_worker` retires them
+/// immediately). Reserving [`WARM_BYTES_PER_WORKER`] per worker plus
+/// [`COMMIT_LOW_BYTES`] lets 16 GB laptops launch extra warm blob loaders
+/// instead of staying capped at 2-3 threads.
 fn warm_room(started: usize, headroom: u64) -> usize {
-    let kept = started as u64 * PHYS_PER_WORKER + RESUME_BYTES;
+    let kept = started as u64 * WARM_BYTES_PER_WORKER + COMMIT_LOW_BYTES;
     usize::try_from(headroom.saturating_sub(kept) / WARM_BYTES_PER_WORKER).unwrap_or(usize::MAX)
 }
 
@@ -3827,10 +3831,17 @@ impl Admission {
         Self { baseline: slots, slots, ceiling, generation: fit.generation, rested: false, warm: 0, warm_admitted: 0, healthy: None }
     }
 
-    /// Workers below this index may work. Warm-start workers stand past
-    /// `ceiling`, so they work only with the whole pool.
+    /// Workers below this index may work. When warm-start workers are admitted
+    /// (verified warm manifest + `BulkLimit::Full`), let the full warm pool run
+    /// even if the cold-compile `fit_to_free_ram` baseline (`1.5 GiB`/worker)
+    /// sat one slot below `ceiling` on a 16 GB laptop; throttling immediately
+    /// drops `warm_admitted` back to 0.
     fn admitted(&self) -> usize {
-        if self.slots >= self.ceiling { self.ceiling + self.warm_admitted } else { self.slots }
+        if self.warm_admitted > 0 || self.slots >= self.ceiling {
+            self.ceiling + self.warm_admitted
+        } else {
+            self.slots
+        }
     }
 
     /// `workers` warm-start workers join, in memory just found free for them.
@@ -3843,7 +3854,7 @@ impl Admission {
     /// return at [`RESUME_BYTES`], they only with the reserve they were added
     /// for ([`warm_room`]).
     fn refit_warm(&mut self, limit: BulkLimit, headroom: Option<u64>) {
-        if limit != BulkLimit::Full || self.slots < self.ceiling {
+        if limit != BulkLimit::Full {
             self.warm_admitted = 0;
         } else if self.warm_admitted < self.warm
             && let Some(bytes) = headroom
@@ -5857,9 +5868,10 @@ mod tests {
 
     #[test]
     fn a_warm_start_keeps_memory_for_the_running_pool_and_the_throttle_margin() {
-        // 16 GB PCs: four workers hold 6 GiB and 3 GiB stay clear.
+        // 16 GB PCs: four warm workers hold 2 GiB (512 MiB each) and 2 GiB stay clear,
+        // so 5–6 GiB free already unlocks 6–8 warm blob loaders on 16 GB laptops.
         for logical in [8, 16] {
-            for (free, warm) in [(6, 4), (9, 4), (10, 6), (11, 8)] {
+            for (free, warm) in [(3, 4), (4, 4), (5, 6), (6, 8)] {
                 let p = warm_pool(logical, 15, None, None);
                 assert_eq!(p.started, 4);
                 assert_eq!(p.warm_target(true, 0, Some(free * GIB)), warm, "{logical} {free}");
@@ -5869,8 +5881,8 @@ mod tests {
         assert_eq!(warm_pool(8, 15, None, None).warm_target(true, 0, Some(15 * GIB)), 8);
         // Little free, or not known: nothing added.
         let p = warm_pool(16, 31, None, None);
-        assert_eq!(p.warm_target(true, 0, Some(15 * GIB)), 8);
-        assert_eq!(p.warm_target(true, 0, Some(15 * GIB + WARM_BYTES_PER_WORKER)), 9);
+        assert_eq!(p.warm_target(true, 0, Some(6 * GIB)), 8);
+        assert_eq!(p.warm_target(true, 0, Some(6 * GIB + WARM_BYTES_PER_WORKER)), 9);
         assert_eq!(p.warm_target(true, 0, Some(0)), 8);
         assert_eq!(p.warm_target(true, 0, None), 8);
         // Every budget stays inside what is free.
@@ -5882,7 +5894,7 @@ mod tests {
                     assert!(target >= p.started && target <= p.started.max(logical.min(24)));
                     if target > p.started {
                         let extra = (target - p.started) as u64 * WARM_BYTES_PER_WORKER;
-                        assert!(p.started as u64 * PHYS_PER_WORKER + extra + RESUME_BYTES <= free * GIB);
+                        assert!(p.started as u64 * WARM_BYTES_PER_WORKER + extra + COMMIT_LOW_BYTES <= free * GIB);
                     }
                 }
             }
@@ -5923,28 +5935,28 @@ mod tests {
             assert!(!queue.paused(worker, || Some((40 * GIB, 8 * GIB))), "{worker}");
         }
         assert_eq!(queue.pressure(16, false), None);
-        // A pool short of memory keeps them parked, and is told as itself.
+        // While warm_admitted > 0 (verified warm manifest), extra warm loaders run
+        // even if the cold-compile baseline fit sat below ceiling, and drop immediately
+        // if memory pressure throttles BulkLimit.
         let mut queue = Queue::new();
         queue.finish_spawning(Some(fit(9 * GIB)), pool.started);
-        queue.admission.as_mut().unwrap().add_warm(8);
+        queue.admission.as_mut().unwrap().add_warm(4);
         queue.push(&job, REQUESTED);
-        for worker in 0..16 {
-            assert_eq!(queue.paused(worker, || Some((40 * GIB, 8 * GIB))), worker >= 6, "{worker}");
+        for worker in 0..12 {
+            assert!(!queue.paused(worker, || Some((40 * GIB, 8 * GIB))), "{worker}");
         }
-        assert_eq!(queue.pressure(16, false), None);
-        let told = queue.pressure(16, true).unwrap();
-        assert_eq!((told.slots, told.ceiling), (6, 8));
+        // Under low headroom (< COMMIT_LOW_BYTES), warm workers park immediately.
+        assert!(queue.paused(8, || Some((40 * GIB, COMMIT_LOW_BYTES - 1))));
     }
 
     #[test]
     fn throttled_warm_start_workers_return_only_with_their_reserve() {
-        // A 16 GB PC with 11 GiB free: four workers and four more for the
-        // cached pipelines.
+        // A 16 GB PC with 6 GiB free: four workers and four more for cached pipelines.
         let pool = warm_pool(8, 15, None, None);
-        assert_eq!((pool.started, pool.warm_target(true, 0, Some(11 * GIB))), (4, 8));
+        assert_eq!((pool.started, pool.warm_target(true, 0, Some(6 * GIB))), (4, 8));
         for pressure in [(20 * GIB, GIB - 1), (GIB - 1, 20 * GIB), (20 * GIB, COMMIT_LOW_BYTES - 1)] {
             let mut queue = Queue::new();
-            queue.finish_spawning(Some(fit(11 * GIB)), pool.started);
+            queue.finish_spawning(Some(fit(6 * GIB)), pool.started);
             queue.admission.as_mut().unwrap().add_warm(4);
             let job = Arc::new(Pending::new(Vec::new(), None));
             queue.push(&job, QUEUED);
@@ -5952,12 +5964,13 @@ mod tests {
             // Working, they may use their own reserve up.
             assert_eq!(working((20 * GIB, RESUME_BYTES)), 8);
             assert!(working(pressure) <= THROTTLED_WORKERS);
-            // The pool is back at 3 GiB, the extra workers are not.
+            // The pool is back at 3 GiB, the extra workers need their 4 GiB+ reserve again.
             assert_eq!(working((20 * GIB, RESUME_BYTES)), 4);
-            assert_eq!(working((20 * GIB, 9 * GIB)), 4);
-            assert_eq!(working((9 * GIB, 20 * GIB)), 4);
+            assert_eq!(working((20 * GIB, 4 * GIB)), 4);
+            assert_eq!(working((4 * GIB, 20 * GIB)), 4);
             // Each needs its part of the reserve again.
-            assert_eq!(working((20 * GIB, 10 * GIB)), 6);
+            assert_eq!(working((20 * GIB, 5 * GIB)), 6);
+            assert_eq!(working((20 * GIB, 6 * GIB)), 8);
             assert_eq!(working((20 * GIB, 11 * GIB)), 8);
             assert_eq!(working((20 * GIB, 20 * GIB)), 8);
         }

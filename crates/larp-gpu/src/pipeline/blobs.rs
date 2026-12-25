@@ -428,8 +428,11 @@ impl DiskIndex {
                     .extend(keys);
             }
         };
+        let scan_threads = std::thread::available_parallelism()
+            .map_or(8, |n| n.get())
+            .clamp(4, 16);
         std::thread::scope(|scope| {
-            for _ in 1..buckets.len().min(8) {
+            for _ in 1..buckets.len().min(scan_threads) {
                 let _ = std::thread::Builder::new().spawn_scoped(scope, &scan_buckets);
             }
             scan_buckets();

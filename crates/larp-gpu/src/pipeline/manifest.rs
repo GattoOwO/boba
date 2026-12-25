@@ -1043,11 +1043,22 @@ fn translation_settings_for(settings: &larp_shader::emit::EffectiveSettings) -> 
     larp_shader::emit::settings_hash(settings)
 }
 
+/// Compile-time hash of every shader-translation and host-pipeline-description
+/// source file (`crates/larp-gpu/build.rs`). Survives unrelated CPU-hook,
+/// overlay, and launcher rebuilds while automatically invalidating whenever
+/// shader translation, root signatures, samplers, or PSO descriptions change.
 fn exe_hash() -> io::Result<[u8; 32]> {
-    let file = File::open(std::env::current_exe()?)?;
-    let mut hash = blake3::Hasher::new();
-    hash.update_reader(file)?;
-    Ok(*hash.finalize().as_bytes())
+    let hex = env!("BOBA_PIPELINE_ABI_HASH");
+    let mut out = [0u8; 32];
+    for (slot, pair) in out.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+        let nibble = |b: u8| match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            _ => 0,
+        };
+        *slot = (nibble(pair[0]) << 4) | nibble(pair[1]);
+    }
+    Ok(out)
 }
 
 /// The loaded module `name`: its path and the bytes of its file, or that it
@@ -2096,5 +2107,16 @@ mod tests {
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
+    }
+
+    #[test]
+    fn pipeline_abi_hash_is_32_nonzero_bytes() {
+        let hex = env!("BOBA_PIPELINE_ABI_HASH");
+        assert_eq!(hex.len(), 64);
+        assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        let bytes = exe_hash().expect("compile-time pipeline ABI hash");
+        assert_ne!(bytes, [0u8; 32]);
+        let roundtrip: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(roundtrip, hex);
     }
 }

@@ -4,8 +4,9 @@
 
 **This repository and its release archive contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own legally obtained copy of the title and download official vendor runtimes (D3D12 Agility SDK, SDL3, DLSS, FSR, XeSS) via the launcher's verified SHA-256 runtime installer. The project is independent of the title's developer and publisher.
 
-## Highlights in BOBA v1.0.1
+## Highlights in BOBA v1.0.2
 
+- **Faster warm shader loading & update-resilient warm manifest**: `warm-manifest-v2` is keyed to a compile-time SHA-256 hash of shader translation and pipeline ABI sources (`BOBA_PIPELINE_ABI_HASH`) instead of hashing the full `boba.exe` binary on every launch, so future non-shader BOBA updates reuse `warm-manifest-v2` immediately; warm-start pipeline loading now unlocks 6–8+ workers on 16 GB PCs while still parking immediately under RAM pressure; and `DiskIndex::scan` scales up to 16 threads.
 - **Offline-hardened launcher (`boba-launcher.exe`)**: remote self-update and third-party update checks are disabled; official vendor runtimes remain downloadable with SHA-256 verification.
 - **Universal `x86-64-v3` + Fat-LTO builds with runtime AVX-512F / AVX2+FMA+POPCNT dispatch**: runs across modern AMD and Intel x64 CPUs while automatically lighting up AVX-512F on supported CPUs (e.g., Zen 4/5).
 - **Smoothness defaults baked in out of the box** (all independently overridable via environment variables without touching the shader cache): direct host-list recording (`LARP_DEFER_LISTS=0`, eliminating `thin_wait_ms` spikes), native task-graph fast paths (`LARP_TUPDATE_HLE=1`), lean join-wake (`LARP_JOIN_WAKE_LEAN=1`), high-resolution short polling timers (`LARP_HIRES_SLEEP=1`), priority queue scan (`LARP_FAST_SCAN_4D9D9F0=1`), and RT collector prefetch (`LARP_RT_COLLECTOR_PREFETCH=1`).
