@@ -31,6 +31,9 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+#[cfg(windows)]
+mod arrivals;
+
 mod feedback;
 mod haptics;
 pub(crate) mod menumouse;
@@ -3240,9 +3243,12 @@ mod host {
     use super::*;
 
     /// Asking XInput about an empty slot is slow (up to 67 ms),
-    /// so a thread of its own does it, this often
-    /// ([`empty_slots`]); the poll thread asks only about slots with a pad.
+    /// so a thread of its own does it, this often after a device came or
+    /// went ([`empty_slots`], [`super::arrivals`]); the poll thread asks only
+    /// about slots with a pad.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
+    /// The same with no device reported: Microsoft's "every few seconds".
+    const EMPTY_SLOT_CALM: Duration = Duration::from_secs(5);
     /// Per host slot: a pad was there when it was last asked about.
     static CONNECTED: [std::sync::atomic::AtomicBool; PADS] = [const { std::sync::atomic::AtomicBool::new(false) }; PADS];
     /// A trigger pressed past this counts as down in the edge lines.
@@ -3316,8 +3322,9 @@ mod host {
                 empty_slots();
                 std::thread::spawn(|| {
                     larp_tracy::thread_name("gameinput: empty slots");
+                    let mut looks = super::arrivals::Looks::new(EMPTY_SLOT_RECHECK, EMPTY_SLOT_CALM);
                     loop {
-                        std::thread::sleep(EMPTY_SLOT_RECHECK);
+                        looks.wait(false);
                         empty_slots();
                     }
                 });
@@ -3332,6 +3339,7 @@ mod host {
             stats::get_state(asked.elapsed(), !failed);
             if failed {
                 CONNECTED[slot].store(false, Ordering::Relaxed);
+                super::arrivals::changed();
                 self.packets.gone(slot);
                 return None;
             }

@@ -436,11 +436,54 @@ fn poll_clock_us() -> u64 {
 
 type Array = *mut Instance<StatusArray>;
 
+fn stream_poll_yield_mask() -> u32 {
+    static MASK: OnceLock<u32> = OnceLock::new();
+    *MASK.get_or_init(|| {
+        let every: u32 = match std::env::var("LARP_STREAM_POLL_YIELD").ok().as_deref().map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") || s == "0" => 0,
+            Some(s) => s.parse::<u32>().unwrap_or(64),
+            None => 64,
+        };
+        if every == 0 {
+            0
+        } else {
+            every.clamp(1, 4096).next_power_of_two() - 1
+        }
+    })
+}
+
 /// The result of the requests before entry `index`: pending, the first
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
-    unsafe { &*this }.state.result(index as usize, poll_clock_us)
+    let result = unsafe { &*this }.state.result(index as usize, poll_clock_us);
+    thread_local! {
+        static SEEN_POLL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static PENDING_SPINS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    if result != E_PENDING {
+        PENDING_SPINS.set(0);
+        SEEN_POLL.set(true);
+        crate::modules::placement::promote_streaming_poll_thread();
+        return result;
+    }
+    if !SEEN_POLL.get() {
+        SEEN_POLL.set(true);
+        crate::modules::placement::promote_streaming_poll_thread();
+    }
+    let mask = stream_poll_yield_mask();
+    if mask != 0 {
+        let spins = PENDING_SPINS.get().wrapping_add(1);
+        PENDING_SPINS.set(spins);
+        if (spins & mask) == 0 {
+            // Hand the core quantum to any ready render/translator thread after
+            // a short spin window instead of burning a +1 logical CPU on E_PENDING.
+            std::thread::yield_now();
+            return result;
+        }
+    }
+    std::hint::spin_loop();
+    result
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -1079,6 +1122,7 @@ fn land_read(
 /// Run the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) {
     crate::modules::placement::bind_background_ecores(true);
+    let _ = crate::modules::placement::disable_current_thread_power_throttling();
     static PRIORITY: OnceLock<(i32, bool)> = OnceLock::new();
     let (primary, auto) = *PRIORITY.get_or_init(|| {
         let asked = std::env::var("LARP_DSTORAGE_PRIORITY").ok();
@@ -1828,6 +1872,7 @@ impl Status {
 }
 
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
+    crate::modules::placement::promote_streaming_thread();
     // SAFETY: the title passes its request (null tolerated).
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
@@ -1839,6 +1884,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
+    crate::modules::placement::promote_streaming_thread();
     // SAFETY: the title passes an array we created (null tolerated).
     let Some(state) = (unsafe { array.as_ref() }).map(|a| &a.state) else {
         return;
@@ -1937,6 +1983,7 @@ impl Scheduler {
 }
 
 extern "system" fn submit(this: QueueRef) {
+    crate::modules::placement::promote_streaming_thread();
     let _zone = larp_tracy::zone!("dstorage: the title submits");
     // SAFETY: as above.
     let id = unsafe { &*this }.state.id;

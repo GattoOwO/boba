@@ -82,7 +82,7 @@ const BACK_UP_SAVES: &str = "Back up your saves first.";
 const LOGS: &str = "Use System → Logs → Open Logs Folder to check the last error before the game closed.";
 const VERIFY: &str =
     "Check the selected game folder and verify the files against your original copy.";
-const UPDATE: &str = "Check for a VODKA update and try again.";
+const UPDATE: &str = "Check your BOBA files and try again.";
 const REPORT: &str = "If it happens again, copy diagnostics and include them in a bug report.";
 const DETAILS: &str = "The next runs record light crash details for a report. You can turn this off in Settings → Advanced.";
 const CARD_WAIT: &str = "At one point the game waited 20 seconds or longer for the graphics card.";
@@ -92,7 +92,7 @@ const SYSTEM: &str = "Review the PC checks in System.";
 const ACCESS: u32 = 0xc000_0005;
 const RTSS_CAUSE: &str = "RivaTuner Statistics Server (RTSS) hooked into DLSS Frame Generation and caused the crash.";
 const RTSS_STEPS: &[&str] = &[
-    "Close RTSS or set Application detection level to None for vodka.exe, then restart the game. MSI Afterburner can stay open without its overlay.",
+    "Close RTSS or set Application detection level to None for boba.exe, then restart the game. MSI Afterburner can stay open without its overlay.",
     "If the game still crashes, try disabling Frame Generation.",
 ];
 /// Where players of driver 621.47 crashed again and again (#911, #1176 and

@@ -30,13 +30,9 @@ const PACKAGE: &str = "virage-v0.7.3.post1-win-x64";
 // and hosted directly on VODKA's own GitHub / git.gtahub.st releases.
 const SHA256: &str = "6cf62eefc08fa4f4b754e2d645f490c2cffeb32c93f35244c0749e9d197d1423";
 
-fn download_urls(version: &str) -> [String; 3] {
-    let asset = format!("{PACKAGE}.zip");
-    [
-        format!("https://github.com/skuza-oss/vodka/releases/download/v{version}/{asset}"),
-        format!("https://git.gtahub.st/skuza/vodka/releases/download/v{version}/{asset}"),
-        format!("https://github.com/skuza-oss/vodka/releases/latest/download/{asset}"),
-    ]
+/// Discontinued upstream benchmark download hosts are disabled in BOBA.
+fn download_urls(_version: &str) -> [String; 0] {
+    []
 }
 const DISTURBED: &str = "Benchmark was disturbed by background load or window focus loss.";
 const DOWNLOAD_LIMIT: u64 = 256 * 1024 * 1024;

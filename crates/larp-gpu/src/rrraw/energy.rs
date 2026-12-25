@@ -1,6 +1,7 @@
 // Ported from larp-more-better v0.8.1 (GPL-3.0-or-later); the raw reflections are Beer by Foxhound's.
 use std::sync::{Arc, Mutex, OnceLock};
 
+use smallvec::SmallVec;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::s;
@@ -373,6 +374,53 @@ pub(super) enum OutputState {
     Read,
 }
 
+/// Per-output barrier policy for `OutputState::Read` texture writes so
+/// consecutive guide passes can keep shared targets in UAV state instead of
+/// bouncing `UAV -> GUIDES_READ -> UAV` between dispatches.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WriteTransition {
+    /// Enters and leaves in `GUIDES_READ`.
+    ReadToRead,
+    /// Enters in `GUIDES_READ`, leaves in `UAV` behind a UAV barrier.
+    ReadToUav,
+    /// Enters in `UAV` (already synced by the preceding pass), leaves in `UAV`
+    /// behind a UAV barrier.
+    UavToUav,
+    /// Enters in `UAV` (already synced by the preceding pass), returns to
+    /// `GUIDES_READ` after dispatch.
+    UavToRead,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BarrierOp {
+    Uav,
+    Transition(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES),
+}
+
+fn write_barrier_op(
+    is_buffer: bool,
+    state: OutputState,
+    transition: WriteTransition,
+    after: bool,
+) -> Option<BarrierOp> {
+    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    if is_buffer || matches!(state, OutputState::Uav) {
+        return Some(BarrierOp::Uav);
+    }
+    match (transition, after) {
+        (WriteTransition::ReadToRead, false) | (WriteTransition::ReadToUav, false) => {
+            Some(BarrierOp::Transition(GUIDES_READ, uav))
+        }
+        (WriteTransition::ReadToRead, true) | (WriteTransition::UavToRead, true) => {
+            Some(BarrierOp::Transition(uav, GUIDES_READ))
+        }
+        (WriteTransition::ReadToUav, true) | (WriteTransition::UavToUav, true) => {
+            Some(BarrierOp::Uav)
+        }
+        (WriteTransition::UavToUav, false) | (WriteTransition::UavToRead, false) => None,
+    }
+}
+
 pub(crate) struct Prepared<'a, const I: usize, const O: usize, const C: usize> {
     pass: &'static ComputePass,
     slot: DescriptorSlot,
@@ -383,7 +431,15 @@ pub(crate) struct Prepared<'a, const I: usize, const O: usize, const C: usize> {
     state: OutputState,
 }
 
-impl<const I: usize, const O: usize, const C: usize> Prepared<'_, I, O, C> {
+impl<'a, const I: usize, const O: usize, const C: usize> Prepared<'a, I, O, C> {
+    pub(super) fn write_resource(&self, index: usize) -> Option<&'a ID3D12Resource> {
+        self.writes[index].resource
+    }
+
+    pub(super) fn set_write_transition(&mut self, index: usize, transition: WriteTransition) {
+        self.writes[index].transition = transition;
+    }
+
     pub(crate) fn record(self, list: &HostList) {
         self.pass.record_reserved(
             list,
@@ -522,12 +578,11 @@ impl ComputePass {
         let heap = &slot.ring.heap;
         let offset = slot.index * STRIDE;
         let device = &self.device;
-        let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        let barrier = |(view, resource): (&WriteView<'_>, _), after| match state {
-            _ if view.elements.is_some() => uav_barrier(resource),
-            OutputState::Uav => uav_barrier(resource),
-            OutputState::Read if after => crate::host::transition(resource, uav, GUIDES_READ),
-            OutputState::Read => crate::host::transition(resource, GUIDES_READ, uav),
+        let barrier = |(view, resource): (&WriteView<'_>, &ID3D12Resource), after| {
+            write_barrier_op(view.elements.is_some(), state, view.transition, after).map(|op| match op {
+                BarrierOp::Uav => uav_barrier(resource),
+                BarrierOp::Transition(before, next) => crate::host::transition(resource, before, next),
+            })
         };
         let outputs = || {
             writes
@@ -564,22 +619,30 @@ impl ComputePass {
             for (index, view) in writes.iter().enumerate() {
                 view.write(device, at(reads.len() + index));
             }
-            let barriers: Vec<_> = outputs()
-                .map(|r| barrier(r, false))
-                .chain(stamp_barriers(false))
-                .collect();
-            list.ResourceBarrier(&barriers);
+            let mut barriers: SmallVec<[D3D12_RESOURCE_BARRIER; 8]> = SmallVec::new();
+            barriers.extend(
+                outputs()
+                    .filter_map(|r| barrier(r, false))
+                    .chain(stamp_barriers(false)),
+            );
+            if !barriers.is_empty() {
+                list.ResourceBarrier(&barriers);
+            }
             list.SetDescriptorHeaps(&[Some(heap.clone())]);
             list.SetComputeRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
             list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
             list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu });
             list.Dispatch(groups[0], groups[1], 1);
-            let barriers: Vec<_> = outputs()
-                .map(|r| barrier(r, true))
-                .chain(stamp_barriers(true))
-                .collect();
-            list.ResourceBarrier(&barriers);
+            barriers.clear();
+            barriers.extend(
+                outputs()
+                    .filter_map(|r| barrier(r, true))
+                    .chain(stamp_barriers(true)),
+            );
+            if !barriers.is_empty() {
+                list.ResourceBarrier(&barriers);
+            }
         }
     }
 }
@@ -737,6 +800,7 @@ pub(super) struct WriteView<'a> {
     resource: Option<&'a ID3D12Resource>,
     format: DXGI_FORMAT,
     elements: Option<(u64, u32)>,
+    transition: WriteTransition,
 }
 
 impl<'a> WriteView<'a> {
@@ -756,6 +820,7 @@ impl<'a> WriteView<'a> {
             resource: Some(resource),
             format,
             elements: None,
+            transition: WriteTransition::ReadToRead,
         })
     }
 
@@ -764,6 +829,7 @@ impl<'a> WriteView<'a> {
             resource: Some(resource),
             format: DXGI_FORMAT_R32_UINT,
             elements: Some((first, count)),
+            transition: WriteTransition::ReadToRead,
         }
     }
 
@@ -820,6 +886,7 @@ pub(super) fn packed_outputs(
             resource: None,
             format: second.format,
             elements: None,
+            transition: WriteTransition::ReadToRead,
         }
     } else {
         WriteView::texture(second.resource, extent, second.format)?
@@ -2319,5 +2386,60 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert_eq!(used(), 1);
         drop(reserved);
         assert_eq!(used(), 0);
+    }
+
+    #[test]
+    fn rrraw_write_barrier_op_matches_transition_modes_and_elides_synced_uav_pre_barriers() {
+        let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        // Buffers and OutputState::Uav always emit UAV barriers before and after.
+        for transition in [
+            WriteTransition::ReadToRead,
+            WriteTransition::ReadToUav,
+            WriteTransition::UavToUav,
+            WriteTransition::UavToRead,
+        ] {
+            for after in [false, true] {
+                assert_eq!(
+                    write_barrier_op(true, OutputState::Read, transition, after),
+                    Some(BarrierOp::Uav)
+                );
+                assert_eq!(
+                    write_barrier_op(false, OutputState::Uav, transition, after),
+                    Some(BarrierOp::Uav)
+                );
+            }
+        }
+        assert_eq!(
+            write_barrier_op(false, OutputState::Read, WriteTransition::ReadToRead, false),
+            Some(BarrierOp::Transition(GUIDES_READ, uav))
+        );
+        assert_eq!(
+            write_barrier_op(false, OutputState::Read, WriteTransition::ReadToRead, true),
+            Some(BarrierOp::Transition(uav, GUIDES_READ))
+        );
+        assert_eq!(
+            write_barrier_op(false, OutputState::Read, WriteTransition::ReadToUav, false),
+            Some(BarrierOp::Transition(GUIDES_READ, uav))
+        );
+        assert_eq!(
+            write_barrier_op(false, OutputState::Read, WriteTransition::ReadToUav, true),
+            Some(BarrierOp::Uav)
+        );
+        assert_eq!(
+            write_barrier_op(false, OutputState::Read, WriteTransition::UavToUav, false),
+            None
+        );
+        assert_eq!(
+            write_barrier_op(false, OutputState::Read, WriteTransition::UavToUav, true),
+            Some(BarrierOp::Uav)
+        );
+        assert_eq!(
+            write_barrier_op(false, OutputState::Read, WriteTransition::UavToRead, false),
+            None
+        );
+        assert_eq!(
+            write_barrier_op(false, OutputState::Read, WriteTransition::UavToRead, true),
+            Some(BarrierOp::Transition(uav, GUIDES_READ))
+        );
     }
 }

@@ -1517,12 +1517,19 @@ fn peek_batch(
     batches.front().cloned()
 }
 
+mod wide_small;
+pub(crate) use wide_small::Work;
+
 /// Keep the original frame-bound workers. Extra workers on hybrids must be
 /// free to run on the background processors that justified growing the pool.
 fn wide_worker_counts(cpus: crate::host::WorkerCpus) -> (usize, usize) {
     let count = |logical: usize| (logical / 4).clamp(2, 6);
     let bound = count(cpus.frame);
     (bound, count(cpus.unbound))
+}
+
+pub(crate) fn wide_threads() -> usize {
+    wide_worker_counts(crate::host::WorkerCpus::current()).1
 }
 
 fn workers() -> &'static Workers {
@@ -1566,13 +1573,34 @@ pub(crate) fn wide_for_each<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>
     items: Vec<T>,
     work: F,
 ) {
+    wide_for_each_with(false, Work(u64::MAX), items, work);
+}
+
+/// [`wide_for_each`] priced by its estimated work (`LARP_WIDE_SMALL`): small
+/// batches run inline on the caller without waking helper threads, and larger
+/// batches wake only as many helpers as the work warrants.
+pub(crate) fn wide_for_each_priced<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(
+    estimate: Work,
+    items: Vec<T>,
+    work: F,
+) {
+    wide_for_each_with(wide_small::on(), estimate, items, work);
+}
+
+fn wide_for_each_with<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(
+    small: bool,
+    estimate: Work,
+    items: Vec<T>,
+    work: F,
+) {
     let _zone = larp_tracy::zone!("refreshes spread over threads");
-    if items.len() < 2 {
+    let threads = wide_threads();
+    let wide_small::Plan::Wake(wake) = wide_small::plan(small, estimate, items.len(), threads) else {
         for item in items {
             work(item);
         }
         return;
-    }
+    };
     #[cfg(feature = "diagnostics")]
     let behind = WIDE_BEHIND.with(|b| b.get());
     #[cfg(feature = "diagnostics")]
@@ -1582,7 +1610,13 @@ pub(crate) fn wide_for_each<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>
     let batch = Arc::new(WideBatch::new(items, work));
     let task: Arc<dyn WideTask> = batch.clone();
     workers.batches.lock().unwrap_or_else(|e| e.into_inner()).push_back(task.clone());
-    workers.more.notify_all();
+    if wake >= threads {
+        workers.more.notify_all();
+    } else {
+        for _ in 0..wake {
+            workers.more.notify_one();
+        }
+    }
 
     while batch.remaining.load(Ordering::Acquire) > 0 {
         let next = peek_batch(&mut workers.batches.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1617,6 +1651,11 @@ fn wide(jobs: Vec<Job>) {
     wide_for_each(jobs, |job| job());
 }
 
+#[cfg(test)]
+fn wide_with(small: bool, estimate: Work, jobs: Vec<Job>) {
+    wide_for_each_with(small, estimate, jobs, |job| job());
+}
+
 /// [`wide`], for the host's own work on host copies (a submission's
 /// refreshes, the merge of what shaders wrote to card copies).
 #[allow(dead_code)]
@@ -1644,7 +1683,9 @@ pub(crate) fn take_snapshots() {
     let _timed = Timed(std::time::Instant::now(), 9);
     #[cfg(feature = "diagnostics")]
     SNAP_STATS[8].fetch_add(1, Ordering::Relaxed);
-    wide_for_each(copy_groups(snaps), |group| {
+    let total_bytes: usize = snaps.iter().map(|&(_, _, len)| len).sum();
+    let estimate = Work::bytes(snaps.len(), total_bytes);
+    wide_for_each_priced(estimate, copy_groups(snaps), |group| {
         for (src, dst, len) in group {
             // SAFETY: the caller's ranges: a host copy's mapping and
             // its snapshot, which do not overlap.
@@ -1810,7 +1851,9 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
     }
     let found: Arc<Mutex<Found>> = Arc::default();
     let found_work = found.clone();
-    wide_for_each(groups, move |group| {
+    let pieces: usize = groups.iter().map(Vec::len).sum();
+    let total_bytes: usize = groups.iter().flat_map(|g| g.iter()).map(|&(_, _, _, at, next, _, _)| next - at).sum();
+    wide_for_each_priced(Work::bytes(pieces, total_bytes), groups, move |group| {
         let mut mine: Found = Vec::with_capacity(group.len());
         for (data, before, start, from, to, which, place) in group {
             let mut pieces = Vec::new();
@@ -2947,6 +2990,9 @@ impl Shadow {
                 (buffer, heap, 0)
             }
         };
+        crate::host::name(&buffer, || {
+            format!("the title's graphics heap fed in the card's memory {start:#x}+{len:#x}")
+        });
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new_with_tracking(buffer, std::ptr::null_mut(), gpu, start, len, false);

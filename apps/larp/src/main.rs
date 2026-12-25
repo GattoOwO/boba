@@ -7,13 +7,17 @@ mod agility;
 mod batch_contexts;
 mod census;
 mod copyback;
+mod dpi;
 mod evidence;
 mod first_person_fov;
+mod hair;
 mod heap_events;
 mod hooks;
 mod inspect;
 mod mips;
 mod mods;
+mod occlusion;
+mod pengvin_opt;
 mod pieces;
 mod rain;
 mod record_room;
@@ -21,6 +25,7 @@ mod run;
 mod shader;
 mod subrender;
 mod shader_manifest;
+mod title_opt;
 mod translate;
 mod weather;
 
@@ -76,15 +81,15 @@ fn tune_allocator() {
 }
 
 /// The build's identity (`build.rs` `build_id`), kept in the executable as
-/// `VODKA-BUILD-ID:<id>;` for the release script to check and logged at start.
+/// `BOBA-BUILD-ID:<id>;` for the release script to check and logged at start.
 #[used]
-static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
+static BUILD_ID: &str = concat!("BOBA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
 #[derive(Parser)]
 #[command(
-    name = "vodka",
+    name = "boba",
     version,
-    about = "VODKA - Run an Xbox Series title natively on Windows"
+    about = "BOBA - Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -271,7 +276,7 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
-    /// Configure the NVIDIA shader heap for VODKA.
+    /// Configure the NVIDIA shader heap for BOBA.
     /// Returns 0 on success, 1 on failure, 2 if administrator rights are
     /// required, or 3 if no NVIDIA driver settings are available.
     // VILauncher reports the hyphenated spelling (#668).
@@ -318,12 +323,12 @@ fn main() -> Result<()> {
         target_feature = "sse4.2",
         target_feature = "cmpxchg16b",
     ))]
-    std::hint::black_box("VODKA-CPU:x86-64-v3;");
+    std::hint::black_box("BOBA-CPU:x86-64-v3;");
     // Logs the whole marker so link-time optimisation cannot drop its text.
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         build = std::hint::black_box(BUILD_ID),
-        "vodka build"
+        "boba build"
     );
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
@@ -439,8 +444,9 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            // Mods load before the title is mapped and started, as LarpCity's do.
+            // First: declare DPI awareness before any window (mods included).
             if execute {
+                dpi::declare();
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }
@@ -525,18 +531,18 @@ mod tests {
     #[test]
     fn nvprofile_answers_to_nv_profile_too() {
         for name in ["nvprofile", "nv-profile"] {
-            let cli = Cli::try_parse_from(["vodka", name]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let cli = Cli::try_parse_from(["boba", name]).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(matches!(cli.command, Command::Nvprofile), "{name}");
-            let help = Cli::try_parse_from(["vodka", name, "--help"]).err().expect("subcommand help");
+            let help = Cli::try_parse_from(["boba", name, "--help"]).err().expect("subcommand help");
             assert_eq!(help.kind(), ErrorKind::DisplayHelp, "{name}");
-            assert!(help.to_string().contains("VODKA"), "{help}");
+            assert!(help.to_string().contains("BOBA"), "{help}");
         }
-        assert!(Cli::try_parse_from(["vodka", "nv_profile"]).is_err());
+        assert!(Cli::try_parse_from(["boba", "nv_profile"]).is_err());
     }
 
     #[test]
     fn nvprofile_alias_is_visible_in_help() {
-        let help = Cli::try_parse_from(["vodka", "--help"]).err().expect("top-level help");
+        let help = Cli::try_parse_from(["boba", "--help"]).err().expect("top-level help");
         assert_eq!(help.kind(), ErrorKind::DisplayHelp);
         let text = help.to_string();
         assert!(text.split_whitespace().any(|word| word == "nvprofile"), "{text}");

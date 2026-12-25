@@ -8,11 +8,22 @@
 //! recording task, at a place whose code the host has verified. The call
 //! returns at once, as `Sleep(0)` does when no other thread is ready, and
 //! nothing else the title does there changes.
+//!
+//! `LARP_HIRES_SLEEP=1` (opt-in, off by default; adapted from VIctory Bogdy
+//! V2.7.0 `crates/bogdy-hle/src/modules/waits.rs`, commit `2318db039f`,
+//! ByBogdy, GPL-3.0): replaces short title polling sleeps (`Sleep(1..=2)`)
+//! with a per-thread `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` waitable timer
+//! while keeping plain `Sleep` on threads that feed audio and at any title
+//! call site where an audio thread has been observed sleeping.
 #![allow(non_snake_case)]
 
 use std::cell::Cell;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::System::Threading::WaitForSingleObject as host_wait_for_single_object;
 
 use super::apu::workers;
 use crate::{HleModule, hle_export, runtime};
@@ -22,9 +33,262 @@ use crate::{HleModule, hle_export, runtime};
 static TASK_YIELD_PLACE: AtomicUsize = AtomicUsize::new(0);
 static TASK_YIELDS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
+/// `LARP_HIRES_SLEEP=1` (opt-in, off by default).
+static HIRES: AtomicBool = AtomicBool::new(false);
+const HIRES_VAR: &str = "LARP_HIRES_SLEEP";
+/// Longest title `Sleep` (ms) routed through the high-resolution timer.
+const HIRES_MOST_MS: u32 = 2;
+/// How often the hires-sleep summary line logs while active.
+const HIRES_REPORT_EVERY: Duration = Duration::from_secs(30);
+/// Counters since the last report: timer calls, ms asked, us slept, plain
+/// audio-thread calls, plain audio-place calls, timer creation/wait failures.
+static HIRES_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const HIRES_CALLS: usize = 0;
+const HIRES_ASKED_MS: usize = 1;
+const HIRES_SLEPT_US: usize = 2;
+const HIRES_AUDIO_THREAD: usize = 3;
+const HIRES_AUDIO_PLACE: usize = 4;
+const HIRES_FAILED: usize = 5;
+
+const AUDIO_PLACE_SLOTS: usize = 128;
+
+/// Lock-free set of title return-address offsets where an audio-feeding thread
+/// has been observed sleeping; those places always stay on plain `Sleep`.
+struct AudioPlaces {
+    slots: [AtomicUsize; AUDIO_PLACE_SLOTS],
+}
+
+impl AudioPlaces {
+    const fn new() -> Self {
+        Self { slots: [const { AtomicUsize::new(0) }; AUDIO_PLACE_SLOTS] }
+    }
+
+    fn learn(&self, place: usize) {
+        if place == 0 {
+            return;
+        }
+        let start = place.wrapping_mul(0x9e37_79b9_7f4a_7c15_u64 as usize) & (AUDIO_PLACE_SLOTS - 1);
+        for step in 0..AUDIO_PLACE_SLOTS {
+            let slot = &self.slots[(start + step) & (AUDIO_PLACE_SLOTS - 1)];
+            let cur = slot.load(Relaxed);
+            if cur == place {
+                return;
+            }
+            if cur == 0 {
+                match slot.compare_exchange(0, place, Relaxed, Relaxed) {
+                    Ok(_) => return,
+                    Err(other) if other == place => return,
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    fn holds(&self, place: usize) -> bool {
+        if place == 0 {
+            return false;
+        }
+        let start = place.wrapping_mul(0x9e37_79b9_7f4a_7c15_u64 as usize) & (AUDIO_PLACE_SLOTS - 1);
+        for step in 0..AUDIO_PLACE_SLOTS {
+            let cur = self.slots[(start + step) & (AUDIO_PLACE_SLOTS - 1)].load(Relaxed);
+            if cur == place {
+                return true;
+            }
+            if cur == 0 {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn count(&self) -> usize {
+        self.slots.iter().filter(|s| s.load(Relaxed) != 0).count()
+    }
+}
+
+static AUDIO_PLACES: AudioPlaces = AudioPlaces::new();
+
+const TIMER_NOT_MADE: usize = 0;
+const TIMER_FAILED: usize = usize::MAX;
+
+/// A thread's high-resolution waitable timer (its handle stored as an address).
+struct HiresTimer(Cell<usize>);
+
+impl HiresTimer {
+    /// Waits `ms` milliseconds on the timer; false (nothing waited) if it
+    /// cannot be created or armed.
+    fn sleep(&self, ms: u32) -> bool {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE,
+            SetWaitableTimer, TIMER_ALL_ACCESS,
+        };
+        let mut handle = self.0.get();
+        if handle == TIMER_NOT_MADE {
+            // SAFETY: no attributes, no name; the handle belongs to this thread.
+            let made = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            handle = if made.is_null() { TIMER_FAILED } else { made as usize };
+            self.0.set(handle);
+        }
+        if handle == TIMER_FAILED {
+            return false;
+        }
+        let timer = handle as HANDLE;
+        // Relative time in 100 ns units.
+        let due = -i64::from(ms) * 10_000;
+        // SAFETY: our live timer; no completion routine.
+        if unsafe { SetWaitableTimer(timer, &due, 0, None, std::ptr::null(), 0) } == 0 {
+            return false;
+        }
+        // SAFETY: our live timer; not alertable, matching `Sleep`.
+        unsafe {
+            host_wait_for_single_object(timer, INFINITE)
+                == windows_sys::Win32::Foundation::WAIT_OBJECT_0
+        }
+    }
+}
+
+impl Drop for HiresTimer {
+    fn drop(&mut self) {
+        let handle = self.0.get();
+        if handle != TIMER_NOT_MADE && handle != TIMER_FAILED {
+            // SAFETY: our timer, closed once when the thread exits.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle as HANDLE) };
+        }
+    }
+}
+
 thread_local! {
     /// This thread is inside a recording task ([`RecordingTask`]).
     static IN_RECORDING_TASK: Cell<bool> = const { Cell::new(false) };
+    /// This thread fed the audio workers or the audio coprocessor ([`note_audio_thread`]).
+    static AUDIO_THREAD: Cell<bool> = const { Cell::new(false) };
+    /// This thread's high-resolution timer, lazily created on first use.
+    static TIMER: HiresTimer = const { HiresTimer(Cell::new(TIMER_NOT_MADE)) };
+}
+
+fn hires_opt_in(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn hires_wanted(ms: u32) -> bool {
+    (1..=HIRES_MOST_MS).contains(&ms)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SleepWay {
+    Timer,
+    AudioThread,
+    AudioPlace,
+}
+
+fn sleep_way(audio_thread: bool, audio_place: bool) -> SleepWay {
+    if audio_thread {
+        SleepWay::AudioThread
+    } else if audio_place {
+        SleepWay::AudioPlace
+    } else {
+        SleepWay::Timer
+    }
+}
+
+fn hires_sleep(place: usize, ms: u32) {
+    let audio_thread = AUDIO_THREAD.get();
+    let way = sleep_way(audio_thread, !audio_thread && AUDIO_PLACES.holds(place));
+    let plain = || {
+        // SAFETY: plain wait.
+        unsafe { windows_sys::Win32::System::Threading::Sleep(ms) }
+    };
+    match way {
+        SleepWay::AudioThread => {
+            AUDIO_PLACES.learn(place);
+            HIRES_COUNTS[HIRES_AUDIO_THREAD].fetch_add(1, Relaxed);
+            plain();
+        }
+        SleepWay::AudioPlace => {
+            HIRES_COUNTS[HIRES_AUDIO_PLACE].fetch_add(1, Relaxed);
+            plain();
+        }
+        SleepWay::Timer => {
+            let began = Instant::now();
+            if TIMER.with(|t| t.sleep(ms)) {
+                HIRES_COUNTS[HIRES_CALLS].fetch_add(1, Relaxed);
+                HIRES_COUNTS[HIRES_ASKED_MS].fetch_add(u64::from(ms), Relaxed);
+                HIRES_COUNTS[HIRES_SLEPT_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            } else {
+                HIRES_COUNTS[HIRES_FAILED].fetch_add(1, Relaxed);
+                plain();
+            }
+        }
+    }
+}
+
+/// Marks the calling thread as feeding audio workers or the audio coprocessor
+/// so its title sleeps stay on plain `Sleep` and its sleep places are learned.
+/// One relaxed atomic load when `LARP_HIRES_SLEEP` is off.
+pub(crate) fn note_audio_thread() {
+    if HIRES.load(Relaxed) {
+        AUDIO_THREAD.set(true);
+    }
+}
+
+fn hires_report_line(c: [u64; 6], places: usize, seconds: f64) -> Option<String> {
+    let plain = c[HIRES_AUDIO_THREAD] + c[HIRES_AUDIO_PLACE] + c[HIRES_FAILED];
+    if c[HIRES_CALLS] + plain == 0 {
+        return None;
+    }
+    Some(format!(
+        "high-resolution sleeps ({HIRES_VAR}): over the last {seconds:.0} s, {} title Sleep(1..{HIRES_MOST_MS}) calls \
+         on the timer, {} ms asked, {:.1} ms slept ({:.3} ms avg); plain Sleep: {} audio-thread, {} audio-place ({places} places), {} timer-failed",
+        c[HIRES_CALLS],
+        c[HIRES_ASKED_MS],
+        c[HIRES_SLEPT_US] as f64 / 1000.0,
+        if c[HIRES_CALLS] == 0 {
+            0.0
+        } else {
+            c[HIRES_SLEPT_US] as f64 / 1000.0 / c[HIRES_CALLS] as f64
+        },
+        c[HIRES_AUDIO_THREAD],
+        c[HIRES_AUDIO_PLACE],
+        c[HIRES_FAILED],
+    ))
+}
+
+fn start_hires_sleep() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        if !hires_opt_in(std::env::var(HIRES_VAR).ok().as_deref()) {
+            return;
+        }
+        HIRES.store(true, Relaxed);
+        tracing::info!(
+            "high-resolution sleeps: on ({HIRES_VAR}): title Sleep(1..{HIRES_MOST_MS}) uses a high-resolution \
+             waitable timer except on audio-feeding threads and their learned places; reporting every {} s",
+            HIRES_REPORT_EVERY.as_secs()
+        );
+        let started = std::thread::Builder::new().name("larp-hires-sleep".into()).spawn(|| {
+            let mut last = Instant::now();
+            loop {
+                std::thread::sleep(HIRES_REPORT_EVERY);
+                let now = Instant::now();
+                let seconds = now.duration_since(last).as_secs_f64();
+                last = now;
+                let counts = std::array::from_fn(|i| HIRES_COUNTS[i].swap(0, Relaxed));
+                if let Some(line) = hires_report_line(counts, AUDIO_PLACES.count(), seconds) {
+                    tracing::info!("{line}");
+                }
+            }
+        });
+        if let Err(error) = started {
+            tracing::warn!(%error, "high-resolution sleeps: reporter thread did not start (sleeps stay on)");
+        }
+    });
 }
 
 /// From now on a `Sleep(0)` that returns to `place` (an offset in the
@@ -107,8 +371,14 @@ extern "system" fn sleep_from<const TIMED: bool>(ms: u32, caller: usize) {
     if skip_task_yield(ms, place) {
         return;
     }
-    // SAFETY: plain wait.
-    let sleep = || unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
+    let sleep = || {
+        if HIRES.load(Relaxed) && hires_wanted(ms) {
+            hires_sleep(place, ms);
+        } else {
+            // SAFETY: plain wait.
+            unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
+        }
+    };
     larp_gpu::framewaits::title_sleep(place, ms, || {
         if TIMED {
             workers::timed_sleep(place, ms, sleep);
@@ -119,6 +389,7 @@ extern "system" fn sleep_from<const TIMED: bool>(ms: u32, caller: usize) {
 }
 
 pub(crate) fn module() -> HleModule {
+    start_hires_sleep();
     let mut export = hle_export!(Sleep);
     if workers::timing_enabled() {
         export.address = timed_Sleep as *const () as usize;
@@ -185,5 +456,52 @@ mod tests {
         let _task = RecordingTask::enter();
         assert!(!skip_task_yield(0, AT), "turned off");
         assert_eq!(task_yields_skipped(), before + 4);
+    }
+
+    #[test]
+    fn hires_sleep_is_opt_in_and_bounded_to_short_polls() {
+        for v in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("2")] {
+            assert!(!hires_opt_in(v), "{v:?}");
+        }
+        for v in ["1", "on", "ON", " true ", "Yes"] {
+            assert!(hires_opt_in(Some(v)), "{v:?}");
+        }
+        assert!(!hires_wanted(0));
+        assert!(hires_wanted(1));
+        assert!(hires_wanted(2));
+        assert!(!hires_wanted(3));
+        assert!(!hires_wanted(4));
+        assert!(!hires_wanted(u32::MAX));
+    }
+
+    #[test]
+    fn audio_threads_and_learned_places_stay_on_plain_sleep() {
+        assert_eq!(sleep_way(false, false), SleepWay::Timer);
+        assert_eq!(sleep_way(true, false), SleepWay::AudioThread);
+        assert_eq!(sleep_way(true, true), SleepWay::AudioThread);
+        assert_eq!(sleep_way(false, true), SleepWay::AudioPlace);
+
+        let places = AudioPlaces::new();
+        assert!(!places.holds(0));
+        places.learn(0);
+        assert_eq!(places.count(), 0);
+        assert!(!places.holds(0x1234));
+        places.learn(0x1234);
+        places.learn(0x1234);
+        places.learn(0x5678);
+        assert!(places.holds(0x1234));
+        assert!(places.holds(0x5678));
+        assert!(!places.holds(0x9abc));
+        assert_eq!(places.count(), 2);
+    }
+
+    #[test]
+    fn hires_timer_waits_for_one_millisecond() {
+        let timer = HiresTimer(Cell::new(TIMER_NOT_MADE));
+        let began = Instant::now();
+        assert!(timer.sleep(1), "CREATE_WAITABLE_TIMER_HIGH_RESOLUTION should succeed on Windows 10/11");
+        let elapsed = began.elapsed();
+        assert!(elapsed >= Duration::from_micros(700), "slept too little: {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(50), "slept far too long: {elapsed:?}");
     }
 }

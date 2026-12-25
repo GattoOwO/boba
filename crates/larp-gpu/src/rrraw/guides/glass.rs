@@ -179,6 +179,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     int2 center = int2(min(id.xy * grid / size, grid - 1u));
     float distance = distance_in[center].x;
     if (!glass_traced(center) || !isfinite(distance) || distance == 0.0) {
+        int2 stride = int2(grid.x == size.x ? 1 : 2, grid.y == size.y ? 1 : 2);
         distance = 0.0;
         float best = 16.0;
         [loop]
@@ -189,7 +190,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             if (!glass_traced(tap)) continue;
             float d = distance_in[tap].x;
             if (!isfinite(d) || d == 0.0) continue;
-            int2 at = int2(id.xy) + neighbors[i];
+            int2 at = int2(id.xy) + neighbors[i] * stride;
             if (any(at < 0) || any(at >= int2(size))) continue;
             uint2 candidate = layer_in[at];
             if (!glass_surface(candidate)) continue;
@@ -455,5 +456,121 @@ mod tests {
         }
         assert_eq!(normals[12..], [0; 4]);
         assert_eq!(reflector, [0.8f32, 0.8, 0.8, 0.5].map(f32::to_bits));
+    }
+
+    #[test]
+    fn rrraw_glass_half_res_neighbor_checks_strided_layer_pixel() {
+        let mut f = Fixture::new();
+        let pass = f.pass(ROOT, SURFACE, SOURCE);
+        let unstrided = SOURCE.replace("neighbors[i] * stride", "neighbors[i]");
+        assert_ne!(unstrided, SOURCE);
+        let control = f.pass(ROOT, SURFACE, &unstrided);
+        let size = [4, 2];
+        let grid = [2, 1];
+        let word_a = 0x0f7f_fbff;
+        let word_b = 0x0f7f_f400;
+        let front = 0.8f32.to_bits();
+        let layer_words = [
+            // Row 0: unstrided (1,0) is empty, strided (2,0) is matching glass.
+            [word_a, front],
+            [0, 0],
+            [word_a, front],
+            [0, 0],
+            // Row 1: unstrided (1,1) matches, strided (2,1) has an orthogonal normal.
+            [word_a, front],
+            [word_a, front],
+            [word_b, front],
+            [0, 0],
+        ];
+        let layer = f.texture(
+            size,
+            DXGI_FORMAT_R32G32_UINT,
+            8,
+            &bytes_u32(layer_words.into_iter().flatten()),
+            READ,
+            false,
+        );
+        let depth = f.texture(
+            size,
+            DXGI_FORMAT_R32_FLOAT,
+            4,
+            &bytes_u32([0.5f32.to_bits(); 8]),
+            READ,
+            false,
+        );
+        let distance = f.texture(
+            grid,
+            DXGI_FORMAT_R16G16_FLOAT,
+            4,
+            &bytes_u16([0, 0, 0x4400, 0]),
+            READ,
+            false,
+        );
+        let owners = f.texture(
+            grid,
+            DXGI_FORMAT_R32_UINT,
+            4,
+            &bytes_u32([0xffff_ffff, 0x8000_0000]),
+            READ,
+            false,
+        );
+        let guide = |f: &mut Fixture| {
+            f.texture(
+                size,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                8,
+                &bytes_u16([0; 32]),
+                GUIDES_READ,
+                true,
+            )
+        };
+        let (specular, normals, albedo) = (guide(&mut f), guide(&mut f), guide(&mut f));
+        let hit = f.texture(
+            size,
+            DXGI_FORMAT_R16_FLOAT,
+            2,
+            &bytes_u16([0x3c00; 8]),
+            GUIDES_READ,
+            true,
+        );
+        let reflector = f.texture(
+            size,
+            REFLECTOR_FORMAT,
+            4,
+            &bytes_u32([0; 8]),
+            GUIDES_READ,
+            true,
+        );
+        let [spec, norm, hit_view] = Targets {
+            specular: &specular,
+            normals: &normals,
+            hit: &hit,
+        }
+        .views(size)
+        .unwrap();
+        let [distance_view, owners_view] = ray_views(&distance, Some(&owners), size, grid).unwrap();
+        let reads = [
+            ReadView::texture(&layer, DXGI_FORMAT_R32G32_UINT),
+            depth_view(&depth, size).unwrap(),
+            distance_view,
+            owners_view,
+        ];
+        let writes = [
+            spec,
+            norm,
+            hit_view,
+            WriteView::texture(&reflector, size, REFLECTOR_FORMAT).unwrap(),
+            WriteView::texture(&albedo, size, DXGI_FORMAT_R16G16B16A16_FLOAT).unwrap(),
+        ];
+        let constants = words(&camera(), size, grid, true);
+        f.dispatch(&pass, &reads, &writes, &constants, [1, 1], OutputState::Read);
+        let fixed = f.read(&hit, 2, GUIDES_READ);
+        f.dispatch(&control, &reads, &writes, &constants, [1, 1], OutputState::Read);
+        let buggy = f.read(&hit, 2, GUIDES_READ);
+        f.run();
+        let fixed = fixed.u16_words();
+        let buggy = buggy.u16_words();
+        assert_eq!((fixed[0], fixed[4]), (0x4400, 0));
+        assert_eq!((buggy[0], buggy[4]), (0, 0x4400));
     }
 }

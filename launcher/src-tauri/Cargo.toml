@@ -1,7 +1,11 @@
 [package]
 name = "larp-launcher"
-version = "0.9.1"
+version = "1.0.0"
 edition = "2024"
+
+[[bin]]
+name = "boba-launcher"
+path = "src/main.rs"
 
 [workspace]
 

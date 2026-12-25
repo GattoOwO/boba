@@ -406,11 +406,55 @@ unsafe impl Sync for FrameSet {}
 struct SetInner {
     slots: Vec<u32>,
     resources: Vec<ID3D12Resource>,
+    /// Raw pointer of the most recently retained resource for O(1) repeats.
+    last_resource: usize,
+    /// Lazily allocated pointer set once `resources` reaches
+    /// [`RESOURCE_SET_THRESHOLD`], avoiding O(R) scans in [`FrameSet::add`].
+    resource_ptrs: Option<crate::host::FastMap<usize, ()>>,
     /// Contiguous `(start, end, slot)` entries for cache-friendly scanning in
     /// [`changed`] without chasing `Arc<Framed>` pointers.
     ranges: Vec<(u64, u64, u32)>,
     /// Its views, by their place in the set (what a record carries).
     framed: Vec<Arc<Framed>>,
+}
+
+/// Unique-resource count at which [`SetInner`] promotes its inline dedup scan
+/// to a hash set, keeping small sets allocation-free.
+const RESOURCE_SET_THRESHOLD: usize = 8;
+
+fn push_unique_resource<T>(
+    resources: &mut Vec<T>,
+    last: &mut usize,
+    seen: &mut Option<crate::host::FastMap<usize, ()>>,
+    key: usize,
+    value: T,
+    key_of: impl Fn(&T) -> usize,
+) {
+    if key != 0 && key == *last {
+        return;
+    }
+    if let Some(seen) = seen.as_mut() {
+        if seen.insert(key, ()).is_none() {
+            resources.push(value);
+        }
+        *last = key;
+        return;
+    }
+    if resources.iter().any(|r| key_of(r) == key) {
+        *last = key;
+        return;
+    }
+    if resources.len() >= RESOURCE_SET_THRESHOLD {
+        let mut map = crate::host::FastMap::default();
+        map.reserve(resources.len() + 1);
+        for r in resources.iter() {
+            map.insert(key_of(r), ());
+        }
+        map.insert(key, ());
+        *seen = Some(map);
+    }
+    resources.push(value);
+    *last = key;
 }
 
 /// Sets not yet ended, now (the slots they hold are counted from
@@ -465,10 +509,12 @@ impl FrameSet {
         heap.owner[slot as usize].store(self.serial, Release);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.slots.push(slot);
-        if let Some(resource) = resource
-            && !inner.resources.iter().any(|r| r.as_raw() == resource.as_raw())
-        {
-            inner.resources.push(resource);
+        if let Some(resource) = resource {
+            let key = resource.as_raw() as usize;
+            let SetInner { resources, last_resource, resource_ptrs, .. } = &mut *inner;
+            push_unique_resource(resources, last_resource, resource_ptrs, key, resource, |r| {
+                r.as_raw() as usize
+            });
         }
         inner.ranges.push((range.0, range.1, slot));
         inner.framed.push(framed.clone());
@@ -574,7 +620,14 @@ unsafe impl Send for Ended {}
 impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
-        let SetInner { slots, resources, framed, ranges: _ } = std::mem::take(inner);
+        let SetInner {
+            slots,
+            resources,
+            framed,
+            last_resource: _,
+            resource_ptrs: _,
+            ranges: _,
+        } = std::mem::take(inner);
         SETS[2].fetch_add(1, Relaxed);
         SETS[3].fetch_add(slots.len() as u64, Relaxed);
         if let Some(heap) = heap()
@@ -5011,5 +5064,61 @@ pub(super) mod tests {
             e.version.fetch_add(1, Release);
         }
         live.end();
+    }
+
+    #[test]
+    fn frameset_resource_dedup_stays_inline_for_small_sets_and_promotes_without_duplicates() {
+        fn add(
+            resources: &mut Vec<usize>,
+            last: &mut usize,
+            seen: &mut Option<crate::host::FastMap<usize, ()>>,
+            key: usize,
+        ) {
+            push_unique_resource(resources, last, seen, key, key, |&k| k);
+        }
+        let mut resources: Vec<usize> = Vec::new();
+        let mut last = 0usize;
+        let mut seen = None;
+
+        // Key 0 must not collide with default `last == 0`.
+        add(&mut resources, &mut last, &mut seen, 0);
+        add(&mut resources, &mut last, &mut seen, 0);
+        assert_eq!(resources, [0]);
+        assert!(seen.is_none());
+
+        // Consecutive repeats hit the O(1) `last` fast path and stay inline.
+        for _ in 0..10 {
+            add(&mut resources, &mut last, &mut seen, 100);
+        }
+        assert_eq!(resources, [0, 100]);
+        assert!(seen.is_none());
+
+        // Fill up to RESOURCE_SET_THRESHOLD (8) unique entries; repeats stay inline.
+        for k in 2..RESOURCE_SET_THRESHOLD {
+            add(&mut resources, &mut last, &mut seen, k * 100);
+        }
+        add(&mut resources, &mut last, &mut seen, 100);
+        add(&mut resources, &mut last, &mut seen, 300);
+        assert_eq!(resources.len(), RESOURCE_SET_THRESHOLD);
+        assert!(seen.is_none());
+
+        // Next unique entry promotes to the hash set seeded with all prior keys.
+        add(&mut resources, &mut last, &mut seen, 900);
+        assert_eq!(resources.len(), RESOURCE_SET_THRESHOLD + 1);
+        assert!(seen.is_some());
+
+        // Re-inserting keys from both before and after promotion adds no duplicates.
+        add(&mut resources, &mut last, &mut seen, 0);
+        add(&mut resources, &mut last, &mut seen, 100);
+        add(&mut resources, &mut last, &mut seen, 700);
+        add(&mut resources, &mut last, &mut seen, 900);
+        for k in 10..64 {
+            add(&mut resources, &mut last, &mut seen, k * 100);
+            add(&mut resources, &mut last, &mut seen, k * 100);
+            add(&mut resources, &mut last, &mut seen, 100);
+        }
+        assert_eq!(resources.len(), RESOURCE_SET_THRESHOLD + 1 + (64 - 10));
+        let unique: std::collections::HashSet<usize> = resources.iter().copied().collect();
+        assert_eq!(unique.len(), resources.len());
     }
 }

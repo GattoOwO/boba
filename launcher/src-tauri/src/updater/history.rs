@@ -140,6 +140,7 @@ fn eligible(source: Source, releases: Vec<GitHubRelease>) -> Vec<UpdateInfo> {
     versions.into_values().rev().collect()
 }
 
+#[allow(dead_code)]
 fn list(source: Source) -> Result<Vec<UpdateInfo>> {
     let suffix = match source {
         Source::GitHub => "?per_page=100",
@@ -148,10 +149,12 @@ fn list(source: Source) -> Result<Vec<UpdateInfo>> {
     Ok(eligible(source, fetch(source, suffix)?))
 }
 
+/// Offline custom build: no remote rollback feed is queried.
 pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
-    previous_releases_with(list)
+    Ok(Vec::new())
 }
 
+#[allow(dead_code)]
 fn previous_releases_with(mut fetch_list: impl FnMut(Source) -> Result<Vec<UpdateInfo>>) -> Result<Vec<UpdateInfo>> {
     let mut answered = false;
     let result = first_available(|source| {
@@ -169,13 +172,19 @@ fn previous_releases_with(mut fetch_list: impl FnMut(Source) -> Result<Vec<Updat
 // The checksum authenticates the ZIP against the release metadata. Check the
 // actual payload as well to catch mislabelled or mixed release artifacts.
 pub(super) fn build_stamp(exe: &[u8]) -> Result<&[u8]> {
-    ensure!(exe.starts_with(b"MZ"), "Not a VODKA executable");
+    ensure!(exe.starts_with(b"MZ"), "Not a BOBA executable");
     let mut stamp = None;
-    for (offset, _) in exe.iter().enumerate().filter(|(_, b)| **b == b'V') {
-        let Some(id) = exe[offset..]
-            .strip_prefix(b"VODKA-BUILD-ID:")
-            .and_then(|tail| tail.get(..28))
-        else {
+    for (offset, byte) in exe.iter().enumerate() {
+        let id = match *byte {
+            b'B' => exe[offset..]
+                .strip_prefix(b"BOBA-BUILD-ID:")
+                .and_then(|tail| tail.get(..28)),
+            b'V' => exe[offset..]
+                .strip_prefix(b"VODKA-BUILD-ID:")
+                .and_then(|tail| tail.get(..28)),
+            _ => None,
+        };
+        let Some(id) = id else {
             continue;
         };
         if id[..12].iter().all(u8::is_ascii_hexdigit)
@@ -185,12 +194,12 @@ pub(super) fn build_stamp(exe: &[u8]) -> Result<&[u8]> {
         {
             ensure!(
                 stamp.is_none_or(|prev| prev == id),
-                "Conflicting VODKA build IDs"
+                "Conflicting BOBA build IDs"
             );
             stamp = Some(id);
         }
     }
-    stamp.context("Missing VODKA build ID")
+    stamp.context("Missing BOBA build ID")
 }
 
 // A suffix alone does not prove this is a self-update artifact. The runner

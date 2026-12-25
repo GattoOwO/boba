@@ -102,6 +102,14 @@ fn queue_taa_for_switch(opts: &mut [Opt]) -> bool {
     false
 }
 
+/// Whether the title's manual texture mip bias (`-1.5` on Series S, `0` on
+/// Series X) should be held at `0.0` under external temporal upscalers. A value
+/// explicitly chosen by the player always wins.
+/// Adapted from `recompdev/tequila` v0.6.0 (`e3144761`, GPL-3.0-or-later).
+fn title_mip_bias_left_out(key: &str, written: Option<f64>, title: Option<f64>, left_out: impl Fn() -> bool) -> bool {
+    key == "manual_mip_bias" && written.is_none() && title.is_some_and(|t| t < 0.0) && left_out()
+}
+
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
@@ -119,6 +127,16 @@ impl Opt {
             return Some(3.0);
         }
         let value = self.written();
+        if title_mip_bias_left_out(self.def.key, value, title, larp_gpu::dlss::leaves_out_mip_bias) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    title,
+                    "settings: manual_mip_bias held at 0 under external upscalers (LARP_TITLE_MIP_BIAS=1 keeps the title's)"
+                );
+            });
+            return Some(0.0);
+        }
         if protect && self.def.key == "taa" && value == Some(0.0) {
             static NOTE: std::sync::Once = std::sync::Once::new();
             NOTE.call_once(|| tracing::warn!(
@@ -2944,5 +2962,16 @@ mod tests {
         }
         assert_eq!(parse(def, "0.75").unwrap(), Some(1), "a number names its choice too");
         assert_eq!(parse(def, "0.25"), Some(Some(3)));
+    }
+
+    #[test]
+    fn the_titles_sharpness_by_hand_goes_only_under_our_upscalers_and_never_the_players() {
+        let left_out = |written, title, ours| title_mip_bias_left_out("manual_mip_bias", written, title, || ours);
+        assert!(left_out(None, Some(-1.5), true));
+        assert!(!left_out(None, Some(-1.5), false));
+        assert!(!left_out(None, Some(0.0), true));
+        assert!(!left_out(Some(-1.0), Some(-1.5), true));
+        assert!(!left_out(None, None, true));
+        assert!(!title_mip_bias_left_out("lod_scale", None, Some(-1.5), || true));
     }
 }

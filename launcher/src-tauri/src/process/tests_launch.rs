@@ -127,7 +127,7 @@ fn title_executable_is_never_the_runner_for_play_or_preparation() {
     let root = temp.path();
     let mut cfg = shader_config(root);
     let folder = cfg.paths.game_dir.clone();
-    for name in ["vodka.exe", "larp.exe", "my-runtime.exe"] {
+    for name in ["boba.exe", "vodka.exe", "larp.exe", "my-runtime.exe"] {
         let runner = folder.join(name);
         fs::write(&runner, b"runner").unwrap();
         assert_eq!(runtime_dir(&runner).unwrap(), folder);
@@ -138,7 +138,7 @@ fn title_executable_is_never_the_runner_for_play_or_preparation() {
     cfg.paths.larp_exe = title.clone();
     assert!(!config::migrate_core_exe(&mut cfg.paths, Some(&folder)));
     assert_eq!(cfg.paths.larp_exe, title);
-    let message = "Check the VODKA core in Settings → Launcher → Folders.";
+    let message = "Check the BOBA core in Settings → Launcher → Folders.";
     assert_eq!(runtime_dir(&title).unwrap_err().to_string(), message);
     for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
         let err = prepare_command(&cfg, root, kind).unwrap_err();

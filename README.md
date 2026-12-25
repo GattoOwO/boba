@@ -1,22 +1,34 @@
-# VODKA
+# BOBA
 
-**[🌐 vodka.build](https://vodka.build/)** · **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
+**BOBA** is a custom, offline-hardened Windows x64 Direct3D 12 compatibility runtime and desktop launcher for running an Xbox Series title natively on PC. Built on **VODKA** (`v0.9.1`) and selectively integrating open-source GPL-3.0-or-later optimizations from **larp-more-better (LMB)**, **PengVIn**, **Tequila**, **VIctory Bogdy**, and **LarpCity** (see [ATTRIBUTION.md](ATTRIBUTION.md)).
 
-> [!CAUTION]
-> **Official downloads only — the ONLY official VODKA website is [vodka.build](https://vodka.build/).** Any other site claiming to be VODKA is fake. Impersonators have distributed malware alongside the launcher.
->
-> Download VODKA only from **[vodka.build](https://vodka.build/)**, **[GitHub Releases](https://github.com/skuza-oss/vodka/releases)**, or the official mirror **[git.gtahub.st/skuza/vodka](https://git.gtahub.st/skuza/vodka)**. Always verify your download against `SHA256SUMS.txt` from the same release before running it.
+**This repository and its release archive contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own legally obtained copy of the title and download official vendor runtimes (D3D12 Agility SDK, SDL3, DLSS, FSR, XeSS) via the launcher's verified SHA-256 runtime installer. The project is independent of the title's developer and publisher.
 
-VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.
+## Highlights in BOBA v1.0.0
 
-**This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title. The project is independent of the game's developer and publisher. The layer uses replacement HLSL written by hand or adapted from the layer's own shader translation output. See `shaders/replace/README.md` in the source tree.
+- **Offline-hardened launcher (`boba-launcher.exe`)**: remote self-update and third-party update checks are disabled; official vendor runtimes remain downloadable with SHA-256 verification.
+- **Universal `x86-64-v3` + Fat-LTO builds with runtime AVX-512F / AVX2+FMA+POPCNT dispatch**: runs across modern AMD and Intel x64 CPUs while automatically lighting up AVX-512F on supported CPUs (e.g., Zen 4/5).
+- **Ported PengVIn CPU, audio, visibility & contention optimizations** (`apps/larp/src/pengvin_opt/`, independently toggleable via `LARP_PENGVIN_MIXER`, `LARP_PENGVIN_JOBS`, `LARP_PENGVIN_VISIBILITY`, `LARP_PENGVIN_CONTENTION` without invalidating the shader cache).
+- **Ported LMB, Tequila & VIctory Bogdy improvements**: AVX-512F/AVX2 software occlusion rasterizer, `T_Update` HLE & join-wake optimizations, wide-small shadow optimization, Series S manual mip-bias suppression under external upscalers (`LARP_TITLE_MIP_BIAS`), GPU keep-awake behind pause menus (`LARP_CARD_AWAKE`), hair sun self-shadowing (`LARP_HAIR_SUN_SHADOW`), high-resolution timer sleeps (`LARP_HIRES_SLEEP`), per-monitor DPI awareness, and event-driven GameInput arrivals.
+- **Preserved warm shader-cache compatibility**: `boba.exe shader-key` keeps manifest `50b0c247e2849ec4` (`25,904` programs).
 
-## Community & support
+## Quick Start (Portable ZIP)
 
-- Official website: [vodka.build](https://vodka.build/)
-- Chat, help and news: [VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)
-- Support development: [Ko-fi](https://ko-fi.com/skuza)
-- Mirror (code and releases, used by the launcher when GitHub is down): [git.gtahub.st/skuza/vodka](https://git.gtahub.st/skuza/vodka)
+1. Download `boba-win64.zip` and `SHA256SUMS.txt` from the [Releases](../../releases) page.
+2. Verify the download in PowerShell:
+   ```powershell
+   Get-FileHash -Algorithm SHA256 .\boba-win64.zip
+   ```
+3. Extract `boba-win64.zip` to a writable folder outside your game directory.
+4. Run `boba-launcher.exe`, point **Settings → Launcher → Folders** at your game directory, and let the launcher install the required official vendor runtimes (Agility SDK, DLSS/FSR/XeSS, SDL3).
+
+## License & Attribution
+
+Licensed under the **GNU General Public License v3.0 or later** ([LICENSE](LICENSE)). Full upstream project and contributor credits are listed in [ATTRIBUTION.md](ATTRIBUTION.md).
+
+---
+
+## Upstream Technical Reference (Inherited from VODKA)
 
 ## Requirements
 

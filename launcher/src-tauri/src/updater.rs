@@ -72,7 +72,7 @@ impl Source {
         }
     }
 }
-pub const ASSET_NAME: &str = "vodka-win64.zip";
+pub const ASSET_NAME: &str = "boba-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -347,7 +347,7 @@ fn http_client(timeout: Duration) -> Result<Client> {
         }))
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
-        .user_agent(format!("VODKA-Launcher/{CURRENT_VERSION}"))
+        .user_agent(format!("BOBA-Launcher/{CURRENT_VERSION}"))
         .build()
         .context("Creating HTTP client for updater")
 }
@@ -388,10 +388,23 @@ fn first_available<T>(mut request: impl FnMut(Source) -> Result<T>) -> Result<T>
     bail!("No release source available. {}", failures.join(". "))
 }
 
+/// Offline custom build: never contacts discontinued external update hosts.
 pub fn check() -> Result<UpdateInfo> {
-    first_available(check_source)
+    Ok(UpdateInfo {
+        current_version: CURRENT_VERSION.to_owned(),
+        latest_version: CURRENT_VERSION.to_owned(),
+        update_available: false,
+        release_name: format!("BOBA v{CURRENT_VERSION} (Custom Build)"),
+        release_url: String::new(),
+        notes: "Remote auto-updates are disabled in BOBA for safety.".to_owned(),
+        asset_url: None,
+        asset_size: None,
+        checksums_url: None,
+        source: "Offline".to_owned(),
+    })
 }
 
+#[allow(dead_code)]
 fn check_source(source: Source) -> Result<UpdateInfo> {
     history::release(source, None)
 }
@@ -961,8 +974,13 @@ fn download_with_resolver<T>(
     }
 }
 
-/// Resolve the selected tag again. Only the official release hosts determine what to install.
-pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
+/// Remote self-updates are disabled in BOBA to avoid connecting to discontinued domains.
+pub fn install_and_restart(_app: &AppHandle, _base: &Path, _core_exe: &Path, _version: Option<&str>) -> Result<UpdateInfo> {
+    bail!("Remote auto-updates are disabled in BOBA (offline custom build).")
+}
+
+#[allow(dead_code)]
+fn install_and_restart_disabled(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
     let info = match version {
         Some(tag) => history::rollback(tag)?,
         None => check()?,
@@ -1575,11 +1593,11 @@ mod tests {
     #[test]
     fn parses_sha256sums_lines() {
         let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
-        let text = format!("# release sums\n{hash}  vodka-win64.zip\n");
+        let text = format!("# release sums\n{hash}  {ASSET_NAME}\n");
         assert_eq!(parse_checksum(&text, ASSET_NAME).as_deref(), Some(hash));
-        let star = format!("{} *dist/vodka-win64.zip\n", hash.to_uppercase());
+        let star = format!("{} *dist/{ASSET_NAME}\n", hash.to_uppercase());
         assert_eq!(parse_checksum(&star, ASSET_NAME).as_deref(), Some(hash));
-        assert_eq!(parse_checksum("badhash  vodka-win64.zip", ASSET_NAME), None);
+        assert_eq!(parse_checksum(&format!("badhash  {ASSET_NAME}"), ASSET_NAME), None);
     }
 
     #[test]

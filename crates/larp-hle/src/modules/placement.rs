@@ -72,7 +72,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, OwnedHandle};
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use crate::modules::files::host;
@@ -278,6 +278,222 @@ fn mode() -> Mode {
         }
         mode
     })
+}
+
+/// Maximum number of title DirectStorage streaming threads tracked for
+/// priority protection on shared `<=12T` CPUs (VODKA PR #56).
+const MAX_STREAMING_TIDS: usize = 32;
+/// Packed `(tid << 8) | (target as i8 as u8)` entries (`0` = empty).
+/// Packing both fields into one `AtomicU64` makes claim and target upgrades
+/// strictly atomic with zero torn reads across concurrent registrations.
+static STREAMING_TIDS: [AtomicU64; MAX_STREAMING_TIDS] =
+    [const { AtomicU64::new(0) }; MAX_STREAMING_TIDS];
+/// Monotonic counter bumped whenever `set_thread_priority` lowers a non-idle
+/// title thread below the render ceiling (`title_priority_max`). Allows
+/// [`promote_streaming_thread`] and [`promote_streaming_poll_thread`] to
+/// re-check with a single Acquire load on the hot path even if a streaming
+/// thread was demoted after its first DirectStorage call.
+static PRIORITY_DEMOTE_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn pack_streaming(tid: u32, target: i32) -> u64 {
+    let t = target.clamp(i8::MIN as i32, i8::MAX as i32) as i8 as u8;
+    (u64::from(tid) << 8) | u64::from(t)
+}
+
+#[inline]
+fn unpack_streaming(val: u64) -> (u32, i32) {
+    ((val >> 8) as u32, i32::from(val as u8 as i8))
+}
+
+fn register_streaming_tid(tid: u32, target: i32) -> bool {
+    if tid == 0 {
+        return false;
+    }
+    let want = pack_streaming(tid, target);
+    for slot in &STREAMING_TIDS {
+        let mut cur = slot.load(Acquire);
+        loop {
+            if cur == 0 {
+                match slot.compare_exchange(0, want, AcqRel, Acquire) {
+                    Ok(_) => return true,
+                    Err(actual) => {
+                        cur = actual;
+                        continue;
+                    }
+                }
+            }
+            let (cur_tid, cur_target) = unpack_streaming(cur);
+            if cur_tid == tid {
+                if target <= cur_target {
+                    return false;
+                }
+                match slot.compare_exchange(cur, want, AcqRel, Acquire) {
+                    Ok(_) => return false,
+                    Err(actual) => {
+                        cur = actual;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    false
+}
+
+fn has_streaming_tids() -> bool {
+    STREAMING_TIDS.iter().any(|slot| slot.load(Acquire) != 0)
+}
+
+fn streaming_tid_target(tid: u32) -> Option<i32> {
+    if tid == 0 {
+        return None;
+    }
+    for slot in &STREAMING_TIDS {
+        let cur = slot.load(Acquire);
+        if cur != 0 {
+            let (cur_tid, target) = unpack_streaming(cur);
+            if cur_tid == tid {
+                return Some(target);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+fn is_streaming_tid(tid: u32) -> bool {
+    streaming_tid_target(tid).is_some()
+}
+
+#[cfg(test)]
+fn unregister_streaming_tid(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    for slot in &STREAMING_TIDS {
+        let cur = slot.load(Acquire);
+        if cur != 0 && unpack_streaming(cur).0 == tid {
+            let _ = slot.compare_exchange(cur, 0, AcqRel, Relaxed);
+        }
+    }
+}
+
+/// Target priority for the title's DirectStorage status-polling thread
+/// (`LARP_STREAM_POLL_PRIORITY=above|normal|off`, default `above` = render tier).
+fn stream_poll_priority() -> Option<i32> {
+    static MODE: OnceLock<Option<i32>> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let ceiling = title_priority_max().unwrap_or(1);
+        match std::env::var("LARP_STREAM_POLL_PRIORITY").ok().as_deref().map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("false") || s == "-1" => None,
+            Some(s) if s.eq_ignore_ascii_case("normal") || s == "0" => Some(0),
+            Some(s) if s.eq_ignore_ascii_case("above") || s.eq_ignore_ascii_case("above_normal") || s == "1" => Some(ceiling),
+            Some(other) => {
+                tracing::warn!(value = other, "streaming: unknown LARP_STREAM_POLL_PRIORITY (use above, normal, or off); defaulting to above");
+                Some(ceiling)
+            }
+            None => Some(ceiling),
+        }
+    })
+}
+
+/// Promotes the calling title thread to match the active render ceiling
+/// (`title_priority_max`, default `ABOVE_NORMAL (+1)` on `<=12T`) when it
+/// actively drives DirectStorage submissions, without lifting unrelated
+/// `0/-1/-2` background threads. Re-checks only when `PRIORITY_DEMOTE_GEN`
+/// advances, so steady-state calls cost one atomic load and one branch.
+pub fn promote_streaming_thread() {
+    thread_local! {
+        static LAST_GEN: Cell<u64> = const { Cell::new(u64::MAX) };
+    }
+    let epoch = PRIORITY_DEMOTE_GEN.load(Acquire);
+    if LAST_GEN.get() == epoch {
+        return;
+    }
+    promote_streaming_thread_slow(&LAST_GEN, "dstorage", title_priority_max().unwrap_or(1));
+}
+
+/// Promotes the title's DirectStorage completion-polling thread (`status_result`)
+/// to `LARP_STREAM_POLL_PRIORITY` (default render tier `+1`; `normal` = `0`;
+/// `off` = no-op) on `<=12T` CPUs so completion polling is not starved behind
+/// `+1` render/translator threads.
+pub fn promote_streaming_poll_thread() {
+    thread_local! {
+        static LAST_GEN: Cell<u64> = const { Cell::new(u64::MAX) };
+    }
+    let epoch = PRIORITY_DEMOTE_GEN.load(Acquire);
+    if LAST_GEN.get() == epoch {
+        return;
+    }
+    let Some(target) = stream_poll_priority() else {
+        LAST_GEN.set(epoch);
+        return;
+    };
+    promote_streaming_thread_slow(&LAST_GEN, "dstorage-poll", target);
+}
+
+/// Disables Windows EcoQoS power throttling on the calling thread.
+pub(crate) fn disable_current_thread_power_throttling() -> bool {
+    disable_thread_power_throttling(current_thread())
+}
+
+#[cold]
+#[inline(never)]
+fn promote_streaming_thread_slow(
+    last_gen: &'static std::thread::LocalKey<Cell<u64>>,
+    role: &'static str,
+    target: i32,
+) {
+    if effective_frame_threads() > 12 {
+        last_gen.set(PRIORITY_DEMOTE_GEN.load(Acquire));
+        return;
+    }
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThreadId, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_IDLE,
+    };
+    let tid = unsafe { GetCurrentThreadId() };
+    // Register before reading `PRIORITY_DEMOTE_GEN` so a concurrent
+    // `set_thread_priority` either sees `tid` in `STREAMING_TIDS` and clamps it
+    // directly, or finishes its host demotion and bumps `PRIORITY_DEMOTE_GEN`
+    // so this check or the next DS call restores `target`.
+    let newly_registered = register_streaming_tid(tid, target);
+    let epoch = PRIORITY_DEMOTE_GEN.load(Acquire);
+    let thread = current_thread();
+    let eco_disabled = disable_thread_power_throttling(thread);
+    // SAFETY: pseudo-handle refers to the calling thread.
+    let cur = unsafe { GetThreadPriority(thread) };
+    if cur != i32::MAX && cur > THREAD_PRIORITY_IDLE && cur < target {
+        let ok = unsafe { SetThreadPriority(thread, target) != 0 };
+        static PROMOTED: AtomicU64 = AtomicU64::new(0);
+        let total = PROMOTED.fetch_add(1, Relaxed) + 1;
+        tracing::info!(
+            role,
+            tid,
+            old_priority = cur,
+            new_priority = target,
+            ok,
+            eco_disabled,
+            total,
+            "streaming: promoted title streaming thread to match render tier"
+        );
+    } else if newly_registered {
+        let msg = if cur <= THREAD_PRIORITY_IDLE {
+            "streaming: registered title streaming thread (left at idle tier)"
+        } else {
+            "streaming: registered title streaming thread (already at render tier)"
+        };
+        tracing::info!(
+            role,
+            tid,
+            priority = cur,
+            target,
+            eco_disabled,
+            "{msg}"
+        );
+    }
+    last_gen.set(epoch);
 }
 
 /// Reads the mode and, in fast or primary mode, which processors threads are
@@ -1018,18 +1234,54 @@ fn set_thread_priority(
     mmcss: bool,
     register: impl FnOnce() -> Option<ProAudio>,
 ) -> i32 {
-    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetThreadId};
-    let clamped = if priority >= THREAD_PRIORITY_TIME_CRITICAL {
+    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetThreadId, THREAD_PRIORITY_IDLE};
+    let stream_target = (effective_frame_threads() <= 12).then(|| title_priority_max().unwrap_or(1));
+    let mut blocked_stream_demotion = false;
+    let clamped = if priority >= THREAD_PRIORITY_TIME_CRITICAL || priority <= THREAD_PRIORITY_IDLE {
         priority
     } else {
-        match title_priority_max() {
+        let mut p = match title_priority_max() {
             Some(max_p) if priority > max_p => max_p,
             _ => priority,
+        };
+        if let Some(ceiling) = stream_target
+            && p < ceiling
+            && has_streaming_tids()
+        {
+            // SAFETY: host validates the handle; failure returns 0.
+            let tid = unsafe { GetThreadId(thread) };
+            if let Some(target) = streaming_tid_target(tid)
+                && p < target
+            {
+                p = target;
+                blocked_stream_demotion = true;
+                let eco_disabled = disable_thread_power_throttling(thread);
+                static BLOCKED: AtomicU64 = AtomicU64::new(0);
+                let total = BLOCKED.fetch_add(1, Relaxed) + 1;
+                if total <= 4 || total.is_power_of_two() {
+                    tracing::info!(
+                        tid,
+                        requested_priority = priority,
+                        clamped_priority = p,
+                        eco_disabled,
+                        total,
+                        "dstorage: kept title streaming thread at render tier (blocked demotion)"
+                    );
+                }
+            }
         }
+        p
     };
     let result = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, clamped);
     if result == 0 {
         return result;
+    }
+    if !blocked_stream_demotion
+        && let Some(target) = stream_target
+        && clamped > THREAD_PRIORITY_IDLE
+        && clamped < target
+    {
+        PRIORITY_DEMOTE_GEN.fetch_add(1, AcqRel);
     }
     if priority == THREAD_PRIORITY_TIME_CRITICAL {
         let eco_qos_disabled = disable_thread_power_throttling(thread);
@@ -1692,5 +1944,50 @@ pub(crate) mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn streaming_thread_promoted_when_demoted_before_or_after_first_call() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThreadId, GetThreadPriority, SetThreadPriority,
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        if super::effective_frame_threads() > 12 {
+            return;
+        }
+        let target = super::title_priority_max().unwrap_or(THREAD_PRIORITY_ABOVE_NORMAL);
+
+        // Case 1: demoted to -1 before first DirectStorage call -> promoted to target.
+        std::thread::spawn(move || {
+            let thread = super::current_thread();
+            let tid = unsafe { GetCurrentThreadId() };
+            assert_ne!(unsafe { SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL) }, 0);
+            super::promote_streaming_thread();
+            assert_eq!(unsafe { GetThreadPriority(thread) }, target);
+            assert!(super::is_streaming_tid(tid));
+            super::unregister_streaming_tid(tid);
+        })
+        .join()
+        .unwrap();
+
+        // Case 2: already at target on first call -> subsequent demotion is blocked.
+        std::thread::spawn(move || {
+            let thread = super::current_thread();
+            let tid = unsafe { GetCurrentThreadId() };
+            assert_ne!(unsafe { SetThreadPriority(thread, target) }, 0);
+            super::promote_streaming_thread();
+            assert!(super::is_streaming_tid(tid));
+            assert_ne!(super::set_thread_priority(thread, THREAD_PRIORITY_BELOW_NORMAL, false, || None), 0);
+            assert_eq!(unsafe { GetThreadPriority(thread) }, target);
+            // Case 3: external demotion + PRIORITY_DEMOTE_GEN bump recovers on next DS call.
+            assert_ne!(unsafe { SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL) }, 0);
+            super::PRIORITY_DEMOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            super::promote_streaming_thread();
+            assert_eq!(unsafe { GetThreadPriority(thread) }, target);
+            super::unregister_streaming_tid(tid);
+        })
+        .join()
+        .unwrap();
     }
 }

@@ -118,6 +118,7 @@ impl<J: Send + 'static> Workers<J> {
     /// A stream always maps to one FIFO. Timestamp after taking the sender
     /// lock so producer-side contention is not charged to the worker queue.
     pub(crate) fn send(&self, stream: usize, job: J) -> Result<(), J> {
+        super::super::waits::note_audio_thread();
         match self {
             Self::Plain(q) => q[stream % q.len()].send(job).map_err(|e| e.0),
             Self::Timed(q) => {

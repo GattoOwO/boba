@@ -59,6 +59,14 @@ const WATCHDOG_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd
 
 mod watchdog_table;
 mod stream_speed;
+mod tupdate_hle;
+
+/// Installs opt-in native task-graph scheduler fast paths (`LARP_TUPDATE_HLE=1`,
+/// ported from `larp-more-better` v0.8.1, GPL-3.0-or-later).
+pub fn tupdate_hle(blake3_hex: &str, base: usize) {
+    // SAFETY: verified retail image mapped before any title thread starts.
+    unsafe { tupdate_hle::install(blake3_hex, base) };
+}
 
 /// #1889: the worker at +0x27efac enters the title's recursive lock. Its
 /// contended path at +0xa7c3ee loops immediately when +0x6180 cannot retain
@@ -2594,7 +2602,7 @@ mod reflection_tile_tests {
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
-    let x = d2 * scale;
+    let x = d2 * scale * larp_hle::cardmem::stream_distance();
     // With none the title reads nothing (the pointer need not be one).
     let i = if n == 0 {
         0

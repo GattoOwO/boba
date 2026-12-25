@@ -82,21 +82,14 @@ pub(super) fn submit(frame: u64) {
                     }
                 });
                 let frame = crate::frame::current();
-                if LAST_TRIM.load(Relaxed) == frame {
-                    return;
-                }
-                if KEPT_BYTES.load(Relaxed) != 0 {
-                    let Some(mut guard) = Caller::Worker.acquire_write(&MIPS) else {
-                        return;
-                    };
-                    if LAST_TRIM.swap(frame, Relaxed) == frame {
-                        return;
-                    }
-                    if let Some(m) = guard.as_mut() {
-                        m.store.trim();
-                        sync_kept_bytes(m);
-                    }
-                } else if LAST_TRIM.swap(frame, Relaxed) == frame {
+                if !worker_trim(
+                    &MIPS,
+                    &LAST_TRIM,
+                    frame,
+                    KEPT_BYTES.load(Relaxed),
+                    kept_cap(),
+                    sample_trim,
+                ) {
                     return;
                 }
                 prepare(Caller::Worker);
@@ -115,6 +108,44 @@ pub(super) fn submit(frame: u64) {
             LAST_REQUEST.store(frame, Relaxed);
         }
     }
+}
+
+/// Background worker trim: samples card memory and heap holes outside `MIPS`,
+/// skips acquiring `MIPS.write()` on calm frames when no eviction is needed,
+/// and drops evicted `Stored` entries after releasing the handles write lock.
+fn worker_trim(
+    lock: &RwLock<Option<Mips>>,
+    last: &AtomicU64,
+    frame: u64,
+    kept: u64,
+    cap: Option<u64>,
+    sample: impl FnOnce() -> TrimSample,
+) -> bool {
+    if last.load(Relaxed) == frame {
+        return false;
+    }
+    if kept != 0 {
+        let snap = sample();
+        if trim_needed(kept, snap, cap) {
+            let Some(mut guard) = Caller::Worker.acquire_write(lock) else {
+                return false;
+            };
+            if last.swap(frame, Relaxed) == frame {
+                return false;
+            }
+            let retired = guard.as_mut().map(|m| {
+                let retired = m.store.trim_with_sample(frame, snap, cap);
+                if std::ptr::eq(lock, &MIPS) {
+                    sync_kept_bytes(m);
+                }
+                retired
+            });
+            drop(guard);
+            drop(retired);
+            return true;
+        }
+    }
+    last.swap(frame, Relaxed) != frame
 }
 
 // Optimized replay builds filter debug messages. Avoid timing and logging
@@ -231,17 +262,21 @@ fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Op
     });
     if has_sparse_kept {
         drop(guard);
+        let mut retired = Vec::new();
         let mut write = caller.acquire_write(lock)?;
         if let Some(m) = write.as_mut() {
-            let dropped = m
-                .store
-                .drop_where(crate::frame::current(), |s| rank(s.hosted.heap()).is_some());
+            let dropped = m.store.drop_where(
+                crate::frame::current(),
+                |s| rank(s.hosted.heap()).is_some(),
+                &mut retired,
+            );
             COMPACTED[2].fetch_add(dropped, Relaxed);
             if std::ptr::eq(lock, &MIPS) {
                 sync_kept_bytes(m);
             }
         }
         drop(write);
+        drop(retired);
         guard = caller.acquire_read(lock)?;
     }
     let m = guard.as_ref()?;

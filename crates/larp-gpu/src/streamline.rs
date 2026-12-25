@@ -424,7 +424,7 @@ pub(crate) fn skip_for_fg_off() {
 /// Sets Streamline up for `device`: right after the host device is made,
 /// before any swap chain.
 pub(crate) fn init(device: &ID3D12Device) {
-    load_mfg_unlocker();
+    load_mfg_unlocker(crate::vendor::blackwell_gpu());
     load_dlss_int8();
     let found = API.get_or_init(|| load(device));
     match found {
@@ -438,13 +438,322 @@ pub(crate) fn init(device: &ID3D12Device) {
     }
 }
 
+fn should_skip_mfg_unlocker_on_blackwell(blackwell: bool, force: Option<&str>) -> bool {
+    blackwell
+        && !force.is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        })
+}
+
+fn should_bypass_flip_metering(native_blackwell: bool, asked: Option<&str>) -> bool {
+    match asked.map(str::trim) {
+        None | Some("") => native_blackwell,
+        Some(v) => match v.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => false,
+            "0" | "off" | "false" | "no" => true,
+            _ => {
+                tracing::warn!(
+                    value = v,
+                    "LARP_SL_FLIP_METERING: unrecognized value, using platform default"
+                );
+                native_blackwell
+            }
+        },
+    }
+}
+
+/// Intercepts `NvAPI_SetFlipConfig` (`0xF3148C42`) and `NvAPI_GetFlipConfigCaps`
+/// (`0x6194B19D`) inside `sl.dlss_g.dll` so Streamline falls back to its built-in
+/// CPU pacer (`thread.pacer`) on Blackwell drivers where `nvwgf2umx.dll` faults on
+/// secondary `ID3D12CommandQueue` instances with a null flip-metering context.
+mod flip_metering {
+    use std::ffi::{CStr, c_void};
+    use std::sync::Once;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows_sys::Win32::Foundation::{FARPROC, HMODULE};
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        IMAGE_DIRECTORY_ENTRY_IAT, IMAGE_NT_HEADERS64, IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+    };
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleW, GetProcAddress, LoadLibraryA, LoadLibraryExW, LoadLibraryW,
+    };
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::ProcessStatus::{GetModuleInformation, MODULEINFO};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    pub(super) const NVAPI_SET_FLIP_CONFIG: u32 = 0xF314_8C42;
+    pub(super) const NVAPI_GET_FLIP_CONFIG_CAPS: u32 = 0x6194_B19D;
+
+    type NvapiQueryInterfaceFn = unsafe extern "C" fn(u32) -> *mut c_void;
+
+    static REAL_NVAPI_QI: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn filter_nvapi_query(
+        id: u32,
+        forward: impl FnOnce(u32) -> *mut c_void,
+    ) -> *mut c_void {
+        if id == NVAPI_SET_FLIP_CONFIG || id == NVAPI_GET_FLIP_CONFIG_CAPS {
+            static LOG: Once = Once::new();
+            LOG.call_once(|| {
+                tracing::info!(
+                    "Streamline: hardware flip metering bypassed on Blackwell; DLSS Frame Generation uses Streamline CPU pacing (LARP_SL_FLIP_METERING=1 overrides)"
+                );
+            });
+            return std::ptr::null_mut();
+        }
+        forward(id)
+    }
+
+    unsafe extern "C" fn dlssg_nvapi_query_interface(id: u32) -> *mut c_void {
+        filter_nvapi_query(id, |query_id| {
+            let real = REAL_NVAPI_QI.load(Ordering::Acquire);
+            if real == 0 {
+                return std::ptr::null_mut();
+            }
+            // SAFETY: stored from a non-null `GetProcAddress(..., "nvapi_QueryInterface")` resolution.
+            let func = unsafe { std::mem::transmute::<usize, NvapiQueryInterfaceFn>(real) };
+            // SAFETY: forwards the caller's interface ID with NVAPI's query ABI.
+            unsafe { func(query_id) }
+        })
+    }
+
+    pub(super) fn is_nvapi_query_name(proc_name: *const u8) -> bool {
+        if proc_name.is_null() || (proc_name as usize) <= usize::from(u16::MAX) {
+            return false;
+        }
+        // SAFETY: Win32 `GetProcAddress` treats non-null pointers above 0xFFFF as NUL-terminated ANSI names.
+        unsafe { CStr::from_ptr(proc_name.cast()) == c"nvapi_QueryInterface" }
+    }
+
+    pub(super) unsafe extern "system" fn dlssg_get_proc_address(
+        module: HMODULE,
+        proc_name: *const u8,
+    ) -> FARPROC {
+        // SAFETY: exact `GetProcAddress` ABI and caller arguments.
+        let resolved = unsafe { GetProcAddress(module, proc_name) };
+        let Some(real) = resolved else {
+            return None;
+        };
+        if is_nvapi_query_name(proc_name) {
+            REAL_NVAPI_QI.store(real as usize, Ordering::Release);
+            // SAFETY: function pointer cast to Win32 `FARPROC` slot representation.
+            let wrapper: unsafe extern "system" fn() -> isize = unsafe {
+                std::mem::transmute(dlssg_nvapi_query_interface as *const ())
+            };
+            return Some(wrapper);
+        }
+        Some(real)
+    }
+
+    unsafe extern "system" fn hooked_load_library_w(name: *const u16) -> HMODULE {
+        // SAFETY: exact `LoadLibraryW` ABI and caller argument.
+        let module = unsafe { LoadLibraryW(name) };
+        on_module_loaded(module);
+        module
+    }
+
+    unsafe extern "system" fn hooked_load_library_a(name: *const u8) -> HMODULE {
+        // SAFETY: exact `LoadLibraryA` ABI and caller argument.
+        let module = unsafe { LoadLibraryA(name) };
+        on_module_loaded(module);
+        module
+    }
+
+    unsafe extern "system" fn hooked_load_library_ex_w(
+        name: *const u16,
+        file: HMODULE,
+        flags: u32,
+    ) -> HMODULE {
+        // SAFETY: exact `LoadLibraryExW` ABI and caller arguments.
+        let module = unsafe { LoadLibraryExW(name, file, flags) };
+        on_module_loaded(module);
+        module
+    }
+
+    fn on_module_loaded(loaded: HMODULE) {
+        if loaded.is_null() {
+            return;
+        }
+        // SAFETY: static wide module basenames, without taking a reference.
+        let (common, dlssg) = unsafe {
+            (
+                GetModuleHandleW(windows_sys::w!("sl.common.dll")),
+                GetModuleHandleW(windows_sys::w!("sl.dlss_g.dll")),
+            )
+        };
+        if !common.is_null() && loaded == common {
+            arm_loader_imports(common);
+        }
+        if !dlssg.is_null() && loaded == dlssg {
+            patch_dlssg_module(dlssg);
+        }
+    }
+
+    pub(super) fn arm_interposer(interposer: HMODULE) {
+        if !arm_loader_imports(interposer) {
+            tracing::warn!(
+                "Streamline: could not arm sl.interposer.dll loader imports for flip-metering bypass"
+            );
+        }
+        patch_loaded_dlssg();
+    }
+
+    pub(super) fn patch_loaded_dlssg() {
+        // SAFETY: static wide module basename, without taking a reference.
+        let dlssg = unsafe { GetModuleHandleW(windows_sys::w!("sl.dlss_g.dll")) };
+        if !dlssg.is_null() {
+            patch_dlssg_module(dlssg);
+        }
+    }
+
+    fn arm_loader_imports(module: HMODULE) -> bool {
+        let mut any = false;
+        for (name, replacement) in [
+            (c"LoadLibraryW", hooked_load_library_w as *const () as usize),
+            (c"LoadLibraryExW", hooked_load_library_ex_w as *const () as usize),
+            (c"LoadLibraryA", hooked_load_library_a as *const () as usize),
+        ] {
+            if patch_kernel32_import(module, name, replacement) {
+                any = true;
+            }
+        }
+        any
+    }
+
+    fn patch_dlssg_module(dlssg: HMODULE) {
+        if !patch_kernel32_import(
+            dlssg,
+            c"GetProcAddress",
+            dlssg_get_proc_address as *const () as usize,
+        ) {
+            tracing::warn!(
+                "Streamline: could not patch GetProcAddress in sl.dlss_g.dll for flip-metering bypass"
+            );
+        }
+    }
+
+    fn swap_iat_slot(
+        address: usize,
+        expected: usize,
+        desired: usize,
+    ) -> Result<(), &'static str> {
+        let mut prior = 0u32;
+        // SAFETY: aligned pointer inside a live module's IAT.
+        if unsafe { VirtualProtect(address as _, size_of::<usize>(), PAGE_READWRITE, &mut prior) }
+            == 0
+        {
+            return Err("VirtualProtect RW failed");
+        }
+        let exchange = |from, to| {
+            // SAFETY: aligned IAT entry is writable until page protection is restored.
+            unsafe { AtomicUsize::from_ptr(address as *mut usize) }
+                .compare_exchange(from, to, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        };
+        let changed = exchange(expected, desired);
+        let mut ignored = 0u32;
+        // SAFETY: restoring original protection on the same aligned IAT slot.
+        if unsafe { VirtualProtect(address as _, size_of::<usize>(), prior, &mut ignored) } != 0 {
+            return changed.then_some(()).ok_or("IAT slot changed concurrently");
+        }
+        if changed {
+            exchange(desired, expected);
+        }
+        // SAFETY: retry restoring original protection so an IAT page is never left writable.
+        if unsafe { VirtualProtect(address as _, size_of::<usize>(), prior, &mut ignored) } == 0 {
+            tracing::error!("Streamline: cannot restore IAT page protection after retry");
+            std::process::abort();
+        }
+        Err("VirtualProtect restore failed")
+    }
+
+    fn patch_kernel32_import(module: HMODULE, export: &CStr, replacement: usize) -> bool {
+        if module.is_null() {
+            return false;
+        }
+        let mut info = MODULEINFO::default();
+        // SAFETY: current process handle, live loaded module and local `MODULEINFO`.
+        if unsafe {
+            GetModuleInformation(
+                GetCurrentProcess(),
+                module,
+                &mut info,
+                size_of::<MODULEINFO>() as u32,
+            )
+        } == 0
+            || info.lpBaseOfDll != module
+            || info.SizeOfImage < 64
+        {
+            return false;
+        }
+        let base = module.cast::<u8>();
+        let size = info.SizeOfImage as usize;
+        // SAFETY: mapped PE DOS header fits within `SizeOfImage >= 64`.
+        let offset = unsafe { base.add(0x3c).cast::<u32>().read_unaligned() } as usize;
+        if offset.saturating_add(size_of::<IMAGE_NT_HEADERS64>()) > size {
+            return false;
+        }
+        // SAFETY: bounds-checked NT headers within the mapped image.
+        let nt = unsafe { base.add(offset).cast::<IMAGE_NT_HEADERS64>().read_unaligned() };
+        if nt.Signature != 0x4550
+            || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC
+            || nt.OptionalHeader.NumberOfRvaAndSizes <= u32::from(IMAGE_DIRECTORY_ENTRY_IAT)
+        {
+            return false;
+        }
+        let dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT as usize];
+        let start = dir.VirtualAddress as usize;
+        let end = start.saturating_add(dir.Size as usize);
+        let step = size_of::<usize>();
+        if start == 0 || end > size || !start.is_multiple_of(step) || !end.is_multiple_of(step) {
+            return false;
+        }
+        // SAFETY: `kernel32.dll` stays loaded for the lifetime of the process.
+        let kernel = unsafe { GetModuleHandleW(windows_sys::w!("kernel32.dll")) };
+        if kernel.is_null() {
+            return false;
+        }
+        // SAFETY: live `kernel32.dll` and NUL-terminated export name.
+        let Some(original) = (unsafe { GetProcAddress(kernel, export.as_ptr().cast()) }) else {
+            return false;
+        };
+        let original = original as usize;
+        let mut matched = false;
+        for slot_rva in (start..end).step_by(step) {
+            // SAFETY: aligned pointer inside the bounds-checked IAT directory.
+            let ptr = unsafe { base.add(slot_rva).cast::<usize>() };
+            // SAFETY: Windows loader initialized the IAT before returning the module.
+            let current = unsafe { ptr.read() };
+            if current == replacement {
+                matched = true;
+            } else if current == original && swap_iat_slot(ptr as usize, original, replacement).is_ok()
+            {
+                matched = true;
+            }
+        }
+        matched
+    }
+}
+
 /// Loads the DLL requested by the user for the life of the process. Title
 /// startup calls this before creating an NVIDIA device. `init` also calls
 /// it before `slInit`.
-pub(crate) fn load_mfg_unlocker() {
+pub(crate) fn load_mfg_unlocker(blackwell: bool) {
     static LOAD: std::sync::Once = std::sync::Once::new();
     LOAD.call_once(|| {
         let Some(path) = std::env::var_os("LARP_MFG_UNLOCKER").filter(|p| !p.is_empty()) else { return };
+        if should_skip_mfg_unlocker_on_blackwell(
+            blackwell,
+            std::env::var("LARP_MFG_UNLOCKER_FORCE").ok().as_deref(),
+        ) {
+            tracing::info!(
+                "MFG Unlocker: not loaded; RTX 50 supports Multi-Frame Generation natively (LARP_MFG_UNLOCKER_FORCE=1 overrides)"
+            );
+            return;
+        }
         if dlss_int8_wanted() && dlss_int8_fg() {
             tracing::info!(
                 "MFG Unlocker: not loaded; DLSS INT8 provides frame generation (the two crash together; LARP_DLSS_INT8_FG)"
@@ -696,6 +1005,13 @@ fn load(device: &ID3D12Device) -> Result<Api, Refused> {
     if module.is_null() {
         return Err(format!("{} would not load", interposer.display()).into());
     }
+    let bypass_flip_metering = should_bypass_flip_metering(
+        !crate::host::on_wine() && crate::vendor::blackwell_gpu(),
+        std::env::var("LARP_SL_FLIP_METERING").ok().as_deref(),
+    );
+    if bypass_flip_metering {
+        flip_metering::arm_interposer(module);
+    }
     let export = |name: &CStr| {
         // SAFETY: a loaded module and a terminated name.
         unsafe { GetProcAddress(module, name.as_ptr().cast()) }
@@ -781,8 +1097,14 @@ fn load(device: &ID3D12Device) -> Result<Api, Refused> {
         if result != 0 {
             return Err(Refused { cause: Cause::Unsupported(result), why: support_error(result) });
         }
+        if bypass_flip_metering {
+            flip_metering::patch_loaded_dlssg();
+        }
         // SAFETY: the host device, which lives as long as the process.
         let result = unsafe { set_device(device.as_raw()) };
+        if bypass_flip_metering {
+            flip_metering::patch_loaded_dlssg();
+        }
         if result != 0 {
             return Err(format!("slSetD3DDevice: result {result}").into());
         }
@@ -1571,5 +1893,70 @@ mod tests {
     fn dlssg_rearm_fails_without_streamline() {
         assert!(super::api().is_none());
         assert_eq!(super::dlssg_rearm(2), None);
+    }
+
+    #[test]
+    fn blackwell_skips_mfg_unlocker_unless_forced() {
+        for force in [None, Some(""), Some("0"), Some("off"), Some("false")] {
+            assert!(super::should_skip_mfg_unlocker_on_blackwell(true, force));
+            assert!(!super::should_skip_mfg_unlocker_on_blackwell(false, force));
+        }
+        for force in ["1", "on", "ON", "true", " Yes "] {
+            assert!(!super::should_skip_mfg_unlocker_on_blackwell(true, Some(force)));
+            assert!(!super::should_skip_mfg_unlocker_on_blackwell(false, Some(force)));
+        }
+    }
+
+    #[test]
+    fn flip_metering_bypass_defaults_to_native_blackwell_and_respects_overrides() {
+        for unset in [None, Some(""), Some("invalid")] {
+            assert!(super::should_bypass_flip_metering(true, unset));
+            assert!(!super::should_bypass_flip_metering(false, unset));
+        }
+        for force_on in ["1", "on", "TRUE", " yes "] {
+            assert!(!super::should_bypass_flip_metering(true, Some(force_on)));
+            assert!(!super::should_bypass_flip_metering(false, Some(force_on)));
+        }
+        for force_off in ["0", "off", "FALSE", " no "] {
+            assert!(super::should_bypass_flip_metering(true, Some(force_off)));
+            assert!(super::should_bypass_flip_metering(false, Some(force_off)));
+        }
+    }
+
+    #[test]
+    fn flip_metering_query_filter_blocks_only_flip_config_interfaces() {
+        use super::flip_metering::{
+            NVAPI_GET_FLIP_CONFIG_CAPS, NVAPI_SET_FLIP_CONFIG, dlssg_get_proc_address,
+            filter_nvapi_query, is_nvapi_query_name,
+        };
+        assert!(!is_nvapi_query_name(std::ptr::null()));
+        assert!(!is_nvapi_query_name(1 as *const u8));
+        assert!(!is_nvapi_query_name(usize::from(u16::MAX) as *const u8));
+        assert!(!is_nvapi_query_name(c"GetCurrentThreadId".as_ptr().cast()));
+        assert!(is_nvapi_query_name(c"nvapi_QueryInterface".as_ptr().cast()));
+
+        let sentinel = 0x1234usize as *mut std::ffi::c_void;
+        assert!(filter_nvapi_query(NVAPI_SET_FLIP_CONFIG, |_| panic!("must not forward")).is_null());
+        assert!(
+            filter_nvapi_query(NVAPI_GET_FLIP_CONFIG_CAPS, |_| panic!("must not forward")).is_null()
+        );
+        assert_eq!(filter_nvapi_query(0x548C_224F, |_| sentinel), sentinel);
+
+        // SAFETY: `kernel32.dll` is loaded; tests null, ordinal, and valid export names.
+        unsafe {
+            let kernel =
+                windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(windows_sys::w!(
+                    "kernel32.dll"
+                ));
+            assert!(!kernel.is_null());
+            assert!(dlssg_get_proc_address(kernel, std::ptr::null()).is_none());
+            let real = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                kernel,
+                c"GetCurrentThreadId".as_ptr().cast(),
+            );
+            let passthrough =
+                dlssg_get_proc_address(kernel, c"GetCurrentThreadId".as_ptr().cast());
+            assert_eq!(passthrough.map(|f| f as usize), real.map(|f| f as usize));
+        }
     }
 }

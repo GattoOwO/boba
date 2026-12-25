@@ -199,7 +199,7 @@ fn is_bundled_shader_dir(larp_exe: PathBuf, path: PathBuf) -> bool {
 #[tauri::command]
 async fn check_bundled_shaders(larp_exe: PathBuf) -> Reply<()> {
     async_runtime::spawn_blocking(move || {
-        let root = larp_exe.parent().context("Check the VODKA core in Settings → Launcher → Folders.");
+        let root = larp_exe.parent().context("Check the BOBA core in Settings → Launcher → Folders.");
         reply(root.and_then(pcsetup::shaders::ensure_bundled_shaders))
     })
     .await
@@ -233,7 +233,7 @@ fn freeze_for_update<T>(state: &Launcher, update: impl FnOnce() -> Result<T>) ->
     let (_operation, mut frozen) =
         begin_operation(state, "Another installation or update is already in progress")
             .map_err(anyhow::Error::msg)?;
-    ensure!(!state.runner.busy(), "Stop VODKA before installing an update");
+    ensure!(!state.runner.busy(), "Stop BOBA before installing an update");
     // A PC probe may be waiting on the NVIDIA driver. Never freeze editing
     // behind it. New probes must pass the settings gate after taking this lock.
     let checks = state.pc_checks.try_lock()
@@ -564,7 +564,7 @@ fn runtime_operation(
     };
     if state.runner.busy() {
         return Err(instance::InstallBusy(
-            "Stop the current VODKA operation before installing runtimes".into(),
+            "Stop the current BOBA operation before installing runtimes".into(),
         ).into());
     }
     let root = process::runtime_dir(exe)?;
@@ -755,15 +755,9 @@ async fn install_update(
     .map_err(|error| error.to_string())?
 }
 
-/// Community links the launcher may open. Only these fixed URLs are accepted.
+/// External links the launcher may open. Discontinued upstream URLs are omitted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("sdk-license", "https://learn.microsoft.com/legal/windows-sdk/license"),
-    ("releases", "https://github.com/skuza-oss/vodka/releases"),
-    ("report-issue", diagnostics::ISSUE_URL),
-    ("website", "https://vodka.build/"),
-    ("fluxer", "https://fluxer.gg/KWtkSeP9"),
-    ("kofi", "https://ko-fi.com/skuza"),
-    ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     ("virage", "https://github.com/VIrage-bench/VIrage"),
 ];
@@ -957,9 +951,9 @@ fn open_cache_rejects_missing_or_relative_paths_without_creating_them() {
 }
 
 /// The build's identity (`build.rs`), kept in the executable as
-/// `VODKA-BUILD-ID:<id>;` for scripts/build-release.ps1 to check.
+/// `BOBA-BUILD-ID:<id>;` for release checks.
 #[used]
-static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
+static BUILD_ID: &str = concat!("BOBA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
 fn startup_failure(app: &AppHandle, error: anyhow::Error) {
     let message = format!("{error:#}");
@@ -1111,7 +1105,7 @@ fn main() {
             save_import::commands::open_saves_folder,
         ])
         .run(tauri::generate_context!())
-        .expect("VODKA Launcher failed to start");
+        .expect("BOBA Launcher failed to start");
 }
 
 // Preserve existing installations without selecting a developer-specific drive
@@ -1134,7 +1128,9 @@ fn release_only_reuses_an_existing_legacy_configuration() {
 }
 
 fn portable_directory(dir: &Path) -> bool {
-    dir.join("launcher-config.json").is_file() || dir.join("vodka-portable.txt").is_file()
+    dir.join("launcher-config.json").is_file()
+        || dir.join("boba-portable.txt").is_file()
+        || dir.join("vodka-portable.txt").is_file()
 }
 
 #[test]
@@ -1236,7 +1232,7 @@ async fn save_benchmark_report(app: AppHandle, png: Vec<u8>) -> Reply<bool> {
             .dialog()
             .file()
             .add_filter("PNG", &["png"])
-            .set_file_name("vodka-virage-benchmark.png")
+            .set_file_name("boba-virage-benchmark.png")
             .blocking_save_file()
         else {
             return Ok(false);

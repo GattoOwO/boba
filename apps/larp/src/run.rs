@@ -406,12 +406,21 @@ pub fn run(
     crate::record_room::install(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
+    crate::hair::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // SAFETY: mapped retail image before any title thread starts; must run
+    // before `title_opt::install` so `joinwake` verifies pristine `0x4d9d9f0` bytes.
+    unsafe { larp_hle::joinwake::install(&hash, image.base(), image.info().size_of_image as usize, None) };
+    crate::title_opt::install(&hash, image.base(), image.info());
+    crate::occlusion::install(&hash, image.base(), image.info().size_of_image as usize);
+    crate::hooks::tupdate_hle(&hash, image.base());
+    // SAFETY: mapped retail image before any title thread starts.
+    unsafe { crate::pengvin_opt::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

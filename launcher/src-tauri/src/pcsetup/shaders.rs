@@ -249,7 +249,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             if crate::platform::WRAPPED {
                 "Missing shader-replace folder. Extract the complete Linux archive or select a shader folder."
             } else {
-                "Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder."
+                "Missing shader-replace folder next to boba.exe. Extract the full boba-win64.zip archive (including shader-replace) into one folder."
             },
         );
     };
@@ -267,7 +267,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             )
         } else {
             format!(
-                "Found {n} unrecognized extra file(s) in shader-replace. Clean them so only VODKA's shipped shaders remain."
+                "Found {n} unrecognized extra file(s) in shader-replace. Clean them so only BOBA's shipped shaders remain."
             )
         };
         let status = if audit.has_victory_marker || audit.foreign_dxil > 0 {
@@ -287,9 +287,9 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             title,
             Status::Bad,
             if crate::platform::WRAPPED {
-                "The shader-replace folder has no VODKA shader files. Restore shader-replace from the matching Linux archive."
+                "The shader-replace folder has no BOBA shader files. Restore shader-replace from the matching Linux archive."
             } else {
-                "The shader-replace folder has no VODKA shader files. Extract shader-replace again from the complete release archive."
+                "The shader-replace folder has no BOBA shader files. Extract shader-replace again from the complete release archive."
             },
         );
     }
@@ -305,8 +305,8 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             title,
             Status::Warn,
             format!(
-                "Incomplete bundled shader pack ({missing} missing) in {}. This is the shader-replace folder next to the selected vodka.exe: \
-                 restore it from the matching VODKA release, or select the vodka.exe of the new release in Settings → Launcher → Folders → VODKA core. Missing files: {names}",
+                "Incomplete bundled shader pack ({missing} missing) in {}. This is the shader-replace folder next to the selected boba.exe: \
+                 restore it from the matching BOBA release, or select the boba.exe of the new release in Settings → Launcher → Folders → BOBA core. Missing files: {names}",
                 dir.display()
             ),
         );
@@ -316,7 +316,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
         title,
         Status::Ok,
         format!(
-            "Clean ({} VODKA shader files, no foreign shader packs).",
+            "Clean ({} BOBA shader files, no foreign shader packs).",
             audit.vodka_files
         ),
     )

@@ -52,13 +52,13 @@ export function drawCoreMismatch(): void {
   host.innerHTML = `
     <div>
       <strong>${tx('Launcher and core builds differ. Shader preparation may fail.')}</strong>
-      <div>${tx('VODKA core')} (${esc(pair.selectedBuild)}) · <bdi>${esc(pair.selected)}</bdi></div>
+      <div>${tx('BOBA core')} (${esc(pair.selectedBuild)}) · <bdi>${esc(pair.selected)}</bdi></div>
       <div>${tx('Launcher')} (${esc(pair.launcherBuild)}) · ${pair.bundled
         ? `<bdi>${esc(pair.bundled)}</bdi>`
-        : tx('No matching bundled vodka.exe found.')}</div>
+        : tx('No matching bundled boba.exe found.')}</div>
     </div>
     <div class="notice-actions">
-      <button class="btn sm primary" data-core="${pair.bundled ? 'switch' : 'pick'}"${disabled}>${pair.bundled ? tx('Use bundled vodka.exe') : tx('Locate core')}</button>
+      <button class="btn sm primary" data-core="${pair.bundled ? 'switch' : 'pick'}"${disabled}>${pair.bundled ? tx('Use bundled boba.exe') : tx('Locate core')}</button>
       <button class="btn sm" data-core="keep"${disabled}>${tx('Keep selected core')}</button>
     </div>`
 }

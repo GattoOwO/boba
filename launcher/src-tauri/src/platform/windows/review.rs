@@ -64,16 +64,16 @@ pub(crate) fn vodka_runner(exe: &Path) -> bool {
 
 fn runner(config: &Config) -> Result<&Path> {
     let exe = crate::pcsetup::setup_runner(&config.paths.larp_exe)?;
-    anyhow::ensure!(vodka_runner(exe), "Select a VODKA core (vodka.exe) from a VODKA release first.");
+    anyhow::ensure!(vodka_runner(exe), "Select a BOBA core (boba.exe) from a BOBA release first.");
     Ok(exe)
 }
 
 fn runner_text(exe: &Path) -> Result<&str> {
-    exe.to_str().context("The VODKA core path cannot be used for driver settings.")
+    exe.to_str().context("The BOBA core path cannot be used for driver settings.")
 }
 
 fn app_name(exe: &Path) -> String {
-    exe.file_name().map_or_else(|| "vodka.exe".into(), |n| n.to_string_lossy().into_owned())
+    exe.file_name().map_or_else(|| "boba.exe".into(), |n| n.to_string_lossy().into_owned())
 }
 
 /// Shown for a restore point that cannot be read (translated in the UI).

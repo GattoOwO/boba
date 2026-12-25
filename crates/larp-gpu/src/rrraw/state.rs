@@ -900,14 +900,27 @@ impl BeerWork {
             if self.stamp_logged.replace(verdict) == Some(verdict) {
                 return;
             }
-            tracing::info!(
-                frame = self.frame.sequence, generation = self.frame.generation,
-                serial = self.frame.id, matched, raw, energy = self.completed.energy,
-                layers_ok, layers_attempted,
-                evaluate = self.picture.id,
-                hit = self.hit(), reconstructed = self.reconstructed(), siblings = self.completed.siblings,
-                "LARP_RR_RAW_STAMP_VERDICT"
-            );
+            static FIRST_HEALTHY: AtomicBool = AtomicBool::new(false);
+            let healthy = matched && raw && layers_ok == layers_attempted;
+            if !healthy || !FIRST_HEALTHY.swap(true, Relaxed) {
+                tracing::info!(
+                    frame = self.frame.sequence, generation = self.frame.generation,
+                    serial = self.frame.id, matched, raw, energy = self.completed.energy,
+                    layers_ok, layers_attempted,
+                    evaluate = self.picture.id,
+                    hit = self.hit(), reconstructed = self.reconstructed(), siblings = self.completed.siblings,
+                    "LARP_RR_RAW_STAMP_VERDICT"
+                );
+            } else {
+                tracing::debug!(
+                    frame = self.frame.sequence, generation = self.frame.generation,
+                    serial = self.frame.id, matched, raw, energy = self.completed.energy,
+                    layers_ok, layers_attempted,
+                    evaluate = self.picture.id,
+                    hit = self.hit(), reconstructed = self.reconstructed(), siblings = self.completed.siblings,
+                    "LARP_RR_RAW_STAMP_VERDICT"
+                );
+            }
         }
     }
 }

@@ -821,7 +821,7 @@ pub fn writable_dir(path: &Path) -> Result<PathBuf> {
     ensure!(resolved.is_dir(), "{} is a file", parent.display());
     ensure!(
         !is_in_source_tree(&resolved),
-        "Choose a folder outside the VODKA source tree"
+        "Choose a folder outside the BOBA source tree"
     );
     Ok(path)
 }
@@ -845,15 +845,16 @@ pub fn validate_runner_target(path: &Path) -> Result<()> {
 
 fn check_runner_names(path: &Path, resolved: Option<&Path>) -> Result<()> {
     const LAUNCHER: &str =
-        "That is the launcher itself. Check the VODKA core in Settings → Launcher → Folders.";
+        "That is the launcher itself. Check the BOBA core in Settings → Launcher → Folders.";
     for candidate in std::iter::once(path).chain(resolved) {
         if let Some(name) = candidate.file_name() {
             ensure!(
                 !name.eq_ignore_ascii_case(GAME_EXE),
-                "Check the VODKA core in Settings → Launcher → Folders."
+                "Check the BOBA core in Settings → Launcher → Folders."
             );
             ensure!(
-                !name.eq_ignore_ascii_case("vodka-launcher.exe")
+                !name.eq_ignore_ascii_case("boba-launcher.exe")
+                    && !name.eq_ignore_ascii_case("vodka-launcher.exe")
                     && !name.eq_ignore_ascii_case("larp-launcher.exe"),
                 LAUNCHER
             );
@@ -881,7 +882,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                     && path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-                "Check the VODKA core in Settings → Launcher → Folders."
+                "Check the BOBA core in Settings → Launcher → Folders."
             );
             validate_runner_target(path)?;
         }
@@ -936,23 +937,27 @@ fn migrate_core_for_build(paths: &mut Paths, beside: Option<&Path>, build: &str)
         .larp_exe
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("larp.exe"));
+        .is_some_and(|n| n.eq_ignore_ascii_case("larp.exe") || n.eq_ignore_ascii_case("vodka.exe"));
     if is_legacy_name
         && let Some(parent) = paths.larp_exe.parent()
     {
-        let sibling = parent.join("vodka.exe");
-        if replacement(&sibling) {
-            paths.larp_exe = sibling;
-            return true;
+        for name in ["boba.exe", "vodka.exe"] {
+            let sibling = parent.join(name);
+            if sibling != paths.larp_exe && replacement(&sibling) {
+                paths.larp_exe = sibling;
+                return true;
+            }
         }
     }
     if (paths.larp_exe.as_os_str().is_empty() || !paths.larp_exe.is_file())
         && let Some(dir) = beside
     {
-        let beside_vodka = dir.join("vodka.exe");
-        if replacement(&beside_vodka) {
-            paths.larp_exe = beside_vodka;
-            return true;
+        for name in ["boba.exe", "vodka.exe"] {
+            let candidate = dir.join(name);
+            if replacement(&candidate) {
+                paths.larp_exe = candidate;
+                return true;
+            }
         }
     }
     false

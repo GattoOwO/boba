@@ -4,7 +4,9 @@ use std::sync::Mutex;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use super::energy::{GUIDES_READ, ReadView, WriteView, check_extent, check_texture};
+use super::energy::{
+    GUIDES_READ, ReadView, WriteTransition, WriteView, check_extent, check_texture,
+};
 use super::hit::Camera;
 
 /// The layout of [`GUIDES_READ`].
@@ -78,7 +80,7 @@ pub(crate) fn record_chain<'a>(
     {
         return Err("raw reflection guide layers do not share the scene depth");
     }
-    let distance = super::distance::plan(
+    let mut distance = super::distance::plan(
         trace,
         depth,
         targets.normals,
@@ -87,11 +89,11 @@ pub(crate) fn record_chain<'a>(
         jitter,
         serial,
     )?;
-    let water = water
+    let mut water = water
         .map(|water| water::plan(water, targets, render, camera))
         .transpose()?;
     let reflector = glass.as_ref().map(|_| glass::output(render)).transpose()?;
-    let glass = glass
+    let mut glass = glass
         .zip(reflector.as_ref())
         .map(|(glass, output)| glass::plan_into(glass, targets, render, camera, output))
         .transpose()?;
@@ -122,8 +124,14 @@ pub(crate) fn record_chain<'a>(
         })
         .transpose()?;
 
+    chain_write_transitions(Some(&mut distance), water.as_mut(), glass.as_mut());
     distance.record(list);
-    record_layers(list, water, glass);
+    if let Some(water) = water {
+        water.record(list);
+    }
+    if let Some(glass) = glass {
+        glass.record(list);
+    }
     if let Some(motion) = motion {
         motion.record(list);
     }
@@ -134,11 +142,73 @@ pub(crate) fn record_chain<'a>(
     Ok(ChainOutput { reflector, motion })
 }
 
+fn plan_chain_transitions<T: Copy + PartialEq>(
+    distance_hit: Option<T>,
+    water_targets: Option<[T; 3]>,
+    glass_targets: Option<[T; 3]>,
+) -> (WriteTransition, [WriteTransition; 3], [WriteTransition; 3]) {
+    let mut dist = WriteTransition::ReadToRead;
+    let mut water = [WriteTransition::ReadToRead; 3];
+    let mut glass = [WriteTransition::ReadToRead; 3];
+    if let Some(hit) = distance_hit {
+        if water_targets.is_some_and(|t| t[2] == hit) {
+            dist = WriteTransition::ReadToUav;
+            water[2] = WriteTransition::UavToRead;
+        } else if glass_targets.is_some_and(|t| t[2] == hit) {
+            dist = WriteTransition::ReadToUav;
+            glass[2] = WriteTransition::UavToRead;
+        }
+    }
+    if let (Some(w), Some(g)) = (water_targets, glass_targets) {
+        for i in 0..3 {
+            if w[i] == g[i] {
+                water[i] = match water[i] {
+                    WriteTransition::ReadToRead => WriteTransition::ReadToUav,
+                    WriteTransition::UavToRead => WriteTransition::UavToUav,
+                    other => other,
+                };
+                glass[i] = WriteTransition::UavToRead;
+            }
+        }
+    }
+    (dist, water, glass)
+}
+
+fn chain_write_transitions(
+    distance: Option<&mut super::distance::Plan<'_>>,
+    water: Option<&mut super::energy::Prepared<'_, 6, 3, 18>>,
+    glass: Option<&mut glass::Plan<'_>>,
+) {
+    let distance_hit = distance.as_deref().and_then(|d| d.hit_resource());
+    let water_targets = water
+        .as_deref()
+        .and_then(|w| Some([w.write_resource(0)?, w.write_resource(1)?, w.write_resource(2)?]));
+    let glass_targets = glass
+        .as_deref()
+        .and_then(|g| Some([g.write_resource(0)?, g.write_resource(1)?, g.write_resource(2)?]));
+    let (dist_t, water_t, glass_t) =
+        plan_chain_transitions(distance_hit, water_targets, glass_targets);
+    if let Some(distance) = distance {
+        distance.set_hit_transition(dist_t);
+    }
+    if let Some(water) = water {
+        for (i, t) in water_t.into_iter().enumerate() {
+            water.set_write_transition(i, t);
+        }
+    }
+    if let Some(glass) = glass {
+        for (i, t) in glass_t.into_iter().enumerate() {
+            glass.set_write_transition(i, t);
+        }
+    }
+}
+
 fn record_layers(
     list: &crate::host::HostList,
-    water: Option<super::energy::Prepared<'_, 6, 3, 18>>,
-    glass: Option<glass::Plan<'_>>,
+    mut water: Option<super::energy::Prepared<'_, 6, 3, 18>>,
+    mut glass: Option<glass::Plan<'_>>,
 ) {
+    chain_write_transitions(None, water.as_mut(), glass.as_mut());
     if let Some(water) = water {
         water.record(list);
     }
@@ -568,5 +638,72 @@ mod tests {
         assert_ne!(texel(&water, 2), texel(&glass, 2));
         assert_eq!(texel(&water, 2)[2], [0x4000]);
         assert_eq!(texel(&both, 2)[2], [0x4400]);
+    }
+
+    #[test]
+    fn rrraw_chain_write_transitions_keep_shared_guides_in_uav_across_passes() {
+        use WriteTransition::*;
+        let targets = [1u32, 2, 3];
+
+        // distance -> water -> glass: hit stays UAV across all 3 passes;
+        // specular and normals stay UAV from water into glass.
+        assert_eq!(
+            plan_chain_transitions(Some(3), Some(targets), Some(targets)),
+            (
+                ReadToUav,
+                [ReadToUav, ReadToUav, UavToUav],
+                [UavToRead, UavToRead, UavToRead],
+            )
+        );
+
+        // distance -> water only: hit stays UAV into water, specular/normals normal.
+        assert_eq!(
+            plan_chain_transitions(Some(3), Some(targets), None),
+            (
+                ReadToUav,
+                [ReadToRead, ReadToRead, UavToRead],
+                [ReadToRead, ReadToRead, ReadToRead],
+            )
+        );
+
+        // distance -> glass only: hit stays UAV into glass.
+        assert_eq!(
+            plan_chain_transitions(Some(3), None, Some(targets)),
+            (
+                ReadToUav,
+                [ReadToRead, ReadToRead, ReadToRead],
+                [ReadToRead, ReadToRead, UavToRead],
+            )
+        );
+
+        // distance only: hit returns directly to GUIDES_READ.
+        assert_eq!(
+            plan_chain_transitions(Some(3), None, None),
+            (
+                ReadToRead,
+                [ReadToRead, ReadToRead, ReadToRead],
+                [ReadToRead, ReadToRead, ReadToRead],
+            )
+        );
+
+        // water -> glass without distance (standalone record_layers): all 3 shared.
+        assert_eq!(
+            plan_chain_transitions(None, Some(targets), Some(targets)),
+            (
+                ReadToRead,
+                [ReadToUav, ReadToUav, ReadToUav],
+                [UavToRead, UavToRead, UavToRead],
+            )
+        );
+
+        // Mismatched targets never elide transitions.
+        assert_eq!(
+            plan_chain_transitions(Some(9), Some([1, 2, 3]), Some([4, 5, 6])),
+            (
+                ReadToRead,
+                [ReadToRead, ReadToRead, ReadToRead],
+                [ReadToRead, ReadToRead, ReadToRead],
+            )
+        );
     }
 }

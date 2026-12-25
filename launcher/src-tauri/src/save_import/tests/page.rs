@@ -213,6 +213,90 @@ fn no_backup_is_ever_removed() {
 }
 
 #[test]
+fn preview_and_import_fall_back_when_an_uncounted_manifest_loses_all_blob_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let data = temp.path().join("data");
+    let saves = source.join(TITLE).join("saves");
+    let game = source.join(TITLE).join(PLAYED);
+    let good = write_version(&game, "SARC0001", "v1", &["story"]);
+    let torn = write_version(&game, "SARC0001", "v2", &["story"]);
+    let partial = write_version(&game, "SARC0001", "v3", &[]);
+    fs::remove_file(good.join("blobs")).unwrap();
+    fs::remove_file(torn.join("blobs")).unwrap();
+    fs::remove_file(partial.join("blobs")).unwrap();
+    // Both names and file zero were lost in the partial copy.
+    write(&partial.join("1"), b"orphan");
+    write(
+        &good.join("manifest"),
+        &save_layout::manifest("SARC0001", "Good", &["story"]),
+    );
+    write(
+        &torn.join("manifest"),
+        &save_layout::manifest("SARC0001", "", &[]),
+    );
+    set_date(&good.join("manifest"), 100);
+    let before = snapshot(&saves);
+
+    let plan = preview(&source, &data).unwrap();
+    assert_eq!((plan.slots, plan.newest), (1, Some(100)));
+    import(&source, &data, Some(&plan), None).unwrap();
+    assert_eq!(current_saves(&data).unwrap().label.as_deref(), Some("Good"));
+    assert_eq!(snapshot(&saves), before);
+}
+
+#[test]
+#[cfg(unix)]
+fn an_unlisted_link_permits_fallback_but_a_required_link_stops_recovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let good = write_version(temp.path(), "SARC0001", "v1", &["story"]);
+    let newer = write_version(temp.path(), "SARC0001", "v2", &[]);
+    let slot = newer.parent().unwrap();
+    fs::remove_file(newer.join("blobs")).unwrap();
+    std::os::unix::fs::symlink("missing", newer.join("0")).unwrap();
+    assert_eq!(current_version(slot).unwrap().unwrap().0, good);
+
+    write(
+        &newer.join("manifest"),
+        &save_layout::manifest("SARC0001", "", &["story"]),
+    );
+    assert_eq!(
+        current_version(slot).err().unwrap().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn restore_rejects_a_torn_uncounted_manifest_even_when_the_slot_count_matches() {
+    let temp = tempfile::tempdir().unwrap();
+    let title = temp.path();
+    let saves = title.join("saves");
+    let version = write_version(
+        &saves.join("profile/game"),
+        "SARC0001",
+        "v1",
+        &["story", "extra"],
+    );
+    fs::remove_file(version.join("blobs")).unwrap();
+    let backup = backup::snapshot(title, Reason::Manual).unwrap();
+    assert_eq!(backup.slots, 1);
+    let copy = backup.path.join(version.strip_prefix(&saves).unwrap());
+    write(
+        &copy.join("manifest"),
+        &save_layout::manifest("SARC0001", "", &["story"]),
+    );
+    write(&version.join("0"), b"new progress");
+
+    let before = snapshot(title);
+    let error = backup::restore(title, &backup.id).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Unusable save containers: SARC0001. Choose another backup."
+    );
+    assert_eq!(snapshot(title), before);
+}
+
+#[test]
 fn restore_rejects_paths_missing_records_and_partial_trees_without_displacing_progress() {
     let temp = tempfile::tempdir().unwrap();
     let title = temp.path();

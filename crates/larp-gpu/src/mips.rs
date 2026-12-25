@@ -2879,45 +2879,75 @@ impl Store {
         sample: u64,
         read: impl FnOnce() -> (u64, Option<crate::cardmem::Figures>),
     ) {
+        let mut retired = Vec::new();
+        self.trim_core(frame, sample, kept_cap(), read, sample_holes, &mut retired);
+    }
+
+    /// Trims using card figures and heap holes already sampled outside `MIPS`,
+    /// returning evicted entries so the caller drops their `Hosted` arcs after
+    /// releasing the handles write lock.
+    fn trim_with_sample(&mut self, frame: u64, snap: TrimSample, cap: Option<u64>) -> Vec<Stored> {
+        let mut retired = Vec::new();
+        if self.kept.is_empty() {
+            return retired;
+        }
+        if let Some((f, s)) = self.looked
+            && (f > frame || (f == frame && s > snap.sample))
+        {
+            self.trim_to_limit(frame, &mut retired);
+            return retired;
+        }
+        self.trim_core(
+            frame,
+            snap.sample,
+            cap,
+            || (snap.sample, snap.figures),
+            || snap.holes,
+            &mut retired,
+        );
+        retired
+    }
+
+    fn trim_core(
+        &mut self,
+        frame: u64,
+        sample: u64,
+        cap: Option<u64>,
+        read: impl FnOnce() -> (u64, Option<crate::cardmem::Figures>),
+        holes: impl FnOnce() -> Option<u64>,
+        retired: &mut Vec<Stored>,
+    ) {
         if self.looked == Some((frame, sample)) {
-            self.trim_to_limit(frame);
+            self.trim_to_limit(frame, retired);
             return;
         }
         let (sample, figures) = read();
         self.looked = Some((frame, sample));
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some((limit, asked)) = kept_budget(figures, kept_cap()) else {
+        let Some((limit, asked)) = kept_budget(figures, cap) else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
-            self.trim_to_limit(frame);
+            self.trim_to_limit(frame, retired);
             return;
         };
         self.limit = limit;
-        self.trim_to_limit(frame);
+        self.trim_to_limit(frame, retired);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         if going >= asked || self.kept.is_empty() {
             return;
         }
-        static CREDIT: OnceLock<Option<String>> = OnceLock::new();
-        let setting = CREDIT.get_or_init(|| std::env::var("LARP_KEPT_HOLES_CREDIT").ok());
-        let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
-        let holes = if credits_holes(dedicated, setting.as_deref()) {
-            let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-            heaps.saturating_sub(taken)
-        } else {
-            0
-        };
+        let Some(holes) = holes() else { return };
         let mut short = kept_deficit(asked, going, holes);
         while short > 0 {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = self.drop_oldest(frame, retired) else { break };
             short = short.saturating_sub(bytes);
         }
     }
 
-    fn trim_to_limit(&mut self, frame: u64) {
+    fn trim_to_limit(&mut self, frame: u64, retired: &mut Vec<Stored>) {
         while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
+            if self.drop_oldest(frame, retired).is_none() {
                 break;
             }
         }
@@ -2928,7 +2958,12 @@ impl Store {
     /// The kept textures `which` picks leave the store (counted, as
     /// [`Store::drop_oldest`]'s): how many.
     /// (LarpCity PR #5691: heap compaction.)
-    fn drop_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> u64 {
+    fn drop_where(
+        &mut self,
+        frame: u64,
+        which: impl Fn(&Stored) -> bool,
+        retired: &mut Vec<Stored>,
+    ) -> u64 {
         let picked: Vec<u64> = self
             .kept
             .iter()
@@ -2938,30 +2973,32 @@ impl Store {
         let mut dropped = 0;
         for since in picked {
             if let Some(name) = self.kept.remove(&since) {
-                self.drop_named(frame, name);
+                self.drop_named(frame, name, retired);
                 dropped += 1;
             }
         }
         dropped
     }
 
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+    fn drop_oldest(&mut self, frame: u64, retired: &mut Vec<Stored>) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
-        self.drop_named(frame, name)
+        self.drop_named(frame, name, retired)
     }
 
     /// Kept texture `name`, out of [`Store::kept`] already, leaves the store
     /// (counted): its bytes.
     /// (LarpCity PR #5691: heap compaction.)
-    fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
+    fn drop_named(&mut self, frame: u64, name: Name, retired: &mut Vec<Stored>) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
-        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.note_drop(crate::host::started(), frame, s.bytes);
+        let bytes = s.bytes;
+        self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
+        self.note_drop(crate::host::started(), frame, bytes);
         add(DROPPED, 1);
-        add(DROPPED_BYTES, s.bytes);
+        add(DROPPED_BYTES, bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(s.bytes)
+        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, bytes);
+        retired.push(s);
+        Some(bytes)
     }
 }
 
@@ -3036,10 +3073,74 @@ mod maintenance;
 /// cache (the contention described in MrHumanRebel's VODKA #947). A split
 /// submission can retry this frame. Store::release still enforces the cap
 /// on every insertion, and taking the required upload ops is independent.
+#[derive(Clone, Copy)]
+struct TrimSample {
+    sample: u64,
+    figures: Option<crate::cardmem::Figures>,
+    holes: Option<u64>,
+}
+
+fn sample_holes() -> Option<u64> {
+    static CREDIT: OnceLock<Option<String>> = OnceLock::new();
+    let setting = CREDIT.get_or_init(|| std::env::var("LARP_KEPT_HOLES_CREDIT").ok());
+    let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+    if credits_holes(dedicated, setting.as_deref()) {
+        crate::texheap::bytes().map(|[heaps, taken]| heaps.saturating_sub(taken))
+    } else {
+        Some(0)
+    }
+}
+
+/// Takes card-memory figures (and heap holes when trimming under pressure)
+/// outside `MIPS.write()` so DXGI and D3D12MA allocator locks never nest
+/// under the global handles write lock.
+fn sample_trim() -> TrimSample {
+    let (sample, figures) = crate::cardmem::sampled_figures();
+    let holes = match kept_budget(figures, kept_cap()) {
+        Some((_, asked)) if asked > 0 => sample_holes(),
+        _ => None,
+    };
+    TrimSample { sample, figures, holes }
+}
+
+/// Whether `kept_bytes` can require any eviction under `snap` and `cap`.
+fn trim_needed(kept_bytes: u64, snap: TrimSample, cap: Option<u64>) -> bool {
+    if kept_bytes == 0 {
+        return false;
+    }
+    match kept_budget(snap.figures, cap) {
+        Some((limit, 0)) => kept_bytes > limit,
+        _ => true,
+    }
+}
+
 fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
+    try_trim_with(mips, last, frame, sample_trim)
+}
+
+fn try_trim_with(
+    mips: &RwLock<Option<Mips>>,
+    last: &AtomicU64,
+    frame: u64,
+    sample: impl FnOnce() -> TrimSample,
+) -> bool {
     if last.load(Relaxed) == frame {
         return false;
     }
+    let is_global = std::ptr::eq(mips, &MIPS);
+    let snap = if is_global {
+        let kept = KEPT_BYTES.load(Relaxed);
+        if kept == 0 {
+            return last.swap(frame, Relaxed) != frame;
+        }
+        let snap = sample();
+        if !trim_needed(kept, snap, kept_cap()) {
+            return last.swap(frame, Relaxed) != frame;
+        }
+        snap
+    } else {
+        sample()
+    };
     let mut guard = match mips.try_write() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -3048,12 +3149,15 @@ fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
     if last.swap(frame, Relaxed) == frame {
         return false;
     }
-    if let Some(m) = guard.as_mut() {
-        m.store.trim();
-        if std::ptr::eq(mips, &MIPS) {
+    let retired = guard.as_mut().map(|m| {
+        let retired = m.store.trim_with_sample(frame, snap, kept_cap());
+        if is_global {
             sync_kept_bytes(m);
         }
-    }
+        retired
+    });
+    drop(guard);
+    drop(retired);
     true
 }
 
@@ -3442,15 +3546,73 @@ fn inline_loaded_detile(value: Option<&str>) -> bool {
 /// At the end of the place the title's source pages may be given up, so the
 /// worker owns the snapshot. If it cannot be staged, detiling runs inline.
 /// The texture rests in shader-read and copy-source states. Never returns 0.
+// Immutable loaded-texture content dedup adapted from larp-more-better PR #775 (@voiceovarian1-max, GPL-3.0-or-later).
+const LOADED_DEDUP_MAX_BYTES: usize = 512 << 10;
+const LOADED_DEDUP_PRUNE_AT: usize = 65_536;
+
+type DedupMap = HashMap<([u32; 14], [u8; 32]), std::sync::Weak<Hosted>>;
+
+fn loaded_dedup_map() -> &'static Mutex<DedupMap> {
+    static MAP: OnceLock<Mutex<DedupMap>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn loaded_dedup_from_env(raw: Option<&str>) -> bool {
+    let Some(v) = raw.map(|s| s.trim().to_ascii_lowercase()) else {
+        return true;
+    };
+    !matches!(v.as_str(), "0" | "off" | "false" | "no")
+}
+
+fn loaded_dedup_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = loaded_dedup_from_env(std::env::var("LARP_LOADED_DEDUP").ok().as_deref());
+        if on {
+            tracing::info!(
+                max_kib = LOADED_DEDUP_MAX_BYTES >> 10,
+                "mips: immutable loaded-texture content dedup enabled (default on; LARP_LOADED_DEDUP=0 disables)"
+            );
+        } else {
+            tracing::info!(
+                "mips: immutable loaded-texture content dedup disabled (LARP_LOADED_DEDUP=0)"
+            );
+        }
+        on
+    })
+}
+
+fn loaded_dedup_eligible(key: &[u32; 14], len: usize) -> bool {
+    // Exclude empty, large textures, and RT/DSV/UAV resources (`flags & 0x7`).
+    len > 0 && len <= LOADED_DEDUP_MAX_BYTES && (key[12] & 0x7) == 0
+}
+
+fn loaded_dedup_lookup_or_prune(map: &mut DedupMap, dedup_key: ([u32; 14], [u8; 32])) -> Option<Arc<Hosted>> {
+    if let Some(weak) = map.get(&dedup_key) {
+        if let Some(hosted) = weak.upgrade() {
+            return Some(hosted);
+        }
+        map.remove(&dedup_key);
+    }
+    if map.len() > LOADED_DEDUP_PRUNE_AT {
+        map.retain(|_, w| w.strong_count() > 0);
+    }
+    None
+}
+
+fn publish_loaded_dedup(dk: ([u32; 14], [u8; 32]), hosted: &Arc<Hosted>) {
+    let mut map = loaded_dedup_map().lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > LOADED_DEDUP_PRUNE_AT {
+        map.retain(|_, w| w.strong_count() > 0);
+    }
+    map.entry(dk).or_insert_with(|| Arc::downgrade(hosted));
+}
+
 pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let _zone = larp_tracy::zone!("mips: a loaded texture handed out");
     add(LOADED_HANDED, 1);
     let key = crate::resource::placed_desc_key(&l.desc);
     let shape = crate::texevents::handle_shape(&key, 0);
-    let hosted = shape.as_deref().and_then(Hosted::for_loaded);
-    if let Some(ref h) = hosted {
-        made_ahead(h);
-    }
     let texture = l.texture;
     let bytes: &[u8] = if l.memory == 0 || l.size == 0 {
         &[]
@@ -3458,11 +3620,32 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         // SAFETY: the title's storage read filled this range before placement.
         unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) }
     };
+    let dedup_key = (loaded_dedup_enabled() && loaded_dedup_eligible(&key, bytes.len()))
+        .then(|| (key, *blake3::hash(bytes).as_bytes()));
+    let dedup_hit = dedup_key.and_then(|dk| {
+        let mut map = loaded_dedup_map().lock().unwrap_or_else(|e| e.into_inner());
+        loaded_dedup_lookup_or_prune(&mut map, dk)
+    });
     let prefix_len = l.row_prefix_len.min(bytes.len());
     let row_prefix = (prefix_len != 0).then(|| Arc::from(&bytes[..prefix_len]));
     let mut record = loaded_record(l, key, row_prefix);
+    if let (Some(shape), Some(shared)) = (&shape, dedup_hit) {
+        add(LOADED_DEDUP_HITS, 1);
+        add(LOADED_DEDUP_BYTES, l.size);
+        record.shown = Some((0, shape.clone(), shared));
+        let handle = with_mips(|m| insert_loaded_dedup(m, record));
+        if handle != HANDLE {
+            NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
+        }
+        return handle;
+    }
+    let hosted = shape.as_deref().and_then(Hosted::for_loaded);
+    if let Some(ref h) = hosted {
+        made_ahead(h);
+    }
     let mut job = None;
     let mut upload = None;
+    let mut inline_uploaded = false;
     if let (Some(shape), Some(hosted)) = (&shape, &hosted)
         && !bytes.is_empty()
     {
@@ -3479,12 +3662,14 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 hosted: hosted.clone(),
                 snapshot,
                 landing,
+                dedup_key,
                 #[cfg(test)]
                 detile: None,
             });
         } else {
             add(FALLBACK, 1);
             (upload, loading.readback) = loaded_detile(texture, shape, hosted, bytes);
+            inline_uploaded = upload.is_some();
         }
     } else {
         premise(PLACE, || {
@@ -3496,6 +3681,13 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     }
     let (handle, job) = with_mips(|m| insert_loaded(m, record, job, upload));
     if handle != HANDLE {
+        // Inline path: Op::Upload is already queued in OPS, so publish now.
+        // Async path publishes in `publish_loaded_detile` once Op::Upload is queued.
+        if inline_uploaded
+            && let (Some(dk), Some(hosted)) = (dedup_key, hosted.as_ref())
+        {
+            publish_loaded_dedup(dk, hosted);
+        }
         if let Some(job) = job {
             match send_loaded_detile(job) {
                 Ok(()) => add(DEFERRED, 1),
@@ -3544,6 +3736,16 @@ fn loaded_record(l: &Loaded, key: [u32; 14], row_prefix: Option<Arc<[u8]>>) -> R
             landing: None,
         })),
     }
+}
+
+fn insert_loaded_dedup(m: &mut Mips, r: Record) -> u64 {
+    let handle = insert(m, r);
+    let Ok(r) = record(m, handle) else { return handle };
+    let Some((_, shape, hosted)) = &r.shown else { return handle };
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    crate::texevents::handle_shows(handle, r.key, 0, shape.clone(), hosted.clone());
+    queued.show(handle, hosted.clone(), true);
+    handle
 }
 
 fn insert_loaded(m: &mut Mips, r: Record, detile: Option<LoadedDetile>, upload: Option<Op>) -> (u64, Option<Arc<LoadedJob>>) {
@@ -3611,6 +3813,7 @@ struct LoadedDetile {
     hosted: Arc<Hosted>,
     snapshot: Snapshot,
     landing: Arc<Landing>,
+    dedup_key: Option<([u32; 14], [u8; 32])>,
     #[cfg(test)]
     detile: Option<fn(&LoadedDetile) -> Option<Op>>,
 }
@@ -3745,6 +3948,7 @@ fn run_loaded_detile(handle: u64, job: LoadedDetile) {
 }
 
 fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, readback: Readback<Hosted, Unsent>) {
+    let mut published = false;
     with_mips(|m| {
         if let Ok(r) = record(m, handle)
             && let Some(loading) = r.loaded.as_mut()
@@ -3758,11 +3962,17 @@ fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, re
                 let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
                 queued.ops.push(upload);
                 queued.show(handle, job.hosted.clone(), true);
+                published = true;
             } else {
                 failed_loaded(handle, r);
             }
         }
     });
+    if published
+        && let Some(dk) = job.dedup_key
+    {
+        publish_loaded_dedup(dk, &job.hosted);
+    }
 }
 
 fn failed_loaded(handle: u64, r: &mut Record) {
@@ -4567,7 +4777,9 @@ const EARLY_PANICKED: usize = 51;
 const DEFERRED: usize = 52;
 const FALLBACK: usize = 53;
 const LANDING_US: usize = 54;
-const COUNTS: usize = 55;
+const LOADED_DEDUP_HITS: usize = 55;
+const LOADED_DEDUP_BYTES: usize = 56;
+const COUNTS: usize = 57;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -4627,10 +4839,12 @@ pub(crate) fn line(frames: f64) {
             );
             let images = c[IMAGES_CARD].max(f64::MIN_POSITIVE);
             tracing::debug!(
-                "loaded handles per frame: handed out {:.2}, released {:.2} ({:.2} named by nothing when made); detiled {:.2} MB ({:.2} queued, {:.2} inline, {:.3} ms waiting); {:.2} MB staged; resource objects made at a handle {:.2}; level images from upload memory {:.2}, read back from the card {:.2} (waited {:.3} ms each); pages given up {:.3} MB (discarded {:.3}, reset {:.3}); texture bytes on shared pages {:.3} MB; textures outside the arena {:.2} ({:.3} MB); noted textures not taken (released, or outside the place's chunks) {:.2}",
+                "loaded handles per frame: handed out {:.2}, released {:.2} ({:.2} named by nothing when made), deduplicated {:.2} ({:.2} MB saved); detiled {:.2} MB ({:.2} queued, {:.2} inline, {:.3} ms waiting); {:.2} MB staged; resource objects made at a handle {:.2}; level images from upload memory {:.2}, read back from the card {:.2} (waited {:.3} ms each); pages given up {:.3} MB (discarded {:.3}, reset {:.3}); texture bytes on shared pages {:.3} MB; textures outside the arena {:.2} ({:.3} MB); noted textures not taken (released, or outside the place's chunks) {:.2}",
                 c[LOADED_HANDED],
                 c[LOADED_RELEASED],
                 c[UNNAMED],
+                c[LOADED_DEDUP_HITS],
+                mb(LOADED_DEDUP_BYTES),
                 mb(LOADED_BYTES),
                 c[DEFERRED],
                 c[FALLBACK],
@@ -4822,6 +5036,7 @@ mod loaded_tests {
             hosted: hosted.clone(),
             snapshot: Snapshot(Vec::new()),
             landing,
+            dedup_key: None,
             detile: Some(detile),
         };
         let (handle, job) = with_mips(|m| insert_loaded(m, r, Some(d), None));
@@ -5644,5 +5859,38 @@ mod read_pool_tests {
         // SAFETY: as above.
         unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
         assert!(next.cap >= next.len);
+    }
+
+    #[test]
+    fn loaded_dedup_eligibility_and_weak_reuse() {
+        use super::{
+            DedupMap, LOADED_DEDUP_MAX_BYTES, loaded_dedup_eligible, loaded_dedup_from_env,
+            loaded_dedup_lookup_or_prune,
+        };
+        assert!(loaded_dedup_from_env(None));
+        assert!(loaded_dedup_from_env(Some("")));
+        assert!(loaded_dedup_from_env(Some("1")));
+        assert!(!loaded_dedup_from_env(Some("0")));
+        assert!(!loaded_dedup_from_env(Some("off")));
+        assert!(!loaded_dedup_from_env(Some("FALSE")));
+
+        let mut key = [0u32; 14];
+        assert!(loaded_dedup_eligible(&key, 4096));
+        assert!(!loaded_dedup_eligible(&key, 0));
+        assert!(!loaded_dedup_eligible(&key, LOADED_DEDUP_MAX_BYTES + 1));
+        key[12] = 1; // RT flag
+        assert!(!loaded_dedup_eligible(&key, 4096));
+
+        let mut map = DedupMap::new();
+        let dk = ([0u32; 14], [7u8; 32]);
+        let h = super::Hosted::for_compaction_test(1);
+        map.insert(dk, std::sync::Arc::downgrade(&h));
+        assert!(std::sync::Arc::ptr_eq(
+            &loaded_dedup_lookup_or_prune(&mut map, dk).unwrap(),
+            &h
+        ));
+        drop(h);
+        assert!(loaded_dedup_lookup_or_prune(&mut map, dk).is_none());
+        assert!(map.is_empty());
     }
 }

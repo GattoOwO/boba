@@ -3,7 +3,8 @@
 use std::io::{self, Read};
 use std::path::Path;
 
-const V3_MARKER: &[u8] = b"VODKA-CPU:x86-64-v3;";
+const V3_MARKER: &[u8] = b"BOBA-CPU:x86-64-v3;";
+const LEGACY_V3_MARKER: &[u8] = b"VODKA-CPU:x86-64-v3;";
 
 #[cfg(target_arch = "x86_64")]
 fn unavailable() -> Vec<&'static str> {
@@ -55,10 +56,13 @@ fn marked_v3(mut reader: impl Read) -> io::Result<bool> {
         if buf[..end]
             .windows(V3_MARKER.len())
             .any(|bytes| bytes == V3_MARKER)
+            || buf[..end]
+                .windows(LEGACY_V3_MARKER.len())
+                .any(|bytes| bytes == LEGACY_V3_MARKER)
         {
             return Ok(true);
         }
-        carry = end.min(V3_MARKER.len() - 1);
+        carry = end.min(V3_MARKER.len().max(LEGACY_V3_MARKER.len()) - 1);
         buf.copy_within(end - carry..end, 0);
     }
 }

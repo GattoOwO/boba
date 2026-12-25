@@ -140,6 +140,17 @@ pub fn external_requested() -> bool {
     wanted() && NOT_USED.get().is_none() && asked_upscaler() != OWN
 }
 
+/// Whether the sharpness the title gives its textures by hand (`manual_mip_bias`: -1.5 levels on
+/// Series S, 0 on Series X), beside what its upscaler asks for, is left out: always under DLSS, FSR
+/// and XeSS. Made for the console's own upscaler, it draws fine patterns too sharp for ours, as
+/// stripes and dots that change with every frame. `LARP_TITLE_MIP_BIAS=1` keeps the title's.
+/// Adapted from `recompdev/tequila` v0.6.0 (`e3144761`, GPL-3.0-or-later).
+pub fn leaves_out_mip_bias() -> bool {
+    static KEPT: OnceLock<bool> = OnceLock::new();
+    let kept = *KEPT.get_or_init(|| std::env::var("LARP_TITLE_MIP_BIAS").is_ok_and(|v| v.trim() == "1"));
+    !kept && external_requested()
+}
+
 /// Whether the player's choice leaves the upscaling to DLSS where it is there.
 pub(crate) fn dlss_chosen() -> bool {
     wanted() && matches!(ASKED_UPSCALER.load(Relaxed), DEFAULT | DLSS)
@@ -424,6 +435,15 @@ fn selection() -> u64 {
 /// was told anything (for the settings menu).
 pub(crate) fn on() -> bool {
     upscaler() != OWN
+}
+
+/// Active upscaler render scale (`render_width / display_width`), or `1.0`
+/// when no external upscaler is active.
+pub(crate) fn current_render_scale() -> f32 {
+    if !on() || NOT_USED.get().is_some() {
+        return 1.0;
+    }
+    crate::mip_bias::render_ratio().unwrap_or_else(|| f32::from_bits(selection() as u32))
 }
 
 // Tequila 94e3ef8: the first samplers can precede the first dispatch.

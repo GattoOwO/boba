@@ -291,3 +291,131 @@ fn per_look_limits_include_abandoned_placements_but_exclude_unsupported_formats(
     );
     assert_eq!(tries, 6 + COMPACT_MOST_REFUSED);
 }
+
+fn keep_in_store(store: &mut Store, tick: u64, bytes: u64) -> Arc<Hosted> {
+    let name = Name { path: 7, index: tick as u32, first: 0 };
+    let hosted = Hosted::for_compaction_test(1);
+    store.by_name.insert(
+        name,
+        Stored {
+            hosted: hosted.clone(),
+            key: [0; 14],
+            users: 0,
+            since: tick,
+            bytes,
+            hashes: None,
+        },
+    );
+    store.kept.insert(tick, name);
+    store.kept_bytes += bytes;
+    hosted
+}
+
+#[test]
+fn worker_trim_skips_write_lock_on_calm_frames_and_samples_off_lock_under_pressure() {
+    let mut m = Mips::default();
+    let kept_a = keep_in_store(&mut m.store, 1, 64 << 20);
+    let kept_b = keep_in_store(&mut m.store, 2, 64 << 20);
+    let lock = RwLock::new(Some(m));
+    let last = AtomicU64::new(0);
+    let calm_figures = crate::cardmem::Figures {
+        budget: 16 << 30,
+        system: 16 << 30,
+        used: 4 << 30,
+    };
+
+    // Calm frame: even while a reader holds the shared MIPS lock (e.g. a
+    // dstorage shield worker), worker_trim must not take MIPS.write().
+    let reader = lock.read().unwrap();
+    let ok = worker_trim(&lock, &last, 10, 128 << 20, Some(256 << 20), || TrimSample {
+        sample: 1,
+        figures: Some(calm_figures),
+        holes: None,
+    });
+    assert!(ok);
+    assert_eq!(last.load(Relaxed), 10);
+    assert_eq!(Arc::strong_count(&kept_a), 2);
+    assert_eq!(Arc::strong_count(&kept_b), 2);
+    drop(reader);
+
+    // Over cap: must sample outside the write lock, then acquire write and evict
+    // the oldest kept texture to bring kept_bytes down to the 64 MiB cap.
+    let ok = worker_trim(&lock, &last, 11, 128 << 20, Some(64 << 20), || {
+        assert!(
+            lock.try_write().is_ok(),
+            "card memory must be sampled outside the MIPS write lock"
+        );
+        TrimSample {
+            sample: 2,
+            figures: Some(calm_figures),
+            holes: None,
+        }
+    });
+    assert!(ok);
+    assert_eq!(last.load(Relaxed), 11);
+    assert_eq!(Arc::strong_count(&kept_a), 1, "evicted oldest entry dropped off-lock");
+    assert_eq!(Arc::strong_count(&kept_b), 2, "newer entry within cap retained");
+    assert_eq!(lock.read().unwrap().as_ref().unwrap().store.kept_bytes, 64 << 20);
+
+    // Under VRAM pressure (asked > 0, no heap holes): evicts the remaining kept entry.
+    let pressure_figures = crate::cardmem::Figures {
+        budget: 8 << 30,
+        system: 8 << 30,
+        used: 8 << 30,
+    };
+    let ok = worker_trim(&lock, &last, 12, 64 << 20, Some(256 << 20), || {
+        assert!(
+            lock.try_write().is_ok(),
+            "pressure trim must sample outside the MIPS write lock"
+        );
+        TrimSample {
+            sample: 3,
+            figures: Some(pressure_figures),
+            holes: Some(0),
+        }
+    });
+    assert!(ok);
+    assert_eq!(Arc::strong_count(&kept_b), 1);
+    assert_eq!(lock.read().unwrap().as_ref().unwrap().store.kept_bytes, 0);
+}
+
+#[test]
+fn try_trim_samples_card_memory_before_taking_write_lock() {
+    let mut m = Mips::default();
+    let kept = keep_in_store(&mut m.store, 1, 64 << 20);
+    let lock = RwLock::new(Some(m));
+    let last = AtomicU64::new(5);
+    let ok = try_trim_with(&lock, &last, 6, || {
+        assert!(
+            lock.try_write().is_ok(),
+            "try_trim must sample card memory outside the MIPS write lock"
+        );
+        TrimSample {
+            sample: 1,
+            figures: None,
+            holes: None,
+        }
+    });
+    assert!(ok);
+    assert_eq!(Arc::strong_count(&kept), 1);
+    assert_eq!(lock.read().unwrap().as_ref().unwrap().store.kept_bytes, 0);
+}
+
+#[test]
+fn stale_off_lock_sample_does_not_roll_back_newer_store_look() {
+    let mut m = Mips::default();
+    let kept = keep_in_store(&mut m.store, 1, 64 << 20);
+    m.store.looked = Some((10, 5));
+    m.store.limit = 128 << 20;
+    let stale = TrimSample {
+        sample: 4,
+        figures: None,
+        holes: None,
+    };
+    let retired = m.store.trim_with_sample(10, stale, Some(128 << 20));
+    assert!(retired.is_empty());
+    assert_eq!(m.store.looked, Some((10, 5)));
+    assert_eq!(m.store.limit, 128 << 20);
+    assert_eq!(m.store.kept_bytes, 64 << 20);
+    assert_eq!(Arc::strong_count(&kept), 2);
+}

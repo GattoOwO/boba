@@ -455,7 +455,7 @@ fn publish_translator_facts(policy: &HostPolicy, wave: Option<u32>, null_slot: O
 
 /// Device-free measurement only. Each fixture owns a fresh process.
 pub fn stand_in_for(profile: TranslationProfile) -> Result<(), &'static str> {
-    let _guard = PUBLICATION.lock().unwrap();
+    let _guard = PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
     if selected() || crate::shader_cache::offline_warp() || std::env::var_os("LARP_WARP").is_some() {
         return Err("a hardware or software adapter was already requested");
     }
@@ -516,19 +516,24 @@ pub(crate) fn init(
     wave: Option<u32>,
     umd: impl FnOnce() -> Option<u64>,
 ) -> &'static HostPolicy {
-    let _guard = PUBLICATION.lock().unwrap();
+    let _guard = PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
     assert!(STAND_IN.get().is_none(), "measurement fixtures cannot select a device");
     HOST.get_or_init(|| {
         let vendor = Vendor::from(vendor_id);
         let mut policy = HostPolicy::detect(vendor, device_id, name, crate::host::on_wine(), umd, |key| {
             std::env::var(key)
         });
-        publish_translator_facts(&policy, wave, None);
+        publish_translator_facts(&policy, None, None);
         policy.bvh_fences = emit::bvh_fences_enabled();
         policy.log();
         if let Ok(value) = std::env::var("LARP_ALIAS_TILED") {
             tracing::info!(LARP_ALIAS_TILED = %value.trim(), allowed = policy.tiled_alias_allowed,
                 "alias pool: tiled layout policy before heap and tiled resource tier checks");
+        }
+        // A retry without a wave probe must not inherit a limit from a
+        // device whose initialization unwound during logging.
+        if let Some(max) = wave {
+            emit::set_host_max_wave(max);
         }
         policy
     })
@@ -631,7 +636,7 @@ fn glass_override(value: Result<String, std::env::VarError>) -> (Option<bool>, &
     }
 }
 
-fn blackwell(name: &str) -> bool {
+pub(crate) fn blackwell(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     let mut words = name.split_ascii_whitespace();
     words.clone().any(|word| word == "BLACKWELL")
@@ -1055,18 +1060,53 @@ mod tests {
         assert!(!nv.whole_buffers && nv.limit_pager_budget);
     }
 
+    fn retry_after_policy_log_failure() {
+        // Fail inside HostPolicy::log, after the driver probe and translator setup.
+        struct FailPolicyLog;
+        impl tracing::Subscriber for FailPolicyLog {
+            fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+                meta.fields().field("quirks").is_some()
+            }
+            fn event(&self, _: &tracing::Event<'_>) {
+                std::panic::panic_any(FailPolicyLog)
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let failed = std::panic::catch_unwind(|| {
+            tracing::subscriber::with_default(FailPolicyLog, || {
+                init(AMD, 0x73df, "", Some(64), || None);
+            });
+        });
+        assert!(failed.is_err_and(|e| e.is::<FailPolicyLog>()));
+        assert!(!selected());
+        let retry = init(NVIDIA, 0x2684, "", None, || None);
+        assert_eq!(retry.vendor, Vendor::Nvidia);
+        assert_eq!(
+            emit::host_max_wave(),
+            0,
+            "failed adapter leaked its wave limit"
+        );
+    }
+
     #[test]
     fn selection_publishes_once_even_after_an_early_probe() {
         // Isolate process-global translator settings from other library tests.
         const CHILD: &str = "TEST_VENDOR_POLICY_CHILD";
         let Ok(index) = std::env::var(CHILD) else {
-            for i in 0..4 {
+            for i in ["0", "1", "2", "3", "log"] {
                 let result = std::process::Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
                         "vendor::tests::selection_publishes_once_even_after_an_early_probe",
                     ])
-                    .env(CHILD, i.to_string())
+                    .env(CHILD, i)
                     .env("LARP_BVH_FENCES", "0")
                     .output()
                     .unwrap();
@@ -1079,10 +1119,23 @@ mod tests {
             }
             return;
         };
+        if index == "log" {
+            return retry_after_policy_log_failure();
+        }
         let (vendor, device) =
             [(AMD, 0x73df), (AMD, 0x7550), (NVIDIA, 0x2684), (0x8086, 0x7550)][index.parse::<usize>().unwrap()];
         assert_eq!(policy().vendor, Vendor::Other(0));
         assert!(!policy().journal_startup_psos);
+        // A panic in the native driver probe must not prevent a later device selection.
+        if index == "0" && !crate::host::on_wine() {
+            let failed = std::panic::catch_unwind(|| {
+                init(NVIDIA, 0, "NVIDIA GeForce RTX 5070 Ti", Some(32), || {
+                    panic!("driver probe")
+                });
+            });
+            assert!(failed.is_err());
+            assert!(!selected());
+        }
         let selected = init(vendor, device, "", Some(32), || None);
         assert!(std::ptr::eq(selected, policy()));
         assert!(std::ptr::eq(selected, init(0, 0, "", Some(64), || panic!())));

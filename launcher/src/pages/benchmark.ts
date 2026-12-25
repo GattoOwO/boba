@@ -116,7 +116,7 @@ const SHADERS_FIRST = 'Prepare shaders before benchmarking: otherwise VIrage mea
 
 function blocked(): string {
   if (!state.config.paths.gameDir || !state.config.paths.larpExe || !state.config.paths.dataDir) {
-    return t('Choose the game, VODKA and data folders in Settings first.')
+    return t('Choose the game, BOBA and data folders in Settings first.')
   }
   if (state.process?.active && state.process.kind === 'shaders') return t('Wait for shader preparation to finish.')
   if (isBusyProcess()) return t('Close the game before starting VIrage.')
@@ -344,7 +344,7 @@ function renderDetail(run: BenchmarkRun): string {
       </table>`
     : ''
   return `<tr class="bench-detail" id="bench-run-${esc(run.id)}"><td colspan="7"><div class="bench-detail-body">
-    <p>${esc(run.adapter ?? t('Unknown graphics card'))} · VODKA ${esc(run.vodka)} · VIrage ${esc(run.virage)}</p>
+    <p>${esc(run.adapter ?? t('Unknown graphics card'))} · BOBA ${esc(run.vodka)} · VIrage ${esc(run.virage)}</p>
     ${run.duration !== null ? `<p>${tx('Duration: {0} s', run.duration)}</p>` : ''}
     ${run.message ? `<p class="bench-error">${esc(backendText(run.message))}</p>` : ''}
     <dl class="bench-facts">${SAVED.map(([key, label]) => `<dt>${tx(label)}</dt><dd>${run.settings[key] ? esc(displayValue(key, run.settings[key])) : '—'}</dd>`).join('')}</dl>

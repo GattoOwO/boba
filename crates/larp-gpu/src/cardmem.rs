@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 use crate::hostmem::Pool;
 
 pub(crate) mod placeline;
+pub(crate) mod reserve;
 mod observed;
 pub use observed::observe_settings;
 pub(crate) use observed::{observe_adapter, observed_vendor, vram_settings};
@@ -108,6 +109,11 @@ pub fn ask(budget: Option<u64>) {
     if let Some(b) = budget {
         tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
     }
+}
+
+/// The launch's own lower budget in bytes (`--card-budget`); 0 where none is asked.
+pub(crate) fn asked_budget() -> u64 {
+    ASKED.load(Relaxed)
 }
 
 /// The card's memory as the layer goes by it, in bytes.
@@ -348,6 +354,72 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
         [3, 2, 2, 2],
     ];
     DROPS[level.min(MOST_PRESSURE) as usize][band.min(3) as usize]
+}
+
+/// What the title's squared distances are multiplied by at every streamed
+/// texture's band choice ([`stream_distance`]), an f32's bits (ported from
+/// larp-more-better PR #673, GPL-3.0-or-later).
+static STREAM_DISTANCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
+
+/// The factor on the squared distance the title chooses a streamed
+/// texture's band by, `1.0` where nothing changes.
+///
+/// The title's band thresholds grow with the pixels of the view it renders.
+/// Behind an upscaler, its texture streaming quality sets the switch that
+/// holds its upscaler compensation at 1 (`title+0x71287F0`), so streamed
+/// textures drop to coarser mips closer to the camera in proportion to the
+/// render scale while sampler bias asks for finer mips. Multiplying squared
+/// distance by `render_scale^2` restores native-output band distances.
+pub fn stream_distance() -> f32 {
+    f32::from_bits(STREAM_DISTANCE.load(Relaxed))
+}
+
+/// The least memory of a card whose streamed textures follow the output
+/// unasked: 12 GB cards report somewhat less than 12 GiB.
+const OUTPUT_DETAIL_CARD: u64 = 11 << 30;
+
+/// `LARP_STREAM_OUTPUT_DETAIL`: on, off, or by the card's memory (`None`).
+fn parse_output_detail(value: Option<&std::ffi::OsStr>) -> Option<bool> {
+    let raw = value?.to_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(false),
+        "1" | "on" | "true" | "yes" => Some(true),
+        other => {
+            tracing::warn!(value = other, "card memory: unknown LARP_STREAM_OUTPUT_DETAIL (use 0 or 1); using card default");
+            None
+        }
+    }
+}
+
+fn stream_distance_for(asked: Option<bool>, dedicated: u64, render_scale: f32) -> f32 {
+    let on = asked.unwrap_or(dedicated >= OUTPUT_DETAIL_CARD);
+    if on && render_scale > 0.0 && render_scale < 1.0 {
+        // A third is the smallest scale the upscalers take.
+        render_scale.max(1.0 / 3.0).powi(2)
+    } else {
+        1.0
+    }
+}
+
+/// Sets [`stream_distance`] for the frame that begins (`crate::frame`).
+pub(crate) fn stream_distance_tick() {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| parse_output_detail(std::env::var_os("LARP_STREAM_OUTPUT_DETAIL").as_deref()));
+    let scale = crate::dlss::current_render_scale();
+    let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let bits = stream_distance_for(*ASKED, dedicated, scale).to_bits();
+    if STREAM_DISTANCE.load(Relaxed) != bits {
+        STREAM_DISTANCE.store(bits, Relaxed);
+        tracing::info!(
+            render_scale = scale,
+            factor = f32::from_bits(bits),
+            "card memory: streamed texture detail follows the output's size where the factor is below 1 \
+             (LARP_STREAM_OUTPUT_DETAIL)"
+        );
+    }
 }
 
 /// The streaming pressure: how far the streamed textures are thinned below
@@ -1879,5 +1951,39 @@ mod tests {
         assert_eq!(p.bounces, 1);
         assert!(run(&mut p, PRESSED, 10_000).is_empty());
         assert_eq!(p.bounces, 1);
+    }
+
+    #[test]
+    fn streamed_detail_follows_the_output_only_behind_an_upscaler() {
+        use std::ffi::OsStr;
+        const GB: u64 = 1 << 30;
+        for scale in [1.0, 1.5, 0.0, -1.0, f32::NAN, f32::INFINITY] {
+            for asked in [None, Some(false), Some(true)] {
+                assert_eq!(stream_distance_for(asked, 24 * GB, scale), 1.0, "{asked:?} {scale}");
+            }
+        }
+        // By the card's memory unless asked; a 12 GB card reports less than 12 GiB.
+        assert_eq!(stream_distance_for(None, 0, 0.5), 1.0);
+        assert_eq!(stream_distance_for(None, 8 * GB, 0.5), 1.0);
+        assert_eq!(stream_distance_for(None, 12 * GB - (300 << 20), 0.5), 0.25);
+        assert_eq!(stream_distance_for(Some(true), 8 * GB, 0.5), 0.25);
+        assert_eq!(stream_distance_for(Some(false), 24 * GB, 0.5), 1.0);
+        assert_eq!(stream_distance_for(Some(true), 0, 0.01), (1.0f32 / 3.0).powi(2));
+        // The thresholds shrink with the rendered pixels; the factor gives the unscaled view's
+        // bands back at every distance, never a finer one.
+        let band = |d2: f32, pixels: f32| [1.0, 4.0, 16.0].iter().position(|t| t * pixels > d2).unwrap_or(3);
+        for scale in [0.5f32, 0.58, 2.0 / 3.0, 0.77, 0.9] {
+            let factor = stream_distance_for(Some(true), 0, scale);
+            let mut coarser_before = 0;
+            for step in 0..200 {
+                let d2 = (step as f32 * 0.025 + 0.013).powi(2);
+                assert_eq!(band(d2 * factor, scale * scale), band(d2, 1.0), "{scale} {d2}");
+                coarser_before += u32::from(band(d2, scale * scale) > band(d2, 1.0));
+            }
+            assert!(coarser_before > 0, "{scale}");
+        }
+        for (word, want) in [(None, None), (Some("1"), Some(true)), (Some("on"), Some(true)), (Some("0"), Some(false)), (Some("off"), Some(false))] {
+            assert_eq!(parse_output_detail(word.map(OsStr::new)), want, "{word:?}");
+        }
     }
 }

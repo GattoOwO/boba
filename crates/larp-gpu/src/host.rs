@@ -4212,7 +4212,12 @@ fn checked_device(
         static PREPARE: std::sync::Once = std::sync::Once::new();
         PREPARE.call_once(|| {
             if usage == HostUse::Gameplay {
-                crate::streamline::load_mfg_unlocker();
+                // SAFETY: DXGI owns the candidate hardware adapter.
+                let blackwell = unsafe { adapter.GetDesc1() }.ok().is_some_and(|desc| {
+                    let name = String::from_utf16_lossy(&desc.Description);
+                    crate::vendor::blackwell(name.trim_end_matches('\0'))
+                });
+                crate::streamline::load_mfg_unlocker(blackwell);
                 crate::streamline::load_dlss_int8();
             }
             #[cfg(feature = "aftermath")]
@@ -5253,6 +5258,11 @@ pub(crate) struct HostList {
     /// memory (barriers, dispatches, copies, clears, foreign passes); scopes
     /// `draw::State`'s cached zero-GS indirect argument expansion.
     indirect_epoch: std::sync::atomic::AtomicU64,
+    /// Bumped by `barriers::card_copy_after`, whose copy took its source and
+    /// slab through a writable access. Forces `draw::Sent` to rebind
+    /// `DATA_STATIC_WHILE_SET_AT_EXECUTE` data arguments (preventing D3D12
+    /// message 1003) without invalidating `indirect_epoch` caches.
+    card_copy_epoch: std::sync::atomic::AtomicU64,
     /// Title dispatches recorded since the list opened or since the last
     /// barrier of [`crate::barriers::before_dispatch`].
     pub(crate) compute_run: std::sync::atomic::AtomicU32,
@@ -13630,6 +13640,7 @@ impl Host {
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
+                card_copy_epoch: std::sync::atomic::AtomicU64::new(0),
                 compute_run: std::sync::atomic::AtomicU32::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 synced_twin: Mutex::new(TwinSyncTracker::default()),
@@ -18925,6 +18936,7 @@ impl HostList {
             self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.indirect_epoch.store(0, Ordering::Relaxed);
+        self.card_copy_epoch.store(0, Ordering::Relaxed);
         self.compute_run.store(0, Ordering::Relaxed);
         clear_deferred(&self.record, &self.held_lately);
         #[cfg(feature = "diagnostics")]
@@ -19123,6 +19135,77 @@ impl HostList {
     #[inline(always)]
     pub(crate) fn indirect_epoch(&self) -> u64 {
         self.indirect_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Bumps the list's card-copy epoch so static root/table data descriptors
+    /// are rebound after a writable barrier transition.
+    #[inline(always)]
+    pub(crate) fn bump_card_copy_epoch(&self) {
+        self.card_copy_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Current card-copy epoch for this recording.
+    #[inline(always)]
+    pub(crate) fn card_copy_epoch(&self) -> u64 {
+        self.card_copy_epoch.load(Ordering::Relaxed)
+    }
+
+    /// What `draw::Sent` compares between binds: the list, indirect writes,
+    /// texture writes, RTAS writes and card copies.
+    #[inline(always)]
+    pub(crate) fn sent_epochs(&self) -> (u64, u64, u64, u64, u64) {
+        (self.id(), self.indirect_epoch(), self.texture_writes(), self.rt_write_epoch(), self.card_copy_epoch())
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn for_warp_test(list: ID3D12GraphicsCommandList, compute: bool) -> windows::core::Result<Self> {
+        let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
+        Ok(Self {
+            list,
+            list7,
+            compute,
+            record: Recording::new(false),
+            flags: None,
+            held_lately: std::array::from_fn(|_| HeldSet::default()),
+            used_lately: std::array::from_fn(|_| UsedSet::default()),
+            pass_state: std::sync::atomic::AtomicBool::new(false),
+            uses_changed: std::sync::atomic::AtomicU64::new(0),
+            texture_writes: std::sync::atomic::AtomicU64::new(0),
+            behind: OnceLock::new(),
+            leases: Mutex::new([None, None]),
+            budget: OnceLock::new(),
+            card_budget: OnceLock::new(),
+            indirect_args: Mutex::default(),
+            rt_read: std::sync::atomic::AtomicBool::new(false),
+            rt_write: std::sync::atomic::AtomicBool::new(false),
+            rt_write_epoch: AtomicU64::new(0),
+            repeat: std::sync::atomic::AtomicU8::new(0),
+            card_fills: Mutex::default(),
+            card_declared: Mutex::default(),
+            card_closed: Mutex::default(),
+            id: std::sync::atomic::AtomicU64::new(fresh_id()),
+            refresh_epoch: std::sync::atomic::AtomicU64::new(0),
+            indirect_epoch: std::sync::atomic::AtomicU64::new(0),
+            card_copy_epoch: std::sync::atomic::AtomicU64::new(0),
+            compute_run: std::sync::atomic::AtomicU32::new(0),
+            gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
+            synced_twin: Mutex::new(TwinSyncTracker::default()),
+            barrier_batches: Mutex::default(),
+            has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
+            pending_barriers: Mutex::default(),
+            close_state: Mutex::new(closing::State::Open),
+            segments: std::sync::atomic::AtomicU32::new(1),
+            writing: std::sync::atomic::AtomicBool::new(true),
+            dirty: std::sync::atomic::AtomicU16::new(0),
+            _alive: Counted::new(),
+            queries: crate::query::OnList::default(),
+            zones: crate::cardzones::OnList::default(),
+            notes: Mutex::default(),
+            #[cfg(feature = "diagnostics")]
+            stamps: OnceLock::new(),
+            #[cfg(feature = "diagnostics")]
+            barrier_marks: Mutex::default(),
+        })
     }
 
     #[cfg_attr(feature = "diagnostics", track_caller)]
@@ -21196,8 +21279,10 @@ impl Batch {
                 let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
                 let n = self.refreshes.len() as u64;
                 let items: Vec<_> = self.refreshes.drain(..).collect();
+                let total_bytes: usize = items.iter().map(|r| r.to.saturating_sub(r.from)).sum();
+                let estimate = crate::shadow::Work::refreshes(items.len(), total_bytes);
                 let times_work = times.clone();
-                crate::shadow::wide_for_each(items, move |gathered| {
+                crate::shadow::wide_for_each_priced(estimate, items, move |gathered| {
                     let at = std::time::Instant::now();
                     copy(gathered);
                     let us = at.elapsed().as_micros() as u64;
@@ -21218,7 +21303,9 @@ impl Batch {
             #[cfg(not(feature = "diagnostics"))]
             {
                 let items: Vec<_> = self.refreshes.drain(..).collect();
-                crate::shadow::wide_for_each(items, copy);
+                let total_bytes: usize = items.iter().map(|r| r.to.saturating_sub(r.from)).sum();
+                let estimate = crate::shadow::Work::refreshes(items.len(), total_bytes);
+                crate::shadow::wide_for_each_priced(estimate, items, copy);
             }
             let copied = bytes.swap(0, Ordering::Relaxed);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -22414,6 +22501,7 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
+            crate::cardawake::frame(frame_draws);
             self.adaptive_wait_us += h_us[HITCH_ADAPTIVE_WAIT];
             crate::reflex::frame_load(crate::reflex::Load {
                 gpu_wait_us: h_us[HITCH_GPU_WAIT],
@@ -22857,7 +22945,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VODKA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let text = format!(" | BOBA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -23247,6 +23335,7 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
+        self.reserve_video_memory();
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -23818,7 +23907,7 @@ impl Host {
     /// Both of the system's memory groups for this process, in bytes: for
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
-    /// is reserved (the layer reserves none).
+    /// is reserved ([`Self::reserve_video_memory`]).
     pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -23836,6 +23925,23 @@ impl Host {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
         Some([all(&own), all(&shared)])
+    }
+
+    /// Names the part of the card's memory the game cannot do without, once
+    /// ([`crate::cardmem::reserve`]).
+    fn reserve_video_memory(&self) {
+        use crate::cardmem::reserve;
+        static ASKED: std::sync::Once = std::sync::Once::new();
+        ASKED.call_once(|| {
+            let Some(adapter) = self.adapter.as_ref() else { return };
+            let Some([[_, _, offered, _], _]) = self.video_memory_groups() else { return };
+            let ask = reserve::parse(std::env::var_os("LARP_CARD_RESERVE").as_deref());
+            let bytes = reserve::amount(ask, self.adapter_memory(), offered, crate::cardmem::asked_budget());
+            reserve::ask_for(bytes, |b| {
+                // SAFETY: a plain call on the live adapter; it reads and keeps no memory of ours.
+                unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, b) }
+            });
+        });
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.
@@ -27139,6 +27245,7 @@ mod fed_prelude_tests {
         let shadow = crate::shadow::Shadow::fed_for_test(0x10000, 512);
         check_lifetime(host, &shadow);
         check_epochs(host, &shadow);
+        check_card_copy_epoch(host, &shadow);
         check_barrier_scaling(host, &shadow);
         check_queue_order(host, &shadow);
         // Offset in the source, bytes read there and bytes in the slot. The
@@ -27162,6 +27269,26 @@ mod fed_prelude_tests {
         assert_barrier_scaling(&list);
         list.close();
         eprintln!("fed prelude test: ran on WARP");
+    }
+
+    /// A copy recorded inside the list can fall between two draws, so static
+    /// arguments must be sent again. Prelude copies run before the list.
+    fn check_card_copy_epoch(host: &Host, shadow: &Arc<crate::shadow::Shadow>) {
+        for compute in [false, true] {
+            let list = host.new_list_for(compute).unwrap();
+            let start = list.sent_epochs();
+            let after = |copies| (start.0, start.1, start.2, start.3, start.4 + copies);
+            list.prelude_card_snapshot(shadow, 0x10001, 5, 256).unwrap();
+            assert_eq!(list.sent_epochs(), start);
+            list.card_constants(shadow, 0x10001, 5).unwrap();
+            assert_eq!(list.sent_epochs(), after(1));
+            list.card_srv_padded(shadow, 0x10001, 5, 256).unwrap();
+            assert_eq!(list.sent_epochs(), after(2));
+            // Padding alone still writes the slab.
+            list.card_srv_padded(shadow, 0x10001, 0, 256).unwrap();
+            assert_eq!(list.sent_epochs(), after(3));
+            list.close();
+        }
     }
 
     fn check_lifetime(host: &Host, shadow: &Arc<crate::shadow::Shadow>) {

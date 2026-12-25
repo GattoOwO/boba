@@ -19,6 +19,12 @@ use larp_shader::{HwStage, RootType};
 
 static CACHE: ShaderCache = ShaderCache::new();
 
+// A worker may unwind while holding these locks. Keep the existing trust
+// records and worker errors so the next caller still observes them.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 struct ShaderCache {
     disk: OnceLock<Opened>,
     canaries: Canaries,
@@ -327,7 +333,12 @@ fn build() -> Arc<BuildState> {
             crate::descriptor::host::probe_view_limit();
         }
         let generation = emit::settings_generation();
-        if let Some(state) = STATE.read().unwrap().as_ref().filter(|s| s.generation == generation && s.warp == warp) {
+        if let Some(state) = STATE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|s| s.generation == generation && s.warp == warp)
+        {
             return state.clone();
         }
         let settings = emit::effective_settings();
@@ -356,7 +367,7 @@ fn build() -> Arc<BuildState> {
             continue;
         }
         if ready {
-            let mut cache = STATE.write().unwrap();
+            let mut cache = STATE.write().unwrap_or_else(|e| e.into_inner());
             if generation != emit::settings_generation() || warp != offline_warp() {
                 continue;
             }
@@ -772,11 +783,11 @@ impl Opened {
     fn trust(&self, signature: [u8; 16]) -> Arc<Trust> {
         let find =
             |list: &Vec<([u8; 16], Arc<Trust>)>| list.iter().find(|(s, _)| *s == signature).map(|(_, t)| t.clone());
-        if let Some(t) = find(&self.trusts.lock().unwrap()) {
+        if let Some(t) = find(&lock(&self.trusts)) {
             return t;
         }
         let trust = Arc::new(Trust::new(&self.root, key::SOURCES_DIGEST, signature));
-        let mut list = self.trusts.lock().unwrap();
+        let mut list = lock(&self.trusts);
         if let Some(t) = find(&list) {
             return t;
         }
@@ -809,7 +820,7 @@ impl Trust {
     }
     fn check_marker(&self) {
         if !matches!(std::fs::symlink_metadata(&self.marker),Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
-            let _guard = self.publication.lock().unwrap();
+            let _guard = lock(&self.publication);
             self.rejected.store(true, Ordering::Release);
         }
     }
@@ -823,7 +834,7 @@ impl Trust {
             return;
         };
         {
-            let _guard = self.publication.lock().unwrap();
+            let _guard = lock(&self.publication);
             if self.rejected.swap(true, Ordering::AcqRel) {
                 return;
             }
@@ -870,7 +881,7 @@ impl ShaderCache {
         };
         let lookup = key();
         if let Some(shader) = read_shader(&disk.cache.path_for(&lookup.key), &lookup) {
-            let _guard = lookup.trust.as_ref().map(|t| t.publication.lock().unwrap());
+            let _guard = lookup.trust.as_ref().map(|t| lock(&t.publication));
             if lookup.allowed() {
                 if lookup.trust.is_some() {
                     self.canaries.enqueue(container, variant, &lookup, &disk.cache);
@@ -905,7 +916,7 @@ impl ShaderCache {
         // Only the final decision is serialized. A store already in flight
         // when trust is withdrawn can no longer be read through this profile.
         let key = {
-            let _guard = lookup.trust.as_ref().map(|t| t.publication.lock().unwrap());
+            let _guard = lookup.trust.as_ref().map(|t| lock(&t.publication));
             if !lookup.current() {
                 return Ok(shader);
             }
@@ -1006,7 +1017,7 @@ impl Canaries {
         if self.eligible.fetch_add(1, Ordering::Relaxed) >= CANARY_LIMIT {
             return;
         }
-        let mut worker = self.worker.lock().unwrap();
+        let mut worker = lock(&self.worker);
         if let Ok(worker) = worker.get_or_insert_with(Worker::start) {
             let job = Canary {
                 container: container.to_vec(),
@@ -1024,7 +1035,7 @@ impl Canaries {
         self.result
             .get_or_init(|| {
                 let expected = self.eligible.load(Ordering::Acquire).min(CANARY_LIMIT);
-                let worker = self.worker.lock().unwrap().take().transpose()?;
+                let worker = lock(&self.worker).take().transpose()?;
                 let completed = if let Some(Worker { tx, join }) = worker {
                     drop(tx);
                     join.join().map_err(|_| "translation canary panicked")??
@@ -1042,7 +1053,7 @@ impl Canaries {
 pub fn finish_canaries() -> Result<usize, String> {
     let count = CACHE.canaries.finish()?;
     if let Some(disk) = CACHE.disk.get()
-        && disk.trusts.lock().unwrap().iter().any(|(_, t)| !t.trusted())
+        && lock(&disk.trusts).iter().any(|(_, t)| !t.trusted())
     {
         return Err("translation manifest distrusted".into());
     }
@@ -2138,6 +2149,53 @@ mod tests {
         assert!(!expected.allowed());
         assert!(!other.path.exists());
         assert_eq!(other.cache.misses.load(Ordering::Relaxed), 0);
+    }
+
+    fn poison<T: Send>(mutex: &Mutex<T>) {
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let _guard = mutex.lock().unwrap();
+                panic!("worker interrupted");
+            });
+            assert!(worker.join().is_err());
+        });
+        assert!(mutex.is_poisoned());
+    }
+
+    #[test]
+    fn poisoned_cache_locks_preserve_rejection_and_source_fallback() {
+        let f = Fixture::new("poisoned-cache");
+        let lookup = verified(&f, 99);
+        let trust = lookup.trust.as_ref().unwrap();
+        let disk = f.cache.disk.get().unwrap();
+        poison(&disk.trusts);
+        poison(&trust.publication);
+        assert!(Arc::ptr_eq(trust, &disk.trust([5; 16])));
+
+        f.cache
+            .cached(
+                b"container",
+                Variant::Base,
+                || lookup.clone(),
+                |_| Ok(shader()),
+            )
+            .unwrap();
+        assert!(!lookup.allowed());
+        assert!(trust.marker.exists());
+        assert!(!disk.cache.path_for(&lookup.key).exists());
+        assert_eq!(f.cache.test_probe(Fixture::key), Some(shader().dxil));
+    }
+
+    #[test]
+    fn poisoned_canary_lock_preserves_worker_error() {
+        let f = Fixture::new("poisoned-canary");
+        let checks = &f.cache.canaries;
+        *checks.worker.lock().unwrap() = Some(Err("worker failed to start".into()));
+        poison(&checks.worker);
+        let lookup = verified(&f, 99);
+        let disk = f.cache.disk.get().unwrap();
+        checks.enqueue(b"container", Variant::Base, &lookup, &disk.cache);
+        assert_eq!(checks.finish(), Err("worker failed to start".into()));
     }
 
     #[test]

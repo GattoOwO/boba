@@ -1739,6 +1739,12 @@ pub(crate) fn card_copy_before(
 /// Scoped enhanced buffer barriers after copying into the list's private
 /// `card_constants` slab: makes the slab readable as a CBV/SRV and releases
 /// the shadow source from `SYNC_COPY` before subsequent GPU writes.
+///
+/// The copy takes `src`, and a slab already in use, through a writable access.
+/// That invalidates any currently bound `DATA_STATIC_WHILE_SET_AT_EXECUTE`
+/// data descriptor pointing to either (D3D12 message 1003), so bump
+/// `card_copy_epoch` to force a rebind without invalidating `indirect_epoch`
+/// caches.
 pub(crate) fn card_copy_after(
     list: &HostList,
     src: Option<&ID3D12Resource>,
@@ -1750,6 +1756,7 @@ pub(crate) fn card_copy_after(
         dst.as_raw(),
     );
     record_buffers(list, &barriers[..count]);
+    list.bump_card_copy_epoch();
 }
 
 /// Only the copy side is known. Keep ALL/COMMON on the other side so
@@ -1781,6 +1788,26 @@ fn copy_buffer_barrier(phase: Wait, resource: *mut core::ffi::c_void, access: u3
         b.access.reverse();
     }
     b
+}
+
+/// Records `copies`, which read each buffer of `sources` on `list` (any list
+/// of a submission's end), behind everything that may have written them, and
+/// lets later work follow the reads. A legacy UAV barrier orders no copy
+/// behind a shader's write: the copy could read what the buffer held before.
+pub(crate) fn around_buffer_reads<'a>(
+    list: &ID3D12GraphicsCommandList,
+    sources: impl Iterator<Item = &'a ID3D12Resource> + Clone,
+    copies: impl FnOnce(),
+) {
+    let list7: ID3D12GraphicsCommandList7 = list
+        .cast()
+        .unwrap_or_else(|e| crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")));
+    let barriers = |phase| -> Vec<Buffer> {
+        sources.clone().map(|source| copy_buffer_barrier(phase, source.as_raw(), ACCESS_COPY_SOURCE)).collect()
+    };
+    record_buffers_on(&list7, &barriers(Wait::CopyBefore));
+    copies();
+    record_buffers_on(&list7, &barriers(Wait::CopyAfter));
 }
 
 /// A title texture read uses the title's own texture transitions. Only the

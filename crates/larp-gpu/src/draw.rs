@@ -784,6 +784,48 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12; recycled view heap wrapper address, no title"]
+fn recycled_heap_address_invalidates_cached_tables_and_retains_new_buffers() {
+    let list = crate::host::host().unwrap().new_list().unwrap();
+    let mut heap_a = crate::descriptor::test_view_heap();
+    let heap_b = crate::descriptor::test_view_heap();
+    let mut state = Box::<State>::default();
+
+    // 1. Bind A and resolve both stride and shift tables.
+    let a_ptr: This = std::ptr::from_ref(heap_a.as_ref()).cast();
+    state.set_heaps(&[a_ptr]);
+    let old_strides_gpu = heap_a.host().unwrap().strides_gpu();
+    let old_shifts_gpu = heap_a.host().unwrap().shifts_gpu();
+    let old_strides_buf = heap_a.host().unwrap().strides_buffer().unwrap().clone();
+    let old_shifts_buf = heap_a.host().unwrap().shifts_buffer().unwrap().clone();
+    assert_eq!(state.heap_buffers(&list), old_strides_gpu);
+    assert_eq!(state.view_shifts(&list), old_shifts_gpu);
+
+    // 2. Bind B without resolving either table, then recycle A's wrapper address in place.
+    state.set_heaps(&[std::ptr::from_ref(heap_b.as_ref()).cast()]);
+    *heap_a = *crate::descriptor::test_view_heap();
+    assert_eq!(std::ptr::from_ref(heap_a.as_ref()).cast(), a_ptr);
+
+    // 3. Rebind the fresh heap at A's former wrapper address on the same list.
+    state.set_heaps(&[a_ptr]);
+    let new_strides_gpu = heap_a.host().unwrap().strides_gpu();
+    let new_shifts_gpu = heap_a.host().unwrap().shifts_gpu();
+    assert_ne!(new_strides_gpu, old_strides_gpu);
+    assert_ne!(new_shifts_gpu, old_shifts_gpu);
+    assert_eq!(state.heap_buffers(&list), new_strides_gpu);
+    assert_eq!(state.view_shifts(&list), new_shifts_gpu);
+
+    assert!(list.kept_for_test(&old_strides_buf));
+    assert!(list.kept_for_test(&old_shifts_buf));
+    assert!(list.kept_for_test(heap_a.host().unwrap().strides_buffer().unwrap()));
+    assert!(list.kept_for_test(heap_a.host().unwrap().shifts_buffer().unwrap()));
+
+    list.close();
+    list.release();
+}
+
 type RawBinding = (crate::rrraw::state::Token, Option<crate::rrraw::state::BootFrame>);
 
 /// What one title list has set, and what its host list was last given.
@@ -890,10 +932,11 @@ pub(crate) struct State {
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
-    /// The host list ([`HostList::id`]) and the view heap's table (its GPU
-    /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
-    /// asked the list about: a bind of the same takes no lock of the list's.
-    heap_tables: [(u64, u64); 2],
+    /// The host list ([`HostList::id`]), bound title heaps (`self.heaps`), and
+    /// view heap table GPU address that [`State::heap_buffers`] and
+    /// [`State::view_shifts`] last resolved: matching `(list_id, self.heaps)`
+    /// returns immediately without dereferencing the heap or locking the list.
+    heap_tables: [(u64, [usize; 2], u64); 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -951,8 +994,10 @@ pub(crate) struct State {
     byte_views: crate::host::FastMap<(usize, [u64; 4], u8), u32>,
     /// Per-list cache of single-table stage `Source::Own` scratch placements for
     /// standing tables with `built.bytes` overlapping `table_plan.slot_bits`,
-    /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `(chunk, offset, len)`.
-    own_cache_list: u64,
+    /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `OwnPlacement`.
+    /// `(list_id, refresh_epoch, stage_seq, objects_emptied, stage_moved)` for
+    /// `own_table_cache` and `byte_views`.
+    own_cache_key: (u64, u64, u64, u64, u64),
     own_table_cache: crate::host::FastMap<(usize, u64, usize), OwnPlacement>,
     /// 1-entry MRU for `list_views`: `(heap_key, chunk, view_slot)`.
     last_list_view: (usize, usize, u32),
@@ -3685,7 +3730,7 @@ impl State {
         self.singles = SingleSlots::default();
         self.list_views.clear();
         self.byte_views.clear();
-        self.own_cache_list = 0;
+        self.own_cache_key = Default::default();
         self.own_table_cache.clear();
         self.cbv_cache_key = Default::default();
         self.cbv_epoch = 0;
@@ -6747,8 +6792,8 @@ struct Sent {
     /// `Sent::begin` clears this in one store instead of striding 64 cache lines.
     valid: [u64; 2],
     dirty: [u64; 2],
-    // List, indirect writes, texture writes and RTAS writes, per bind point.
-    epochs: [(u64, u64, u64, u64); 2],
+    // `HostList::sent_epochs`, per bind point.
+    epochs: [(u64, u64, u64, u64, u64); 2],
     // Arguments visited by this bind, including elided ones. A later stage
     // can write after an earlier stage already sent a static argument.
     visited: u64,
@@ -6762,7 +6807,7 @@ impl Default for Sent {
             slots: [[SentSlot::default(); 64]; 2],
             valid: [0; 2],
             dirty: [0; 2],
-            epochs: [(0, 0, 0, 0); 2],
+            epochs: [(0, 0, 0, 0, 0); 2],
             visited: 0,
             const_params: [Vec::new(), Vec::new()],
         }
@@ -6773,7 +6818,7 @@ impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
     #[inline]
-    fn begin(&mut self, compute: bool, epochs: (u64, u64, u64, u64)) {
+    fn begin(&mut self, compute: bool, epochs: (u64, u64, u64, u64, u64)) {
         let bp = usize::from(compute);
         self.valid[bp] = 0;
         self.dirty[bp] = 0;
@@ -6782,7 +6827,7 @@ impl Sent {
     }
 
     #[inline]
-    fn sync_epochs(&mut self, compute: bool, epochs: (u64, u64, u64, u64), data: u64, rtas: u64) {
+    fn sync_epochs(&mut self, compute: bool, epochs: (u64, u64, u64, u64, u64), data: u64, rtas: u64) {
         let bp = usize::from(compute);
         let prev = self.epochs[bp];
         if prev == epochs {
@@ -6792,7 +6837,7 @@ impl Sent {
             self.begin(compute, epochs);
             return;
         }
-        if prev.1 != epochs.1 || prev.2 != epochs.2 {
+        if prev.1 != epochs.1 || prev.2 != epochs.2 || prev.4 != epochs.4 {
             self.dirty[bp] |= data;
         } else if prev.3 != epochs.3 {
             self.dirty[bp] |= rtas;
@@ -7171,7 +7216,7 @@ impl State {
             singles,
             list_views,
             byte_views,
-            own_cache_list,
+            own_cache_key,
             own_table_cache,
             last_list_view,
             place_slab,
@@ -7269,7 +7314,7 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
-        *heap_tables = [(0, 0); 2];
+        *heap_tables = [(0, [0, 0], 0); 2];
         dynamic.reuse();
         held.reuse();
         *held_raw_bufs = HeldRawBufs::default();
@@ -7293,7 +7338,7 @@ impl State {
         *singles = SingleSlots::default();
         list_views.reuse();
         byte_views.reuse();
-        *own_cache_list = 0;
+        *own_cache_key = Default::default();
         own_table_cache.reuse();
         *last_list_view = (0, 0, 0);
         place_slab.clear();
@@ -7451,7 +7496,7 @@ impl State {
             singles: _,
             list_views: _,
             byte_views: _,
-            own_cache_list: _,
+            own_cache_key: _,
             own_table_cache: _,
             last_list_view: _,
             place_slab: _,
@@ -7854,6 +7899,11 @@ impl State {
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         self.heaps = [0; 2];
+        // Invalidate cached heap table GPU addresses on every bind: in direct
+        // recording (`LARP_DEFER_LISTS=0`) a released title `Heap` wrapper
+        // address can be recycled on the same command list, so matching the
+        // raw wrapper pointer alone would return stale stride/shift tables.
+        self.heap_tables = Default::default();
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
@@ -8215,14 +8265,43 @@ impl State {
     /// setup cost.
     pub(crate) fn replay(&mut self, list: &HostList) {
         crate::cardzones::own(list, crate::cardzones::START);
+        self.invalidate_replay_caches();
+        self.raw_list = list.id();
+        self.mark_replay_needed(false);
+    }
+
+    /// Invalidates per-`HostList` scratch, hold, and lookup caches when a title
+    /// command list is cut onto a new `HostList` (`State::replay`).
+    /// Keeps the heap-scoped `null_constants` slot (`chunk == 0`) in
+    /// `list_views`, as well as dynamic descriptor allocations, `host_views`,
+    /// and `held` resources which travel with `State` until the final part finishes.
+    fn invalidate_replay_caches(&mut self) {
         self.part += 1;
         self.place_slab.clear();
+        self.list_views.retain(|&(_, chunk), _| chunk == 0);
+        self.last_list_view = (0, 0, 0);
+        self.byte_views.clear();
+        self.own_cache_key = Default::default();
+        self.own_table_cache.clear();
+        self.fed_held = (0, 0);
+        self.cbv_cache_key = Default::default();
+        self.cbv_epoch = 0;
+        self.cbv_gpu_cache.clear();
+        self.const_raw_srv.clear();
+        self.table_const_raw_srv.clear();
+        self.srv_cache_key = Default::default();
+        self.srv_gpu_cache.clear();
+        self.fed_srv_pad_cache.clear();
+        self.srv_pad_gpu_key = Default::default();
+        self.srv_pad_gpu_cache.clear();
+        self.fed_pad_gpu_cache.clear();
+        self.table_srv_cache_key = Default::default();
+        self.table_srv_slot_cache.clear();
+        self.placeholder_slots.clear();
         self.invalidate_bundle_views();
-        self.raw_list = list.id();
         for block in &mut self.upload_blocks {
             block.copy = None;
         }
-        self.mark_replay_needed(false);
     }
 
     /// Something not of ours recorded into `list` and left it in a state of
@@ -8787,7 +8866,7 @@ impl State {
         if counting {
             self.count_bind(p, compute);
         }
-        let epochs = || (list_id, list.indirect_epoch(), list.texture_writes(), list.rt_write_epoch());
+        let epochs = || list.sent_epochs();
         let sent_epochs = epochs();
         self.sent.visited = 0;
         if cfg!(feature = "diagnostics") || counting {
@@ -9013,7 +9092,8 @@ impl State {
                     use crate::tablefill::{N, add};
                     add(if compute { N::ListStagesCompute } else { N::ListStagesGraphics }, 1);
                 }
-                self.table_lists(list, t, plan, compute, list_ctx, &mut inputs)
+                let (_, _, stage_seq) = hoisted_epochs.unwrap();
+                self.table_lists(list, t, plan, compute, list_ctx, stage_seq, &mut inputs)
             } else {
                 #[cfg(feature = "diagnostics")]
                 if !plan.table_used.is_empty() {
@@ -9878,6 +9958,11 @@ impl State {
     /// view shifts by host slot (`larp_shader::emit::SLOT_SHIFTS`), held
     /// by `list`.
     fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
+        let list_id = list.id();
+        let (cached_list, cached_heaps, cached_gpu) = self.heap_tables[1];
+        if cached_list == list_id && cached_heaps == self.heaps && cached_gpu != 0 {
+            return Some(cached_gpu);
+        }
         let heap = self
             .heaps
             .iter()
@@ -9886,11 +9971,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.shifts_gpu()?;
-        let asked = (list.id(), gpu);
-        if self.heap_tables[1] == asked {
-            return Some(gpu);
-        }
-        self.heap_tables[1] = asked;
+        self.heap_tables[1] = (list_id, self.heaps, gpu);
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.shifts_buffer()
             && list.first_use(buffer.as_raw() as usize)
@@ -9912,6 +9993,11 @@ impl State {
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
+        let list_id = list.id();
+        let (cached_list, cached_heaps, cached_gpu) = self.heap_tables[0];
+        if cached_list == list_id && cached_heaps == self.heaps && cached_gpu != 0 {
+            return Some(cached_gpu);
+        }
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
         let heap = self
             .heaps
@@ -9921,11 +10007,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
-        let asked = (list.id(), gpu);
-        if self.heap_tables[0] == asked {
-            return Some(gpu);
-        }
-        self.heap_tables[0] = asked;
+        self.heap_tables[0] = (list_id, self.heaps, gpu);
         // The sweep is once per list, but every bound table must live until
         // execution, including a second heap bound after the first sweep.
         if let Some(buffer) = host.strides_buffer() {
@@ -11738,6 +11820,18 @@ impl State {
         }
     }
 
+    /// Scopes `own_table_cache` and `byte_views` to the current `HostList` and
+    /// refresh/staging/object epochs so cut lists and post-write/object-clear
+    /// draws never skip `readable()` or reuse stale descriptor slots.
+    fn prepare_own_and_byte_caches(&mut self, refresh: (u64, u64), seq: u64, moved: u64) {
+        let key = (refresh.0, refresh.1, seq, self.seen.objects_emptied, moved);
+        if self.own_cache_key != key {
+            self.own_cache_key = key;
+            self.own_table_cache.clear();
+            self.byte_views.clear();
+        }
+    }
+
     /// A deferred fill replays into the same retained scratch. On a barrier,
     /// revalidate just the requested source. Raw slots remain snapshots.
     ///
@@ -13533,6 +13627,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, Option<(u32, u32)>, u64, u64)>,
+        stage_seq: u64,
         inputs: &mut ResolveOnce,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
@@ -13540,7 +13635,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
         let handle = self.with_table_scratch(|state, scratch| {
-            state.stage_lists(list, t, plan, compute, list_ctx, scratch, inputs)
+            state.stage_lists(list, t, plan, compute, list_ctx, stage_seq, scratch, inputs)
         });
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
@@ -13641,6 +13736,7 @@ impl State {
     /// list that lies in another chunk than the bind's is copied into it,
     /// its words only, and lies there from then on.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn stage_lists(
         &mut self,
         list: &HostList,
@@ -13648,6 +13744,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, Option<(u32, u32)>, u64, u64)>,
+        stage_seq: u64,
         scratch: &mut TableScratch,
         inputs: &mut ResolveOnce,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
@@ -13673,6 +13770,7 @@ impl State {
             }
         };
         self.staged_memo.observe_move(now.moved);
+        self.prepare_own_and_byte_caches(list.refresh_key(), stage_seq, now.moved);
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
@@ -13741,10 +13839,6 @@ impl State {
                 Described::Persistent(i) => crate::tablefill::writes(i),
                 _ => 0,
             };
-            if self.own_cache_list != list_id {
-                self.own_cache_list = list_id;
-                self.own_table_cache.clear();
-            }
             let single_table_stage = plan.tables.len() == 1;
             let table_plan_ptr = std::ptr::from_ref(table_plan) as usize;
             let persistent = matches!(described, Described::Persistent(_));
@@ -17830,7 +17924,7 @@ mod tests {
     #[test]
     fn clamp_hoist_requires_the_exact_zero_group_base() {
         let mut sent = Sent::default();
-        sent.begin(true, (3, 0, 0, 0));
+        sent.begin(true, (3, 0, 0, 0, 0));
         assert!(!sent.known_zero(6, 1));
         sent.valid[1] = 1 << 6;
         sent.slots[1][6].kind = Some(Arg::Constants);
@@ -17853,7 +17947,7 @@ mod tests {
         };
         let mut sent = Sent::default();
         for compute in [false, true] {
-            sent.begin(compute, (1, 0, 0, 0));
+            sent.begin(compute, (1, 0, 0, 0, 0));
             assert_eq!(send(&mut sent, compute), 0xff);
             assert_eq!(send(&mut sent, compute), 0);
             let bp = usize::from(compute);
@@ -17861,7 +17955,7 @@ mod tests {
             sent.slots[bp][8].kind = Some(Arg::Constants);
         }
         for (epochs, expected) in [
-            ((1, 0, 0, 0), 0), ((1, 1, 0, 0), 15), ((1, 1, 1, 0), 15), ((1, 1, 1, 1), 4),
+            ((1, 0, 0, 0, 0), 0), ((1, 1, 0, 0, 0), 15), ((1, 1, 1, 0, 0), 15), ((1, 1, 1, 1, 0), 4), ((1, 1, 1, 1, 1), 15),
         ] {
             sent.sync_epochs(false, epochs, 15, 4);
             assert_eq!(send(&mut sent, false), expected);
@@ -17870,19 +17964,24 @@ mod tests {
             assert_eq!(send(&mut sent, true), 0);
         }
         // A dropped compute bind consumed only its first parameter.
-        sent.sync_epochs(true, (1, 1, 1, 1), 15, 4);
+        sent.sync_epochs(true, (1, 1, 1, 1, 0), 15, 4);
         assert!(sent.update(true, 0, Arg::Cbv, 123));
-        sent.sync_epochs(true, (1, 1, 1, 2), 15, 4);
+        sent.sync_epochs(true, (1, 1, 1, 2, 0), 15, 4);
         assert_eq!(send(&mut sent, true), 14);
         assert_eq!(send(&mut sent, false), 0);
-        sent.sync_epochs(false, (2, 1, 1, 1), 15, 4);
+        // A card-copy source release during a bind dirties static data params without resetting constants.
+        sent.sync_epochs(true, (1, 1, 1, 2, 1), 15, 4);
+        assert_eq!(send(&mut sent, true), 15);
+        assert_eq!(sent.slot_kind(true, 8), Some(Arg::Constants));
+        assert_eq!(send(&mut sent, false), 0);
+        sent.sync_epochs(false, (2, 1, 1, 1, 1), 15, 4);
         assert_eq!(sent.slot_kind(false, 8), None);
         assert_eq!(send(&mut sent, false), 0xff);
-        sent.begin(false, (2, 1, 1, 1)); // root or heap reset
+        sent.begin(false, (2, 1, 1, 1, 1)); // root or heap reset
         assert_eq!(send(&mut sent, false), 0xff);
         assert!(sent.update(false, 63, Arg::Srv, 1));
         assert!(!sent.update(false, 63, Arg::Srv, 1));
-        sent.sync_epochs(false, (2, 2, 1, 1), 1 << 63, 0);
+        sent.sync_epochs(false, (2, 2, 1, 1, 1), 1 << 63, 0);
         assert_eq!(sent.dirty[0] & sent.visited, 1 << 63);
         assert!(sent.update(false, 63, Arg::Srv, 1));
         for _ in 0..2 {
@@ -17899,6 +17998,221 @@ mod tests {
         assert!(vertices_fit(100, 300, 16, 6400));
         assert!(!vertices_fit(100, 301, 16, 6400));
         assert!(!vertices_fit(u32::MAX, u32::MAX, u64::MAX, u64::MAX));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires WARP and the D3D12 debug layer"]
+    fn card_copy_epoch_clears_warp_id_1003() {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory4, DXGI_CREATE_FACTORY_FLAGS};
+
+        // SAFETY: WARP device, debug layer, root signature, PSO, buffers and lists live for the test.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("DXGI factory");
+            let adapter1: IDXGIAdapter1 = factory.EnumWarpAdapter().expect("WARP adapter");
+            let desc = adapter1.GetDesc1().expect("adapter desc");
+            println!("WARP vendor={:#x} device={:#x} flags={:#x}", desc.VendorId, desc.DeviceId, desc.Flags);
+            let adapter: IDXGIAdapter = adapter1.cast().expect("IDXGIAdapter");
+            let device: ID3D12Device = if let Ok(sdk_dir) = std::env::var("LARP_WARP_SDK_DIR") {
+                let sdk_path = if sdk_dir.ends_with('\\') || sdk_dir.ends_with('/') {
+                    sdk_dir
+                } else {
+                    format!("{sdk_dir}\\")
+                };
+                let sdk_c = std::ffi::CString::new(sdk_path).expect("sdk path cstring");
+                let mut cfg1: Option<ID3D12SDKConfiguration1> = None;
+                D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut cfg1).expect("ID3D12SDKConfiguration1");
+                let df: ID3D12DeviceFactory = cfg1
+                    .expect("ID3D12SDKConfiguration1")
+                    .CreateDeviceFactory(620, windows::core::PCSTR(sdk_c.as_ptr().cast()))
+                    .expect("CreateDeviceFactory(620)");
+                let debug: ID3D12Debug = df.GetConfigurationInterface(&CLSID_D3D12Debug).expect("ID3D12Debug");
+                debug.EnableDebugLayer();
+                let mut device: Option<ID3D12Device> = None;
+                df.CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)
+                    .expect("WARP D3D12 device (Agility 620)");
+                device.expect("WARP D3D12 device (Agility 620)")
+            } else {
+                let mut debug: Option<ID3D12Debug> = None;
+                D3D12GetDebugInterface(&mut debug).expect("D3D12 debug layer");
+                debug.expect("D3D12 debug layer").EnableDebugLayer();
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).expect("WARP D3D12 device");
+                device.expect("WARP D3D12 device")
+            };
+            let info: ID3D12InfoQueue = device.cast().expect("ID3D12InfoQueue");
+
+            // Check enhanced barriers are supported on this runtime.
+            let mut opt12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+            device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut opt12).cast(), size_of_val(&opt12) as u32)
+                .expect("OPTIONS12");
+            assert!(opt12.EnhancedBarriersSupported.as_bool(), "enhanced barriers required");
+
+            // RS 1.1 with one root SRV defaulting to DATA_STATIC_WHILE_SET_AT_EXECUTE.
+            let param = D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                    },
+                },
+            };
+            let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+                Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+                Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                    Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                        NumParameters: 1,
+                        pParameters: &param,
+                        NumStaticSamplers: 0,
+                        pStaticSamplers: std::ptr::null(),
+                        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+                    },
+                },
+            };
+            let mut rs_blob = None;
+            let mut rs_err = None;
+            D3D12SerializeVersionedRootSignature(&rs_desc, &mut rs_blob, Some(&mut rs_err))
+                .expect("serialize root signature");
+            let rs_blob = rs_blob.expect("rs blob");
+            let rs_bytes = std::slice::from_raw_parts(
+                rs_blob.GetBufferPointer().cast::<u8>(),
+                rs_blob.GetBufferSize(),
+            );
+            let root_sig: ID3D12RootSignature = device.CreateRootSignature(0, rs_bytes).expect("root signature");
+
+            let hlsl = b"StructuredBuffer<uint> g_in : register(t0); groupshared uint g_s; [numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) { g_s = g_in[id.x]; }";
+            let mut cs_blob = None;
+            let mut cs_err = None;
+            if let Err(e) = D3DCompile(
+                hlsl.as_ptr().cast(),
+                hlsl.len(),
+                None,
+                None,
+                None,
+                windows::core::s!("main"),
+                windows::core::s!("cs_5_1"),
+                0,
+                0,
+                &mut cs_blob,
+                Some(&mut cs_err),
+            ) {
+                let msg = cs_err
+                    .map(|b| String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())).into_owned())
+                    .unwrap_or_default();
+                panic!("compile cs_5_1: {e}: {msg}");
+            }
+            let cs_blob = cs_blob.expect("cs blob");
+            let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(root_sig.clone())),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: cs_blob.GetBufferPointer(),
+                    BytecodeLength: cs_blob.GetBufferSize(),
+                },
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&pso_desc).expect("compute PSO");
+            let _ = std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
+
+            let make_buf = |size: u64| -> ID3D12Resource {
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: size,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                };
+                let mut res = None;
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut res)
+                    .expect("committed buffer");
+                res.expect("buffer")
+            };
+            let src = make_buf(256);
+            let dst = make_buf(256);
+
+            let drain_messages = |label: &str| -> (usize, Vec<String>) {
+                let mut id1003 = 0usize;
+                let mut bad = Vec::new();
+                for i in 0..info.GetNumStoredMessages() {
+                    let mut size: usize = 0;
+                    info.GetMessage(i, None, &mut size).expect("msg size");
+                    let mut buf = vec![0u64; size.div_ceil(8)];
+                    let ptr = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    info.GetMessage(i, Some(ptr), &mut size).expect("msg");
+                    let m = &*ptr;
+                    let text = String::from_utf8_lossy(std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength))
+                        .trim_end_matches('\0')
+                        .to_owned();
+                    if m.ID.0 == 1003 {
+                        id1003 += 1;
+                    }
+                    if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_WARNING.0 {
+                        bad.push(format!("[{label}] sev={} id={} {text}", m.Severity.0, m.ID.0));
+                    }
+                }
+                info.ClearStoredMessages();
+                (id1003, bad)
+            };
+
+            for (list_type, is_compute, label) in [
+                (D3D12_COMMAND_LIST_TYPE_DIRECT, false, "direct"),
+                (D3D12_COMMAND_LIST_TYPE_COMPUTE, true, "compute"),
+            ] {
+                // A copy takes both its source and a slab already in use
+                // through a writable access. Try a static argument on each.
+                for (bound, what) in [(&src, "source"), (&dst, "slab")] {
+                    for apply_fix in [false, true] {
+                        let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(list_type).expect("allocator");
+                        let raw_list: ID3D12GraphicsCommandList =
+                            device.CreateCommandList(0, list_type, &alloc, Some(&pso)).expect("command list");
+                        let list = HostList::for_warp_test(raw_list, is_compute).expect("HostList::for_warp_test");
+                        list.list.SetComputeRootSignature(&root_sig);
+                        list.list.SetPipelineState(&pso);
+                        let copy = |at: u64, slab_in_use: bool| {
+                            crate::barriers::card_copy_before(&list, Some(&src), &dst, slab_in_use);
+                            list.list.CopyBufferRegion(&dst, at, &src, 0, 16);
+                            crate::barriers::card_copy_after(&list, Some(&src), &dst);
+                        };
+                        info.ClearStoredMessages();
+                        copy(0, false);
+                        let mut sent = Sent::default();
+                        sent.begin(true, list.sent_epochs());
+                        sent.set(&list, true, 0, Arg::Srv, bound.GetGPUVirtualAddress());
+                        copy(128, true);
+                        assert_eq!(list.indirect_epoch(), 0, "{label}: indirect_epoch must remain untouched");
+                        if apply_fix {
+                            sent.sync_epochs(true, list.sent_epochs(), 1, 0);
+                            sent.finish(&list, true);
+                        }
+                        list.list.Dispatch(1, 1, 1);
+                        list.list.Close().expect("close list");
+
+                        let tag = format!("{label}/{what}/{}", if apply_fix { "patched" } else { "unpatched" });
+                        let (id1003, bad) = drain_messages(&tag);
+                        println!("{tag}: id1003={id1003} warnings_or_errors={}", bad.len());
+                        if !apply_fix {
+                            assert_eq!(id1003, 1, "{tag}: expected ID 1003 without rebind, got {bad:?}");
+                        } else {
+                            assert_eq!(id1003, 0, "{tag}: unexpected ID 1003 after fix: {bad:?}");
+                            assert!(bad.is_empty(), "{tag}: unexpected warnings/errors: {bad:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -20468,14 +20782,14 @@ mod tests {
         s.host_pipeline = 0x1234;
         s.host_roots = [0x11, 0x22];
         s.host_heaps = [0x33, 0x44];
-        s.heap_tables = [(5, 6), (7, 8)];
+        s.heap_tables = [(5, [0x33, 0x44], 6), (7, [0x33, 0x44], 8)];
         assert!(s.sent.update(false, 3, Arg::Table, 0xabc));
         s.dynamic.push((0x33, 100, 8));
         s.byte_views.insert((0x33, [1, 2, 3, 4], 0), 101);
         s.list_views.insert((0x33, 0xbeef), 102);
         let shown = HostViewKey::Raw { heap: 0x33, resource: 0x1004, offset: 64, len: 256, write_shadow: true };
         s.host_views.insert(shown, 103);
-        s.own_cache_list = 5;
+        s.own_cache_key = (5, 0, 0, 0, 0);
         s.own_table_cache.insert((0xbeef, 0, 1), OwnPlacement { place: (0xbeef, 64, 8), ..Default::default() });
         s.fed_srv_pad_cache.insert((0x1004, 4, 16), 0x2100);
         s.kept_list = 5;
@@ -20507,7 +20821,7 @@ mod tests {
         assert!(s.pending_replay && s.dirty_targets);
         // The host list's: untouched, so a bind sends only what differs.
         assert_eq!((s.host_pipeline, s.host_roots, s.host_heaps), (0x1234, [0x11, 0x22], [0x33, 0x44]));
-        assert_eq!((s.host_topology, s.heap_tables), (Some(4), [(5, 6), (7, 8)]));
+        assert_eq!((s.host_topology, s.heap_tables), (Some(4), [(5, [0x33, 0x44], 6), (7, [0x33, 0x44], 8)]));
         assert!(!s.sent.update(false, 3, Arg::Table, 0xabc), "the same root argument is not sent again");
         assert!(s.sent.update(false, 3, Arg::Table, 0xdef), "another is");
         // Held for the list's commands, and found again by the recording.
@@ -20515,7 +20829,7 @@ mod tests {
         assert_eq!(s.byte_views[&(0x33, [1, 2, 3, 4], 0)], 101);
         assert_eq!(s.list_views[&(0x33, 0xbeef)], 102);
         assert_eq!(s.host_views[&shown], 103, "the slot still shows it");
-        assert_eq!((s.own_cache_list, s.own_table_cache[&(0xbeef, 0, 1)].place), (5, (0xbeef, 64, 8)));
+        assert_eq!((s.own_cache_key, s.own_table_cache[&(0xbeef, 0, 1)].place), ((5, 0, 0, 0, 0), (0xbeef, 64, 8)));
         assert_eq!(s.fed_srv_pad_cache[&(0x1004, 4, 16)], 0x2100);
         assert!(s.kept_list == 5 && s.kept_ptrs.contains(&0x1234) && s.noted_pipelines.contains(&0x1234));
         assert!(s.in_upload_block(0x6010));
@@ -22921,7 +23235,7 @@ mod promoted_stage_cache_tests {
     #[test]
     fn sent_soa_valid_bitmask_forget_and_const_words_inline_and_overflow() {
         let mut sent = Sent::default();
-        sent.begin(false, (1, 0, 0, 0));
+        sent.begin(false, (1, 0, 0, 0, 0));
         assert!(sent.update(false, 5, Arg::Table, 0xDEAD));
         assert!(!sent.update(false, 5, Arg::Table, 0xDEAD));
         sent.forget(false, 5);
@@ -22938,8 +23252,107 @@ mod promoted_stage_cache_tests {
         cw.set_words(&inline_vals);
         assert_eq!(cw.words(), &inline_vals);
 
-        sent.begin(false, (2, 0, 0, 0));
+        sent.begin(false, (2, 0, 0, 0, 0));
         assert_eq!(sent.valid[0], 0);
         assert_eq!(sent.slot_kind(false, 5), None);
+    }
+
+    #[test]
+    fn set_heaps_clears_cached_heap_tables() {
+        let mut state = Box::<State>::default();
+        state.heaps = [0x1000, 0x2000];
+        state.heap_tables = [(7, [0x1000, 0x2000], 0xDEAD_BEEF), (7, [0x1000, 0x2000], 0xCAFE_BABE)];
+        state.set_heaps(&[]);
+        assert_eq!(state.heaps, [0, 0]);
+        assert_eq!(state.heap_tables, [(0, [0, 0], 0); 2]);
+    }
+
+    #[test]
+    fn own_and_byte_view_caches_expire_on_list_or_epoch_change() {
+        let mut state = Box::<State>::default();
+        let byte_key = (7usize, [1, 2, 3, 4], 0u8);
+        let own_key = (0xBEEFusize, 64u64, 0xCAFEusize);
+        let placement = |offset| OwnPlacement { place: (0xBEEF, offset, 8), records: Box::new([]) };
+
+        state.prepare_own_and_byte_caches((10, 1), 3, 5);
+        state.byte_views.insert(byte_key, 20);
+        state.own_table_cache.insert(own_key, placement(128));
+
+        // Same epochs keep both caches warm.
+        state.prepare_own_and_byte_caches((10, 1), 3, 5);
+        assert_eq!(state.byte_views.get(&byte_key), Some(&20));
+        assert_eq!(state.own_table_cache.get(&own_key).map(|v| v.place), Some((0xBEEF, 128, 8)));
+
+        // Refresh epoch bump (e.g., barrier/UAV write on same list) clears both.
+        state.prepare_own_and_byte_caches((10, 2), 3, 5);
+        assert!(state.byte_views.is_empty());
+        assert!(state.own_table_cache.is_empty());
+
+        // Cut list (new HostList id) clears both so readable() runs on the new list.
+        state.byte_views.insert(byte_key, 21);
+        state.own_table_cache.insert(own_key, placement(192));
+        state.prepare_own_and_byte_caches((11, 2), 3, 5);
+        assert!(state.byte_views.is_empty());
+        assert!(state.own_table_cache.is_empty());
+
+        // Stage seq, objects_emptied, and stage moved each invalidate both.
+        for mutate in [
+            |s: &mut State| s.prepare_own_and_byte_caches((11, 2), 4, 5),
+            |s: &mut State| {
+                s.seen.objects_emptied += 1;
+                s.prepare_own_and_byte_caches((11, 2), 4, 5);
+            },
+            |s: &mut State| s.prepare_own_and_byte_caches((11, 2), 4, 6),
+        ] {
+            state.byte_views.insert(byte_key, 22);
+            state.own_table_cache.insert(own_key, placement(256));
+            mutate(&mut state);
+            assert!(state.byte_views.is_empty());
+            assert!(state.own_table_cache.is_empty());
+        }
+    }
+
+    #[test]
+    fn replay_clears_per_list_scratch_and_view_caches_but_keeps_null_constants_and_host_views() {
+        let mut state = Box::<State>::default();
+        let heap_key = 7usize;
+        let shown = HostViewKey::Raw { heap: heap_key, resource: 0x1004, offset: 64, len: 256, write_shadow: true };
+        // chunk 0 is the heap-scoped null_constants slot; non-zero chunks belong to Part 1's scratch.
+        state.list_views.insert((heap_key, 0), 3);
+        state.list_views.insert((heap_key, 0xDEAD), 42);
+        state.last_list_view = (heap_key, 0xDEAD, 42);
+        state.host_views.insert(shown, 103);
+        state.byte_views.insert((heap_key, [9; 4], 0), 12);
+        state.own_table_cache.insert((0xDEAD, 0, 1), OwnPlacement { place: (0xDEAD, 64, 4), records: Box::new([]) });
+        state.fed_table_srv_cache.insert((heap_key, 0x2000, 32), 13, 0, false);
+        state.table_srv_slot_cache.insert((heap_key, 1, 2, 3), PromotedTableSlot::buffer(14, 0));
+        state.cbv_gpu_cache.insert((0x3000, 16), CachedCbv { gpu: 0x9000, epoch: 1, fill: None });
+        state.const_raw_srv.insert((heap_key, 0x3000, 16), 15);
+        state.table_const_raw_srv.insert((heap_key, 0x3000, 16, 16, false), 16);
+        state.srv_gpu_cache.insert((1, 2, 16), (0xA000, 0));
+        state.fed_srv_pad_cache.insert((0x4000, 4, 16), 0xB000);
+        state.srv_pad_gpu_cache.insert((1, 2, 16), (0xC000, 0));
+        state.fed_pad_gpu_cache.insert((0x4000, 4, 16), 0xD000);
+        state.fed_held = (99, 0x5555);
+
+        state.invalidate_replay_caches();
+
+        assert_eq!(state.part, 1);
+        assert_eq!(state.list_views.get(&(heap_key, 0)), Some(&3));
+        assert!(!state.list_views.contains_key(&(heap_key, 0xDEAD)));
+        assert_eq!(state.last_list_view, (0, 0, 0));
+        assert_eq!(state.host_views.get(&shown), Some(&103));
+        assert!(state.byte_views.is_empty());
+        assert!(state.own_table_cache.is_empty());
+        assert!(state.fed_table_srv_cache.get((heap_key, 0x2000, 32), false).is_none());
+        assert!(state.table_srv_slot_cache.is_empty());
+        assert!(state.cbv_gpu_cache.is_empty());
+        assert!(state.const_raw_srv.is_empty());
+        assert!(state.table_const_raw_srv.is_empty());
+        assert!(state.srv_gpu_cache.is_empty());
+        assert!(state.fed_srv_pad_cache.is_empty());
+        assert!(state.srv_pad_gpu_cache.is_empty());
+        assert!(state.fed_pad_gpu_cache.is_empty());
+        assert_eq!(state.fed_held, (0, 0));
     }
 }
