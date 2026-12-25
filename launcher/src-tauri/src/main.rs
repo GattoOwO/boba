@@ -757,6 +757,7 @@ async fn install_update(
 
 /// External links the launcher may open. Discontinued upstream URLs are omitted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
+    ("releases", "https://github.com/GattoOwO/boba/releases"),
     ("sdk-license", "https://learn.microsoft.com/legal/windows-sdk/license"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     ("virage", "https://github.com/VIrage-bench/VIrage"),

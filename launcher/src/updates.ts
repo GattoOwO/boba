@@ -11,7 +11,7 @@ import { esc } from './ui'
 import { views } from './views'
 import { invoke } from '@tauri-apps/api/core'
 
-const laterKey = 'vodka.updateLater'
+const laterKey = 'boba.updateLater'
 
 function dismissUpdate(): void {
   const version = state.updateInfo?.latestVersion
@@ -35,9 +35,15 @@ function releaseSummary(info: UpdateInfo): string {
 function updateMenu(): string {
   return `<button type="button" class="rail-update-btn" id="rail-update-btn" popovertarget="update-menu"
       aria-label="${tx('BOBA version')}"></button>
-    <div class="action-menu" popover id="update-menu" role="group" aria-label="${tx('BOBA version')}">
-      <p>${tx('BOBA v{0} (Custom Offline Build)', state.boot.appVersion)}</p>
-      <p>${tx('Remote auto-updates are disabled for safety.')}</p>
+    <div class="action-menu" popover id="update-menu" role="group" aria-label="${tx('BOBA update')}">
+      <p>${tx('Installed v{0}', state.boot.appVersion)}</p>
+      ${state.boot.platform?.updateMode === 'manual' ? `
+      <p>${tx('Download {0} and extract it into a new folder.', state.boot.platform.archive)}</p>
+      <button type="button" data-action="open-link" data-link="releases">${icons.download}${tx('Open releases')}</button>` : `
+      <button type="button" data-action="review-update" id="menu-update" hidden></button>
+      <button type="button" data-action="check-update" id="menu-check">${icons.refresh}${tx('Check for updates')}</button>
+      <button type="button" data-action="previous-versions" id="menu-versions">${icons.revert}${tx('Other versions')}</button>
+      <p role="status" id="update-result" hidden></p>`}
     </div>`
 }
 
@@ -67,7 +73,8 @@ function drawUpdateUi(): void {
   if (rail) {
     rail.disabled = state.updateInstalling
     rail.classList.toggle('has-update', !!available && !state.updateInstalling)
-    const label = t('Offline build')
+    const label = state.updateInstalling ? t('Updating…') : state.updateChecking ? t('Checking…')
+      : available ? t('Update v{0}', available.latestVersion) : state.boot.platform?.updateMode === 'manual' ? t('Updates') : t('Check for updates')
     rail.innerHTML = `<bdi dir="ltr" class="rail-update-ver">v${esc(version)}</bdi><span class="rail-update-label">${esc(label)}</span>`
     rail.title = `BOBA v${version} · ${label}`
     rail.setAttribute('aria-label', rail.title)
@@ -142,8 +149,27 @@ function showCheckResult(text: string, error = false, pending = false): void {
   if (!pending && !el('update-menu')?.matches(':popover-open')) setNotice(text, error)
 }
 
-async function checkForUpdates(_manual: boolean): Promise<void> {
-  // Offline custom BOBA build: never contacts discontinued remote update servers.
+async function checkForUpdates(manual: boolean): Promise<void> {
+  if (state.boot?.platform?.updateMode === 'manual') return
+  if (state.updateChecking || state.updateInstalling || (!manual && state.updateInfo)) return
+  state.updateChecking = true
+  if (manual) showCheckResult(t('Checking…'), false, true)
+  drawUpdateUi()
+  try {
+    const info = await invoke<UpdateInfo>('check_update')
+    state.updateInfo = info
+    if (!state.dismissedVersion) {
+      try { state.dismissedVersion = localStorage.getItem(laterKey) ?? '' } catch { /* session only */ }
+    }
+    if (manual) showCheckResult(info.updateAvailable
+      ? t('BOBA {0} is available', info.latestVersion)
+      : t("You're up to date"))
+  } catch (error) {
+    if (manual) showCheckResult(backendText(String(error)), true)
+  } finally {
+    state.updateChecking = false
+    drawUpdateUi()
+  }
 }
 
 function guardRepeat(event: KeyboardEvent): void {

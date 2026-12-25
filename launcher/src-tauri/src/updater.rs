@@ -21,7 +21,7 @@ mod history;
 mod install;
 pub use history::previous_releases;
 
-pub const REPO: &str = "skuza-oss/vodka";
+pub const REPO: &str = "GattoOwO/boba";
 
 /// Read the release stamp without executing the configured runtime.
 pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
@@ -39,36 +39,28 @@ pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
     Some(std::str::from_utf8(stamp).ok()?.trim_end_matches(';').to_owned())
 }
 
-/// Trusted metadata sources in preference order. The CDN only serves ZIPs.
+/// Trusted metadata source: BOBA's own GitHub Releases only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
-    Vodka,
     GitHub,
-    Mirror,
 }
 
 impl Source {
     fn name(self) -> &'static str {
         match self {
-            Source::Vodka => "git.vodka.build",
             Source::GitHub => "GitHub",
-            Source::Mirror => "git.gtahub.st",
         }
     }
 
-    fn api(self) -> &'static str {
+    fn api(self) -> String {
         match self {
-            Source::Vodka => "https://git.vodka.build/api/v1/repos/skuza/vodka/releases",
-            Source::GitHub => "https://api.github.com/repos/skuza-oss/vodka/releases",
-            Source::Mirror => "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases",
+            Source::GitHub => format!("https://api.github.com/repos/{REPO}/releases"),
         }
     }
 
     fn page(self) -> String {
         match self {
-            Source::Vodka => "https://git.vodka.build/skuza/vodka/releases".to_owned(),
             Source::GitHub => format!("https://github.com/{REPO}/releases"),
-            Source::Mirror => "https://git.gtahub.st/skuza/vodka/releases".to_owned(),
         }
     }
 }
@@ -272,45 +264,12 @@ fn release_source(url: &Url) -> Option<Source> {
         | "objects.githubusercontent.com"
         | "release-assets.githubusercontent.com"
         | "uploads.github.com" => Some(Source::GitHub),
-        "git.vodka.build" => Some(Source::Vodka),
-        "git.gtahub.st" => Some(Source::Mirror),
         _ => None,
     }
 }
 
-// Forgejo redirects each asset to a numbered attachment on lucia.st (#2490).
-// This host may serve the requested file, but cannot supply release metadata.
-fn mirror_attachment(url: &Url) -> Option<(&str, &str)> {
-    let path = url
-        .as_str()
-        .strip_prefix("https://lucia.st/git/skuza/vodka/")?;
-    let (tag, rest) = path.split_once('/')?;
-    let (id, name) = rest.split_once('/')?;
-    if let Some((base, pre)) = tag.split_once('-') {
-        history::stable(base)?;
-        let (channel, number) = pre.split_once('.')?;
-        if !matches!(channel, "beta" | "rc")
-            || number.is_empty()
-            || !number.bytes().all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-    } else {
-        history::stable(tag)?;
-    }
-    (!id.is_empty()
-        && id.bytes().all(|b| b.is_ascii_digit())
-        && matches!(name, CHECKSUMS_NAME | ASSET_NAME))
-    .then_some((tag, name))
-}
-
-fn cdn_zip(tag: &str) -> Option<String> {
-    history::stable(tag)?;
-    Some(format!("https://download.vodka.build/{tag}/{ASSET_NAME}"))
-}
-
 fn allowed_response_url(url: &Url) -> bool {
-    release_source(url).is_some() || mirror_attachment(url).is_some()
+    release_source(url).is_some()
 }
 
 fn allowed_redirect(previous: &[Url], next: &Url) -> bool {
@@ -321,17 +280,7 @@ fn allowed_redirect(previous: &[Url], next: &Url) -> bool {
     if let Some(source) = release_source(next) {
         return previous.last().and_then(release_source) == Some(source);
     }
-    // Only a canonical first-party ZIP request can redirect to its exact CDN object.
-    if let [original] = previous
-        && let Some(tag) = next.path_segments().and_then(|mut parts| parts.next())
-        && cdn_zip(tag).as_deref() == Some(next.as_str())
-    {
-        return original.as_str() == format!("{}/download/{tag}/{ASSET_NAME}", Source::Vodka.page());
-    }
-    let ([original], Some((tag, name))) = (previous, mirror_attachment(next)) else {
-        return false;
-    };
-    original.as_str() == format!("{}/download/{tag}/{name}", Source::Mirror.page())
+    false
 }
 
 fn http_client(timeout: Duration) -> Result<Client> {
@@ -378,30 +327,12 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 fn first_available<T>(mut request: impl FnMut(Source) -> Result<T>) -> Result<T> {
-    let mut failures = Vec::new();
-    for source in [Source::Vodka, Source::GitHub, Source::Mirror] {
-        match request(source) {
-            Ok(result) => return Ok(result),
-            Err(error) => failures.push(format!("{}: {error:#}", source.name())),
-        }
-    }
-    bail!("No release source available. {}", failures.join(". "))
+    request(Source::GitHub).map_err(|error| anyhow!("GitHub: {error:#}"))
 }
 
-/// Offline custom build: never contacts discontinued external update hosts.
+/// Check GitHub Releases (`GattoOwO/boba`) for a newer stable BOBA release.
 pub fn check() -> Result<UpdateInfo> {
-    Ok(UpdateInfo {
-        current_version: CURRENT_VERSION.to_owned(),
-        latest_version: CURRENT_VERSION.to_owned(),
-        update_available: false,
-        release_name: format!("BOBA v{CURRENT_VERSION} (Custom Build)"),
-        release_url: String::new(),
-        notes: "Remote auto-updates are disabled in BOBA for safety.".to_owned(),
-        asset_url: None,
-        asset_size: None,
-        checksums_url: None,
-        source: "Offline".to_owned(),
-    })
+    first_available(|source| history::release(source, None))
 }
 
 #[allow(dead_code)]
@@ -462,7 +393,7 @@ fn download_verified_zip(
     let asset_url = info
         .asset_url
         .as_deref()
-        .context("Release is missing vodka-win64.zip")?;
+        .context("Release is missing boba-win64.zip")?;
     ensure!(
         allowed_update_url(asset_url),
         "Refusing download from an unknown host"
@@ -495,103 +426,77 @@ fn download_verified_zip(
     let expected_hash = parse_checksum(&sums_text, ASSET_NAME)
         .with_context(|| format!("SHA256SUMS.txt did not contain a SHA-256 entry for {ASSET_NAME}"))?;
 
-    // Both attempts must verify the complete ZIP against the same release.
-    let cdn = if info.source == Source::Vodka.name() {
-        cdn_zip(&format!("v{}", info.latest_version))
-    } else {
-        None
-    };
-    let attempt = |endpoint: Option<&str>| -> Result<NamedTempFile> {
-        emit_progress(
-            app,
-            "downloading",
-            format!("Downloading VODKA v{}…", info.latest_version),
-            0,
-            info.asset_size,
-        );
-        let mut response = if let Some(cdn_url) = endpoint {
-            // A blocking client timeout bounds each stalled read, not total transfer time.
-            http_client(Duration::from_secs(25))?.get(cdn_url).send()
-        } else {
-            retry_interrupted_get(|| client.get(asset_url).send())
-        }
-        .context("Downloading vodka-win64.zip")?;
-        ensure!(
-            response.status().is_success(),
-            "Update download returned HTTP {}",
-            response.status()
-        );
-        ensure!(
-            allowed_response_url(response.url()) || cdn.as_deref() == Some(response.url().as_str()),
-            "Unexpected download host"
-        );
-        let total = response.content_length().or(info.asset_size);
-        if let Some(len) = total {
-            ensure!(len <= MAX_RELEASE_ZIP, "Update archive exceeds size limit");
-        }
+    emit_progress(
+        app,
+        "downloading",
+        format!("Downloading BOBA v{}…", info.latest_version),
+        0,
+        info.asset_size,
+    );
+    let mut response = retry_interrupted_get(|| client.get(asset_url).send())
+        .context("Downloading boba-win64.zip")?;
+    ensure!(
+        response.status().is_success(),
+        "Update download returned HTTP {}",
+        response.status()
+    );
+    ensure!(
+        allowed_response_url(response.url()),
+        "Unexpected download host"
+    );
+    let total = response.content_length().or(info.asset_size);
+    if let Some(len) = total {
+        ensure!(len <= MAX_RELEASE_ZIP, "Update archive exceeds size limit");
+    }
 
-        let mut temp = NamedTempFile::new_in(dir)
-            .or_else(|_| NamedTempFile::new())
-            .context("Creating temporary download file")?;
-        let mut hasher = Sha256::new();
-        let mut buffer = [0u8; 64 * 1024];
-        let mut downloaded = 0u64;
-        let mut last_emit = Instant::now();
-        loop {
-            let n = response
-                .read(&mut buffer)
-                .context("Reading update archive")?;
-            if n == 0 {
-                break;
-            }
-            downloaded += n as u64;
-            ensure!(
-                downloaded <= MAX_RELEASE_ZIP,
-                "Update archive exceeded size limit"
+    let mut temp = NamedTempFile::new_in(dir)
+        .or_else(|_| NamedTempFile::new())
+        .context("Creating temporary download file")?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut downloaded = 0u64;
+    let mut last_emit = Instant::now();
+    loop {
+        let n = response
+            .read(&mut buffer)
+            .context("Reading update archive")?;
+        if n == 0 {
+            break;
+        }
+        downloaded += n as u64;
+        ensure!(
+            downloaded <= MAX_RELEASE_ZIP,
+            "Update archive exceeded size limit"
+        );
+        hasher.update(&buffer[..n]);
+        temp.write_all(&buffer[..n])
+            .context("Writing update archive")?;
+        if last_emit.elapsed() >= Duration::from_millis(100) {
+            emit_progress(
+                app,
+                "downloading",
+                format!("Downloading BOBA v{}…", info.latest_version),
+                downloaded,
+                total,
             );
-            hasher.update(&buffer[..n]);
-            temp.write_all(&buffer[..n])
-                .context("Writing update archive")?;
-            if last_emit.elapsed() >= Duration::from_millis(100) {
-                emit_progress(
-                    app,
-                    "downloading",
-                    format!("Downloading VODKA v{}…", info.latest_version),
-                    downloaded,
-                    total,
-                );
-                last_emit = Instant::now();
-            }
+            last_emit = Instant::now();
         }
-        if let Some(expected) = info.asset_size {
-            ensure!(downloaded == expected, "Release size differs from the published metadata");
-        }
-        temp.flush().context("Flushing update archive")?;
-        temp.as_file_mut().seek(SeekFrom::Start(0))?;
+    }
+    if let Some(expected) = info.asset_size {
+        ensure!(downloaded == expected, "Release size differs from the published metadata");
+    }
+    temp.flush().context("Flushing update archive")?;
+    temp.as_file_mut().seek(SeekFrom::Start(0))?;
 
-        emit_progress(
-            app,
-            "verifying",
-            "Verifying SHA-256 checksum…",
-            downloaded,
-            total,
-        );
-        verify_checksum(hasher, &expected_hash)?;
-        Ok(temp)
-    };
-    cdn_then_origin(cdn.as_deref(), attempt)
-}
-
-fn cdn_then_origin<T>(
-    cdn: Option<&str>,
-    mut attempt: impl FnMut(Option<&str>) -> Result<T>,
-) -> Result<T> {
-    let Some(url) = cdn else {
-        return attempt(None);
-    };
-    attempt(Some(url)).or_else(|error| {
-        attempt(None).with_context(|| format!("CDN failed ({error:#}), then origin failed"))
-    })
+    emit_progress(
+        app,
+        "verifying",
+        "Verifying SHA-256 checksum…",
+        downloaded,
+        total,
+    );
+    verify_checksum(hasher, &expected_hash)?;
+    Ok(temp)
 }
 
 fn verify_checksum(hasher: Sha256, expected_hash: &str) -> Result<()> {
@@ -634,11 +539,13 @@ fn update_shader_name(name: &str) -> bool {
         )
 }
 
-/// Relative path allowed to be extracted from a VODKA release archive.
+/// Relative path allowed to be extracted from a BOBA release archive.
+/// Strips the optional `boba-win64/` archive root prefix.
 /// Never touches `data/`, `cache/`, runtime DLL folders, `launcher-config.json`, or game files.
 fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let normalized = raw.replace('\\', "/");
     let trimmed = normalized.trim_start_matches("./");
+    let trimmed = trimmed.strip_prefix("boba-win64/").unwrap_or(trimmed);
     if trimmed.is_empty() || trimmed.ends_with('/') {
         return None;
     }
@@ -655,8 +562,8 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let second = iter.next();
     match (first, second) {
         (
-            "vodka.exe" | "larp.exe" | "vodka-launcher.exe" | "LICENSE" | "README.md"
-            | "CHANGELOG.md",
+            "boba.exe" | "boba-launcher.exe" | "vodka.exe" | "larp.exe" | "vodka-launcher.exe"
+            | "LICENSE" | "ATTRIBUTION.md" | "README.md" | "CHANGELOG.md",
             None,
         ) => Some(clean),
         ("linux", Some(file))
@@ -697,6 +604,7 @@ fn shader_inventory(file: File) -> Result<BTreeSet<PathBuf>> {
         let member = archive.by_index_raw(i)?;
         let name = member.name().replace('\\', "/");
         let name = name.trim_start_matches("./");
+        let name = name.strip_prefix("boba-win64/").unwrap_or(name);
         if member.is_dir() || !name.starts_with("shader-replace/") {
             continue;
         }
@@ -771,7 +679,7 @@ fn restart_with_clean_pack(
     if stale.is_empty() {
         return restart();
     }
-    let backup = tempfile::Builder::new().prefix("vodka-previous-shaders-").tempdir_in(root)?;
+    let backup = tempfile::Builder::new().prefix("boba-previous-shaders-").tempdir_in(root)?;
     if stale.iter().any(|p| p == od) {
         fs::create_dir(backup.path().join("nvidia-od"))?;
     }
@@ -832,7 +740,7 @@ impl CloseGate {
 
     fn begin_install(&self) -> Result<std::sync::MutexGuard<'_, bool>> {
         let closing = self.0.try_lock().map_err(|_| anyhow!("Another update is in progress"))?;
-        ensure!(!*closing, "VODKA is closing");
+        ensure!(!*closing, "BOBA is closing");
         Ok(closing)
     }
 }
@@ -869,16 +777,18 @@ impl UpdateTarget<'_> {
             } else {
                 ensure!(
                     self.selected.file_name().is_some_and(|name| {
-                        name.eq_ignore_ascii_case("vodka.exe") || name.eq_ignore_ascii_case("larp.exe")
+                        name.eq_ignore_ascii_case("boba.exe")
+                            || name.eq_ignore_ascii_case("vodka.exe")
+                            || name.eq_ignore_ascii_case("larp.exe")
                     }),
-                    "Select the VODKA executable (vodka.exe)"
+                    "Select the BOBA executable (boba.exe)"
                 );
                 crate::config::validate_path("larpExe", self.selected)?;
                 self.selected
             };
             exe.parent()
                 .filter(|dir| dir.is_absolute() && dir.is_dir())
-                .context("Could not determine VODKA install directory")?
+                .context("Could not determine BOBA install directory")?
                 .to_owned()
         };
         Ok(dir.canonicalize()?)
@@ -894,7 +804,7 @@ impl UpdateTarget<'_> {
         // A junction may now resolve to a different, equally valid install.
         ensure!(
             self.root()? == original_root,
-            "Could not determine VODKA install directory"
+            "Could not determine BOBA install directory"
         );
         // A different user's portable launcher can share either directory.
         // Hold both locks through replacement, restart and any rollback.
@@ -909,84 +819,15 @@ impl UpdateTarget<'_> {
     }
 }
 
-/// Retry on the remaining hosts, running the entire verification path again.
-/// Keep the selected tag even if a newer release appears during download.
-fn download_with_fallback<T>(
-    info: UpdateInfo,
-    download: impl FnMut(&UpdateInfo) -> Result<T>,
-) -> Result<(UpdateInfo, T)> {
-    download_with_resolver(info, download, history::release)
-}
-
-fn download_with_resolver<T>(
-    info: UpdateInfo,
-    mut download: impl FnMut(&UpdateInfo) -> Result<T>,
-    mut resolve: impl FnMut(Source, Option<&str>) -> Result<UpdateInfo>,
-) -> Result<(UpdateInfo, T)> {
-    match download(&info) {
-        Ok(package) => Ok((info, package)),
-        Err(primary) if info.source == Source::Vodka.name() => {
-            let tag = format!("v{}", info.latest_version);
-            let mut failures = vec![format!("{}: {primary:#}", info.source)];
-            for source in [Source::GitHub, Source::Mirror] {
-                match resolve(source, Some(&tag)).and_then(|other| {
-                    download(&other).map(|package| (other, package))
-                }) {
-                    Ok(result) => return Ok(result),
-                    Err(error) => failures.push(format!("{}: {error:#}", source.name())),
-                }
-            }
-            bail!("Could not download {tag}. {}", failures.join(". "))
-        }
-        // GitHub answered the check but the download failed: take the same
-        // version from the mirror, verified against the mirror's checksums.
-        Err(github) if info.source == Source::GitHub.name() => {
-            let mirror = resolve(Source::Mirror, Some(&format!("v{}", info.latest_version))).map_err(|e| {
-                anyhow!("Download from GitHub failed ({github:#}); the mirror could not be reached either ({e:#})")
-            })?;
-            ensure!(
-                mirror.latest_version == info.latest_version,
-                "Download from GitHub failed ({github:#}); the mirror does not have v{} yet",
-                info.latest_version
-            );
-            let package = download(&mirror)
-                .with_context(|| format!("GitHub download failed ({github:#}), then mirror download failed"))?;
-            Ok((mirror, package))
-        }
-        // A rate-limited GitHub API can still leave release downloads
-        // available. Use GitHub's checksums and discard the mirror's size.
-        Err(mirror) if info.source == Source::Mirror.name() => {
-            let page = Source::GitHub.page();
-            let tag = format!("v{}", info.latest_version);
-            let github = UpdateInfo {
-                asset_url: Some(format!("{page}/download/{tag}/{ASSET_NAME}")),
-                asset_size: None,
-                checksums_url: Some(format!("{page}/download/{tag}/{CHECKSUMS_NAME}")),
-                release_url: format!("{page}/tag/{tag}"),
-                source: Source::GitHub.name().to_owned(),
-                ..info
-            };
-            let package = download(&github)
-                .with_context(|| format!("git.gtahub.st download failed ({mirror:#}), then GitHub download failed"))?;
-            Ok((github, package))
-        }
-        Err(error) => Err(error),
-    }
-}
-
-/// Remote self-updates are disabled in BOBA to avoid connecting to discontinued domains.
-pub fn install_and_restart(_app: &AppHandle, _base: &Path, _core_exe: &Path, _version: Option<&str>) -> Result<UpdateInfo> {
-    bail!("Remote auto-updates are disabled in BOBA (offline custom build).")
-}
-
-#[allow(dead_code)]
-fn install_and_restart_disabled(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
+/// Download, verify, and atomically install a BOBA release from GitHub (`GattoOwO/boba`),
+/// then restart `boba-launcher.exe`.
+pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
     let info = match version {
         Some(tag) => history::rollback(tag)?,
         None => check()?,
     };
     if version.is_none() && !info.update_available {
-        bail!("VODKA v{} is already up to date", info.current_version);
+        bail!("BOBA v{} is already up to date", info.current_version);
     }
 
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
@@ -999,19 +840,17 @@ fn install_and_restart_disabled(app: &AppHandle, base: &Path, core_exe: &Path, v
     let install_dir = target.root()?;
 
     let client = http_client(Duration::from_secs(300))?;
-    let download = |info: &UpdateInfo| -> Result<(install::Package, BTreeSet<PathBuf>)> {
-        let temp = download_verified_zip(app, &client, info, &install_dir)?;
-        let shaders = shader_inventory(temp.reopen()?)?;
-        let archive = temp.reopen().context("Reopening downloaded update archive")?;
-        Ok((install::unpack(archive, version)?, shaders))
-    };
-    let (info, (package, shaders)) = download_with_fallback(info, download)?;
+    let temp = download_verified_zip(app, &client, &info, &install_dir)?;
+    let shaders = shader_inventory(temp.reopen()?)?;
+    let archive = temp.reopen().context("Reopening downloaded update archive")?;
+    let expected_tag = format!("v{}", info.latest_version);
+    let package = install::unpack_verified(archive, &expected_tag, version.is_some())?;
 
     let transaction = begin_file_transaction()?;
     emit_progress(
         app,
         "installing",
-        format!("Installing VODKA v{}…", info.latest_version),
+        format!("Installing BOBA v{}…", info.latest_version),
         0,
         None,
     );
@@ -1021,7 +860,7 @@ fn install_and_restart_disabled(app: &AppHandle, base: &Path, core_exe: &Path, v
         emit_progress(
             app,
             "restarting",
-            format!("Installed v{} - restarting VODKA...", info.latest_version),
+            format!("Installed v{} - restarting BOBA...", info.latest_version),
             0,
             None,
         );
@@ -1035,163 +874,60 @@ fn install_and_restart_disabled(app: &AppHandle, base: &Path, core_exe: &Path, v
 #[cfg(test)]
 mod tests {
     #[test]
-    fn private_primary_and_missing_github_fall_back_to_gtahub() {
+    fn source_queries_only_boba_github() {
         let mut attempts = Vec::new();
         let result = first_available(|source| {
             attempts.push(source);
-            ensure!(source == Source::Mirror, "HTTP 404");
             Ok(source)
         }).unwrap();
-        assert_eq!(result, Source::Mirror);
-        assert_eq!(attempts, [Source::Vodka, Source::GitHub, Source::Mirror]);
+        assert_eq!(result, Source::GitHub);
+        assert_eq!(attempts, [Source::GitHub]);
+        assert_eq!(Source::GitHub.api(), "https://api.github.com/repos/GattoOwO/boba/releases");
+        assert_eq!(Source::GitHub.page(), "https://github.com/GattoOwO/boba/releases");
     }
 
     #[test]
-    fn cdn_is_terminal_and_bound_to_the_same_first_party_zip() {
-        let tag = "v0.9.0";
-        let zip = url(&format!("{}/download/{tag}/{ASSET_NAME}", Source::Vodka.page()));
-        let target = url(&cdn_zip(tag).unwrap());
-        assert!(!allowed_update_url(target.as_str()));
-        assert!(allowed_redirect(std::slice::from_ref(&zip), &target));
-        assert!(!allowed_redirect(std::slice::from_ref(&target), &zip));
-        for wrong in [
-            format!("https://download.vodka.build/{tag}/{CHECKSUMS_NAME}"),
-            format!("https://download.vodka.build.evil.example/{tag}/{ASSET_NAME}"),
-            cdn_zip("v0.9.1").unwrap(),
-            format!("{target}?other"),
+    fn boba_prefixed_zip_unpacks_and_updates_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let current = root.join("boba-launcher.exe");
+        let core = root.join("boba.exe");
+        fs::write(&current, b"old launcher").unwrap();
+        fs::write(&core, b"old core").unwrap();
+        let shader = "191ecaed66eea3b1.compute.dxil";
+        let od = crate::pcsetup::SHADOW_OD;
+
+        let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+        let opts = SimpleFileOptions::default();
+        for (name, body) in [
+            ("boba-win64/boba.exe", b"new boba core".as_slice()),
+            ("boba-win64/boba-launcher.exe", b"new boba launcher".as_slice()),
+            ("boba-win64/LICENSE", b"GPLv3".as_slice()),
+            ("boba-win64/ATTRIBUTION.md", b"Credits".as_slice()),
+            (&format!("boba-win64/shader-replace/{shader}"), b"dxil".as_slice()),
+            (&format!("boba-win64/shader-replace/{od}"), b"od-dxil".as_slice()),
+            ("boba-win64/../escape.txt", b"NOPE".as_slice()),
+            ("boba-win64/data/settings.ini", b"NOPE".as_slice()),
         ] {
-            assert!(!allowed_redirect(std::slice::from_ref(&zip), &url(&wrong)));
+            zip.start_file(name, opts).unwrap();
+            zip.write_all(body).unwrap();
         }
-        assert!(cdn_zip("v0.9.0/../foo").is_none());
-        assert!(!allowed_redirect(&[url(Source::Vodka.api())], &target));
-        assert!(!allowed_redirect(&[url(&format!("{}/download/{tag}/{ASSET_NAME}", Source::Mirror.page()))], &target));
-    }
-
-    #[test]
-    fn invalid_cdn_body_retries_the_origin_with_the_same_checksum() {
-        let expected = format!("{:x}", Sha256::digest(b"verified zip"));
-        let mut attempts = Vec::new();
-        cdn_then_origin(Some("cdn"), |endpoint| {
-            attempts.push(endpoint.is_some());
-            let body: &[u8] = if endpoint.is_some() { b"stale zip" } else { b"verified zip" };
-            verify_checksum(Sha256::new_with_prefix(body), &expected)
-        }).unwrap();
-        assert_eq!(attempts, [true, false]);
-        let error = cdn_then_origin::<()>(Some("cdn"), |endpoint| {
-            if endpoint.is_some() {
-                bail!("CDN connection dropped");
-            }
-            bail!("origin HTTP 503")
-        }).unwrap_err();
-        let message = format!("{error:#}");
-        assert!(message.contains("CDN connection dropped") && message.contains("origin HTTP 503"));
-    }
-
-    #[test]
-    fn first_party_download_uses_the_same_tag_and_retains_all_failures() {
-        for fail_mirror in [false, true] {
-            let mut attempts = Vec::new();
-            let first = UpdateInfo { source: Source::Vodka.name().into(), ..mirror_release() };
-            let result = download_with_resolver(first, |info| {
-                attempts.push(info.source.clone());
-                ensure!(info.source == Source::Mirror.name(), "primary timed out");
-                ensure!(!fail_mirror, "mirror unavailable");
-                Ok(())
-            }, |source, tag| {
-                assert_eq!(tag, Some("v0.7.7"));
-                ensure!(source != Source::GitHub, "HTTP 451");
-                assert_eq!(source, Source::Mirror);
-                Ok(mirror_release())
-            });
-            assert_eq!(attempts, ["git.vodka.build", "git.gtahub.st"]);
-            if fail_mirror {
-                let message = format!("{:#}", result.unwrap_err());
-                for reason in ["primary timed out", "HTTP 451", "mirror unavailable"] {
-                    assert!(message.contains(reason));
-                }
-            } else {
-                assert_eq!(result.unwrap().0.source, Source::Mirror.name());
-            }
-        }
-    }
-
-    #[test]
-    fn reject_noncanonical_first_party_hosts_and_zip_paths() {
-        let original = url(&format!("{}/download/v0.9.0/{ASSET_NAME}", Source::Vodka.page()));
-        for host in ["git.vodka.build", "download.vodka.build"] {
-            for base in [
-                format!("http://{host}"),
-                format!("https://{host}:8443"),
-                format!("https://user@{host}"),
-                format!("https://other.{host}"),
-                format!("https://{host}.example"),
-            ] {
-                let bad = url(&format!("{base}/v0.9.0/{ASSET_NAME}"));
-                assert!(!allowed_update_url(bad.as_str()));
-                assert!(!allowed_redirect(std::slice::from_ref(&original), &bad));
-            }
-        }
-        let wrong = url("https://download.vodka.build/v0.9.0/../v0.9.1/vodka-win64.zip");
-        assert!(!allowed_redirect(&[original], &wrong));
-    }
-
-    fn mirror_release() -> UpdateInfo {
-        let page = Source::Mirror.page();
-        UpdateInfo {
-            current_version: "0.7.6".into(),
-            latest_version: "0.7.7".into(),
-            update_available: true,
-            release_name: "v0.7.7".into(),
-            release_url: format!("{page}/tag/v0.7.7"),
-            notes: "notes".into(),
-            asset_url: Some(format!("{page}/download/v0.7.7/{ASSET_NAME}")),
-            asset_size: Some(1234),
-            checksums_url: Some(format!("{page}/download/v0.7.7/{CHECKSUMS_NAME}")),
-            source: Source::Mirror.name().into(),
-        }
-    }
-
-    #[test]
-    fn mirror_timeout_retries_same_tag_with_github_checksums() {
-        let mut attempts = Vec::new();
-        let (info, ()) = download_with_fallback(mirror_release(), |info| {
-            attempts.push(info.source.clone());
-            if attempts.len() == 1 {
-                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
-            }
-            let base = "https://github.com/skuza-oss/vodka/releases/download/v0.7.7";
-            assert_eq!(info.asset_url, Some(format!("{base}/{ASSET_NAME}")));
-            assert_eq!(info.checksums_url, Some(format!("{base}/{CHECKSUMS_NAME}")));
-            assert!(allowed_update_url(info.asset_url.as_deref().unwrap()));
-            assert!(allowed_update_url(info.checksums_url.as_deref().unwrap()));
-            assert_eq!(info.asset_size, None);
+        let file = zip.finish().unwrap();
+        let inv = shader_inventory(file.try_clone().unwrap()).unwrap();
+        assert_eq!(inv.len(), 2);
+        let pkg = install::unpack(file, None).unwrap();
+        install::apply(pkg, root, Some(&current), |target| {
+            assert_eq!(target, current);
             Ok(())
-        })
-        .unwrap();
-        assert_eq!(attempts, ["git.gtahub.st", "GitHub"]);
-        assert_eq!(info.source, "GitHub");
-        assert_eq!(info.release_url, "https://github.com/skuza-oss/vodka/releases/tag/v0.7.7");
-        assert_eq!(info.latest_version, "0.7.7");
-        assert_eq!(info.notes, "notes");
-    }
-
-    #[test]
-    fn github_fallback_rejects_checksum_mismatch() {
-        let mut attempts = 0;
-        let error = download_with_fallback(mirror_release(), |info| {
-            attempts += 1;
-            if info.source == Source::Mirror.name() {
-                bail!("mirror archive timed out");
-            }
-            let sums = format!("{:x}  {ASSET_NAME}", Sha256::digest(b"github archive"));
-            let expected = parse_checksum(&sums, ASSET_NAME).unwrap();
-            verify_checksum(Sha256::new_with_prefix(b"mirror archive"), &expected)
-        })
-        .unwrap_err();
-        assert_eq!(attempts, 2);
-        let message = format!("{error:#}");
-        assert!(message.contains("mirror archive timed out"));
-        assert!(message.contains("SHA-256 mismatch"));
+        }).unwrap();
+        assert_eq!(fs::read(&core).unwrap(), b"new boba core");
+        assert_eq!(fs::read(&current).unwrap(), b"new boba launcher");
+        assert_eq!(fs::read(root.join("ATTRIBUTION.md")).unwrap(), b"Credits");
+        assert_eq!(fs::read(root.join("shader-replace").join(shader)).unwrap(), b"dxil");
+        assert_eq!(fs::read(root.join("shader-replace").join(od)).unwrap(), b"od-dxil");
+        assert!(!root.join("boba-win64").exists());
+        assert!(!root.join("data").exists());
+        assert!(!root.parent().unwrap().join("escape.txt").exists());
     }
 
     #[test]
@@ -1804,7 +1540,7 @@ mod tests {
             assert_eq!(fs::read(dir.join(name)).unwrap(), name.as_bytes());
         }
         let backup = fs::read_dir(root).unwrap().flatten().find(|e| {
-            e.file_name().to_string_lossy().starts_with("vodka-previous-shaders-")
+            e.file_name().to_string_lossy().starts_with("boba-previous-shaders-")
         }).unwrap();
         assert_eq!(fs::read(backup.path().join(stale[0])).unwrap(), stale[0].as_bytes());
     }
@@ -1908,19 +1644,27 @@ mod tests {
     }
 
     #[test]
-    fn allowed_github_hosts_rejects_untrusted_urls() {
+    fn allowed_github_hosts_rejects_untrusted_and_discontinued_urls() {
         assert!(allowed_update_url(
-            "https://github.com/skuza-oss/vodka/releases/download/v0.2.0/vodka-win64.zip"
+            "https://github.com/GattoOwO/boba/releases/download/v1.0.2/boba-win64.zip"
         ));
         assert!(allowed_update_url(
-            "https://objects.githubusercontent.com/abc/vodka-win64.zip"
+            "https://objects.githubusercontent.com/abc/boba-win64.zip"
         ));
-        assert!(!allowed_update_url("http://github.com/skuza-oss/vodka"));
         assert!(allowed_update_url(
-            "https://git.gtahub.st/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"
+            "https://release-assets.githubusercontent.com/abc/boba-win64.zip"
         ));
-        assert!(!allowed_update_url("https://git.gtahub.st.evil.example/x.zip"));
-        assert!(!allowed_update_url("https://evil.example.com/vodka-win64.zip"));
+        for bad in [
+            "http://github.com/GattoOwO/boba",
+            "https://git.vodka.build/skuza/vodka/releases/download/v0.9.1/vodka-win64.zip",
+            "https://download.vodka.build/v0.9.1/vodka-win64.zip",
+            "https://git.gtahub.st/skuza/vodka/releases/download/v0.9.1/vodka-win64.zip",
+            "https://lucia.st/git/skuza/vodka/v0.9.1/1/vodka-win64.zip",
+            "https://evil.example.com/boba-win64.zip",
+        ] {
+            assert!(!allowed_update_url(bad), "{bad}");
+            assert!(!allowed_response_url(&url(bad)), "{bad}");
+        }
     }
 
     fn url(value: &str) -> Url {
@@ -1928,89 +1672,9 @@ mod tests {
     }
 
     #[test]
-    fn forgejo_redirects_only_to_the_requested_release_attachment() {
-        for (tag, id, name) in [
-            ("v0.7.7", "16108", CHECKSUMS_NAME),
-            ("v0.7.7", "16105", ASSET_NAME),
-            ("v0.7.6", "14986", CHECKSUMS_NAME),
-        ] {
-            let original = url(&format!(
-                "https://git.gtahub.st/skuza/vodka/releases/download/{tag}/{name}"
-            ));
-            let attachment = url(&format!(
-                "https://lucia.st/git/skuza/vodka/{tag}/{id}/{name}"
-            ));
-            assert!(allowed_update_url(original.as_str()));
-            assert!(!allowed_update_url(attachment.as_str()));
-            assert!(allowed_redirect(&[original], &attachment));
-            assert!(allowed_response_url(&attachment));
-        }
-    }
-
-    #[test]
-    fn mirror_prerelease_redirects_require_exact_packager_tags() {
-        for tag in ["v1.2.3-beta.2", "v1.2.3-rc.10"] {
-            let original = url(&format!("{}/download/{tag}/{ASSET_NAME}", Source::Mirror.page()));
-            let next = url(&format!("https://lucia.st/git/skuza/vodka/{tag}/1/{ASSET_NAME}"));
-            assert!(allowed_redirect(&[original], &next));
-        }
-        for tag in [
-            "1.2.3-beta.1", "v1.2.3-alpha.1", "v1.2.3-beta", "v1.2.3-rc.",
-            "v1.2.3-rc.1.2", "v1.2.3-beta.1+meta", "v1.2.3-rc.-1",
-        ] {
-            let next = url(&format!("https://lucia.st/git/skuza/vodka/{tag}/1/{ASSET_NAME}"));
-            assert!(!allowed_response_url(&next), "{tag}");
-        }
-    }
-
-    #[test]
-    fn mirror_redirect_cannot_switch_host_release_or_file() {
-        let previous = [url(
-            "https://git.gtahub.st/skuza/vodka/releases/download/v0.7.7/SHA256SUMS.txt",
-        )];
-        for target in [
-            "http://lucia.st/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt",
-            "https://lucia.st.evil.example/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt",
-            "https://lucia.st@evil.example/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt",
-            "https://user:pass@lucia.st/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt",
-            "https://lucia.st:8443/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt",
-            "https://lucia.st/git/other/vodka/v0.7.7/16108/SHA256SUMS.txt",
-            "https://lucia.st/git/skuza/vodka/v0.7.7/bad/SHA256SUMS.txt",
-            "https://lucia.st/git/skuza/vodka/v0.7.7//SHA256SUMS.txt",
-            "https://lucia.st/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt/extra",
-            "https://lucia.st/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt?other",
-        ] {
-            let next = url(target);
-            assert!(!allowed_redirect(&previous, &next), "{target}");
-            assert!(!allowed_response_url(&next), "{target}");
-        }
-        for target in [
-            "https://lucia.st/git/skuza/vodka/v0.7.6/14986/SHA256SUMS.txt",
-            "https://lucia.st/git/skuza/vodka/v0.7.7/16105/vodka-win64.zip",
-            "https://github.com/skuza-oss/vodka/releases/download/v0.7.7/SHA256SUMS.txt",
-        ] {
-            assert!(!allowed_redirect(&previous, &url(target)), "{target}");
-        }
-    }
-
-    #[test]
-    fn mirror_attachment_is_terminal_and_cannot_serve_metadata_or_github() {
-        let attachment = url("https://lucia.st/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt");
-        for original in [
-            "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases/latest",
-            "https://github.com/skuza-oss/vodka/releases/download/v0.7.7/SHA256SUMS.txt",
-        ] {
-            assert!(!allowed_redirect(&[url(original)], &attachment));
-        }
-        let mirror =
-            url("https://git.gtahub.st/skuza/vodka/releases/download/v0.7.7/SHA256SUMS.txt");
-        assert!(!allowed_redirect(&[mirror.clone(), attachment], &mirror));
-    }
-
-    #[test]
     fn github_redirects_check_each_hop_and_stop_at_ten() {
         let github =
-            url("https://github.com/skuza-oss/vodka/releases/download/v0.7.7/vodka-win64.zip");
+            url("https://github.com/GattoOwO/boba/releases/download/v1.0.2/boba-win64.zip");
         let cdn = url("https://release-assets.githubusercontent.com/asset?sig=test");
         assert!(allowed_redirect(std::slice::from_ref(&github), &cdn));
         assert!(allowed_redirect(&vec![github.clone(); 10], &cdn));
@@ -2020,6 +1684,8 @@ mod tests {
             "http://objects.githubusercontent.com/asset",
             "https://objects.githubusercontent.com.evil.example/asset",
             "https://user:pass@github.com/asset",
+            "https://git.gtahub.st/asset",
+            "https://git.vodka.build/asset",
             "https://evil.example/asset",
         ] {
             assert!(!allowed_redirect(&previous, &url(target)), "{target}");
@@ -2030,15 +1696,15 @@ mod tests {
         ));
     }
 
-    /// Network: `cargo test -- --ignored mirror_release_is_usable`.
+    /// Network: `cargo test -- --ignored boba_github_release_is_usable`.
     #[test]
     #[ignore]
-    fn mirror_release_is_usable() {
-        let info = check_source(Source::Mirror).expect("mirror answers");
-        assert_eq!(info.source, "git.gtahub.st");
+    fn boba_github_release_is_usable() {
+        let info = check_source(Source::GitHub).expect("GitHub answers");
+        assert_eq!(info.source, "GitHub");
         assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
         assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
-        println!("mirror latest v{} {:?}", info.latest_version, info.asset_url);
+        println!("boba latest v{} {:?}", info.latest_version, info.asset_url);
 
         let client = http_client(Duration::from_secs(20)).unwrap();
         let sums = client.get(info.checksums_url.unwrap()).send().unwrap();

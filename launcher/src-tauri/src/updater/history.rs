@@ -2,8 +2,8 @@
 use super::*;
 use serde::de::DeserializeOwned;
 
-// v0.4.15 introduced the shared launcher/core build stamp.
-const FIRST_PAIRED_BUILD: &str = "0.4.15";
+// BOBA v1.0.0 introduced paired BOBA-BUILD-ID launcher/core releases.
+const FIRST_PAIRED_BUILD: &str = "1.0.0";
 
 pub(super) fn stable(tag: &str) -> Option<SemVer> {
     let version = parse_semver(tag)?;
@@ -11,11 +11,11 @@ pub(super) fn stable(tag: &str) -> Option<SemVer> {
 }
 
 fn rollback_version(tag: &str) -> Result<SemVer> {
-    let version = stable(tag).context("Choose a stable release tag such as v0.6.2")?;
+    let version = stable(tag).context("Choose a stable release tag such as v1.0.0")?;
     ensure!(
         version >= parse_semver(FIRST_PAIRED_BUILD).unwrap()
             && version < parse_semver(CURRENT_VERSION).context("Invalid launcher version")?,
-        "Choose an older VODKA release from v{FIRST_PAIRED_BUILD} onward"
+        "Choose an older BOBA release from v{FIRST_PAIRED_BUILD} onward"
     );
     Ok(version)
 }
@@ -33,14 +33,10 @@ pub(super) fn response_text(response: reqwest::blocking::Response, limit: u64) -
 
 fn fetch<T: DeserializeOwned>(source: Source, suffix: &str) -> Result<T> {
     let client = http_client(Duration::from_secs(20))?;
-    let mut request = client.get(format!("{}{suffix}", source.api()));
-    if source == Source::GitHub {
-        request = request
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
-    } else {
-        request = request.header("Accept", "application/json");
-    }
+    let request = client
+        .get(format!("{}{suffix}", source.api()))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
     let name = source.name();
     let response = request
         .send()
@@ -140,21 +136,18 @@ fn eligible(source: Source, releases: Vec<GitHubRelease>) -> Vec<UpdateInfo> {
     versions.into_values().rev().collect()
 }
 
-#[allow(dead_code)]
 fn list(source: Source) -> Result<Vec<UpdateInfo>> {
     let suffix = match source {
         Source::GitHub => "?per_page=100",
-        Source::Vodka | Source::Mirror => "?limit=100",
     };
     Ok(eligible(source, fetch(source, suffix)?))
 }
 
-/// Offline custom build: no remote rollback feed is queried.
+/// Query eligible older BOBA releases from GitHub (`GattoOwO/boba`) for rollback.
 pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
-    Ok(Vec::new())
+    previous_releases_with(list)
 }
 
-#[allow(dead_code)]
 fn previous_releases_with(mut fetch_list: impl FnMut(Source) -> Result<Vec<UpdateInfo>>) -> Result<Vec<UpdateInfo>> {
     let mut answered = false;
     let result = first_available(|source| {
@@ -209,8 +202,12 @@ pub(super) fn launcher_backup(bytes: &[u8]) -> bool {
     build_stamp(bytes).is_ok() && bytes.windows(CONFIG.len()).any(|word| word == CONFIG)
 }
 
-pub(super) fn verify_pair(tag: &str, core: &[u8], launcher: &[u8]) -> Result<()> {
-    let version = rollback_version(tag)?;
+pub(super) fn verify_pair(tag: &str, core: &[u8], launcher: &[u8], rollback: bool) -> Result<()> {
+    let version = if rollback {
+        rollback_version(tag)?
+    } else {
+        stable(tag).context("Invalid release tag")?
+    };
     ensure!(
         build_stamp(core)? == build_stamp(launcher)?,
         "Launcher and runner builds do not match"
@@ -259,28 +256,28 @@ mod tests {
     #[test]
     fn accepts_only_canonical_paired_older_versions() {
         for tag in [
-            "0.5.0",
-            "v0.5",
-            "v00.5.0",
-            "V0.5.0",
-            "v0.5.0 ",
-            "v0.5.0/../",
-            "v0.5.0+local",
-            "v0.5.1-beta",
-            "v0.4.14",
+            "1.0.0",
+            "v1.0",
+            "v01.0.0",
+            "V1.0.0",
+            "v1.0.0 ",
+            "v1.0.0/../",
+            "v1.0.0+local",
+            "v1.0.1-beta",
+            "v0.9.9",
             "v999.0.0",
             &format!("v{CURRENT_VERSION}"),
         ] {
             assert!(rollback_version(tag).is_err(), "{tag}");
         }
-        assert!(rollback_version("v0.4.15").is_ok());
+        assert!(rollback_version("v1.0.0").is_ok());
     }
 
     #[test]
     fn history_excludes_incomplete_drafts_and_duplicates_and_sorts_numerically() {
         let source = Source::GitHub;
         let mut input: Vec<_> = [
-            "v0.4.15", "v0.5.0", "v0.4.15", "v0.4.10", "v0.5.1", "v0.5.2", "v0.5.3", "v0.5.4",
+            "v1.0.0", "v1.0.2", "v1.0.0", "v0.9.1", "v1.0.1", "v1.0.1", "v1.0.1", "v1.0.1",
         ]
         .map(|tag| fixture(source, tag))
         .into();
@@ -293,99 +290,85 @@ mod tests {
                 .into_iter()
                 .map(|i| i.latest_version)
                 .collect::<Vec<_>>(),
-            ["0.5.0", "0.4.15"]
+            ["1.0.2", "1.0.0"]
         );
     }
 
     #[test]
-    fn first_party_release_requires_exact_first_party_assets() {
-        let source = Source::Vodka;
-        let tag = "v0.9.0";
+    fn github_release_requires_exact_boba_repo_urls() {
+        let source = Source::GitHub;
+        let tag = "v1.0.2";
         let release = info(source, fixture(source, tag), Some(tag)).unwrap();
-        assert_eq!(release.source, "git.vodka.build");
+        assert_eq!(release.source, "GitHub");
         assert!(allowed_update_url(release.checksums_url.as_deref().unwrap()));
+        assert!(info(source, fixture(source, tag), Some("v1.0.1")).is_err());
         let mut bad = fixture(source, tag);
-        bad.assets[1].browser_download_url = cdn_zip(tag).unwrap();
+        bad.assets[1].browser_download_url =
+            format!("https://github.com/skuza-oss/vodka/releases/download/{tag}/{CHECKSUMS_NAME}");
         assert!(info(source, bad, Some(tag)).is_err());
-    }
-
-    #[test]
-    fn mirror_must_match_requested_tag_and_all_urls() {
-        let mirror = Source::Mirror;
-        let tag = "v0.5.0";
-        assert!(info(mirror, fixture(mirror, tag), Some(tag)).is_ok());
-        assert!(info(mirror, fixture(mirror, tag), Some("v0.5.1")).is_err());
-        let mut bad = fixture(mirror, tag);
-        bad.assets[1].browser_download_url = fixture(Source::GitHub, tag)
-            .assets
-            .remove(1)
-            .browser_download_url;
-        assert!(info(mirror, bad, Some(tag)).is_err());
-        let mut dup = fixture(mirror, tag);
-        dup.assets.push(fixture(mirror, tag).assets.remove(0));
-        assert!(info(mirror, dup, Some(tag)).is_err());
+        let mut dup = fixture(source, tag);
+        dup.assets.push(fixture(source, tag).assets.remove(0));
+        assert!(info(source, dup, Some(tag)).is_err());
     }
 
     #[test]
     fn launcher_must_match_tag_and_core_stamp() {
-        let core = b"MZ...VODKA-BUILD-ID:123456789abc-20261212000000;";
+        let core = b"MZ...BOBA-BUILD-ID:123456789abc-20261212000000;";
         let mut exe = core.to_vec();
         for c in "VS_VERSION_INFO\0\0".encode_utf16() {
             exe.extend(c.to_le_bytes());
         }
-        for word in [0xfeef04bdu32, 0x10000, 5, 0, 5, 0] {
+        for word in [0xfeef04bdu32, 0x10000, 1 << 16, 0, 1 << 16, 0] {
             exe.extend(word.to_le_bytes());
         }
-        verify_pair("v0.5.0", core, &exe).unwrap();
-        assert!(verify_pair("v0.5.1", core, &exe).is_err());
+        verify_pair("v1.0.0", core, &exe, true).unwrap();
+        verify_pair("v1.0.0", core, &exe, false).unwrap();
+        assert!(verify_pair("v1.0.1", core, &exe, true).is_err());
         exe[20] = b'f';
-        assert!(verify_pair("v0.5.0", core, &exe).is_err());
-        assert!(build_stamp(b"MZ...VODKA-BUILD-ID:dev;").is_err());
+        assert!(verify_pair("v1.0.0", core, &exe, true).is_err());
+        assert!(build_stamp(b"MZ...BOBA-BUILD-ID:dev;").is_err());
     }
 
     #[test]
     fn missing_or_null_title_and_notes_use_the_release_tag() {
         for nullable in [false, true] {
             let mut json = serde_json::json!({
-                "tag_name":"v0.5.0", "draft":false, "prerelease":false,
-                "html_url":"https://github.com/skuza-oss/vodka/releases/tag/v0.5.0"
+                "tag_name":"v1.0.0", "draft":false, "prerelease":false,
+                "html_url":"https://github.com/GattoOwO/boba/releases/tag/v1.0.0"
             });
             if nullable {
                 json["name"] = serde_json::Value::Null;
                 json["body"] = serde_json::Value::Null;
             }
             let mut release: GitHubRelease = serde_json::from_value(json).unwrap();
-            release.assets = fixture(Source::GitHub, "v0.5.0").assets;
+            release.assets = fixture(Source::GitHub, "v1.0.0").assets;
             let result = info(Source::GitHub, release, None).unwrap();
-            assert_eq!(result.release_name, "v0.5.0");
+            assert_eq!(result.release_name, "v1.0.0");
             assert_eq!(result.notes, "");
         }
     }
 
     #[test]
-    fn empty_history_falls_through_and_is_distinct_from_network_failure() {
-        let entries = previous_releases_with(|source| match source {
-            Source::Vodka => Ok(Vec::new()),
-            Source::GitHub => bail!("HTTP 451"),
-            Source::Mirror => Ok(vec![info(source, fixture(source, "v0.5.0"), None)?]),
+    fn empty_history_is_distinct_from_network_failure() {
+        let entries = previous_releases_with(|source| {
+            Ok(vec![info(source, fixture(source, "v1.0.0"), None)?])
         }).unwrap();
-        assert_eq!(entries[0].source, Source::Mirror.name());
+        assert_eq!(entries[0].source, Source::GitHub.name());
         assert!(previous_releases_with(|_| Ok(Vec::new())).unwrap().is_empty());
         assert!(previous_releases_with(|_| bail!("offline")).is_err());
     }
 
     #[test]
-    #[ignore = "Live read-only request to all release hosts"]
-    fn official_history_and_mirror_tags_are_usable() {
-        for source in [Source::Vodka, Source::GitHub, Source::Mirror] {
-            let history = list(source).unwrap();
-            let first = history.first().expect("no eligible versions");
-            let tag = format!("v{}", first.latest_version);
-            let exact = release(source, Some(&tag)).unwrap();
-            assert_eq!(first.asset_url, exact.asset_url);
-            assert_eq!(first.checksums_url, exact.checksums_url);
-            assert_eq!(first.asset_size, exact.asset_size);
-            println!("{source:?}: {} releases through {tag}", history.len());
-        }
+    #[ignore = "Live read-only request to GattoOwO/boba GitHub Releases"]
+    fn official_history_tags_are_usable() {
+        let source = Source::GitHub;
+        let history = list(source).unwrap();
+        let first = history.first().expect("no eligible versions");
+        let tag = format!("v{}", first.latest_version);
+        let exact = release(source, Some(&tag)).unwrap();
+        assert_eq!(first.asset_url, exact.asset_url);
+        assert_eq!(first.checksums_url, exact.checksums_url);
+        assert_eq!(first.asset_size, exact.asset_size);
+        println!("{source:?}: {} releases through {tag}", history.len());
     }
 }
