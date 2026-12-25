@@ -9,6 +9,7 @@ pub(super) struct Package {
     vodka: bool,
 }
 
+#[cfg(test)]
 pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Package> {
     unpack_inner(archive_file, rollback, rollback.is_some())
 }

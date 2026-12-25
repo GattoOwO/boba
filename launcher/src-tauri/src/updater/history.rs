@@ -108,6 +108,132 @@ fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Resu
     })
 }
 
+fn head_asset_size(client: &Client, url: &str, name: &str) -> Result<u64> {
+    let response = retry_interrupted_get(|| client.head(url).send())
+        .with_context(|| format!("Checking {name}"))?;
+    ensure!(
+        response.status().is_success(),
+        "{name} returned HTTP {}",
+        response.status()
+    );
+    ensure!(
+        allowed_response_url(response.url()),
+        "Unexpected download host"
+    );
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .with_context(|| format!("{name} response missing Content-Length"))
+}
+
+/// Rate-limit-free fallback when `api.github.com` returns HTTP 403/429 on shared IPs.
+/// Resolves `/releases/latest` via HTTPS redirect on `github.com` and verifies both
+/// canonical release assets (`SHA256SUMS.txt` and `boba-win64.zip`) with `HEAD`.
+fn release_via_web(source: Source, requested: Option<&str>) -> Result<UpdateInfo> {
+    let client = http_client(Duration::from_secs(20))?;
+    let page = source.page();
+    let tag = match requested {
+        Some(tag) => {
+            ensure!(stable(tag).is_some(), "Invalid release tag");
+            tag.to_owned()
+        }
+        None => {
+            let latest_url = format!("{page}/latest");
+            let response = retry_interrupted_get(|| client.head(&latest_url).send())
+                .context("Checking GitHub releases page")?;
+            ensure!(
+                response.status().is_success(),
+                "GitHub releases page returned HTTP {}",
+                response.status()
+            );
+            ensure!(allowed_response_url(response.url()), "Unexpected release host");
+            let prefix = format!("{page}/tag/");
+            let tag = response
+                .url()
+                .as_str()
+                .strip_prefix(&prefix)
+                .context("Unexpected latest release redirect")?
+                .to_owned();
+            ensure!(stable(&tag).is_some(), "Expected a stable release");
+            tag
+        }
+    };
+    let zip_url = format!("{page}/download/{tag}/{ASSET_NAME}");
+    let sums_url = format!("{page}/download/{tag}/{CHECKSUMS_NAME}");
+    let sums_size = head_asset_size(&client, &sums_url, CHECKSUMS_NAME)?;
+    let zip_size = head_asset_size(&client, &zip_url, ASSET_NAME)?;
+    ensure!(
+        (1..=MAX_RELEASE_ZIP).contains(&zip_size) && (1..=65536).contains(&sums_size),
+        "Invalid release asset size"
+    );
+    let latest_version = tag[1..].to_owned();
+    let release_url = format!("{page}/tag/{tag}");
+    Ok(UpdateInfo {
+        current_version: CURRENT_VERSION.to_owned(),
+        update_available: is_newer(CURRENT_VERSION, &latest_version),
+        latest_version,
+        release_name: format!("BOBA {tag}"),
+        release_url: release_url.clone(),
+        notes: format!("Release notes: {release_url}"),
+        asset_url: Some(zip_url),
+        asset_size: Some(zip_size),
+        checksums_url: Some(sums_url),
+        source: source.name().to_owned(),
+    })
+}
+
+fn parse_atom_tags(page: &str, atom: &str) -> Vec<String> {
+    let needle = format!("href=\"{page}/tag/");
+    let mut tags = Vec::new();
+    let mut rest = atom;
+    while let Some(pos) = rest.find(&needle) {
+        rest = &rest[pos + needle.len()..];
+        let Some(end) = rest.find('"') else { break };
+        let tag = &rest[..end];
+        if stable(tag).is_some() && !tags.iter().any(|seen| seen == tag) {
+            tags.push(tag.to_owned());
+        }
+        rest = &rest[end + 1..];
+    }
+    tags
+}
+
+fn list_via_atom(source: Source) -> Result<Vec<UpdateInfo>> {
+    let client = http_client(Duration::from_secs(20))?;
+    let page = source.page();
+    let atom_url = format!("{page}.atom");
+    let response = retry_interrupted_get(|| client.get(&atom_url).send())
+        .context("Fetching GitHub releases Atom feed")?;
+    ensure!(
+        response.status().is_success(),
+        "GitHub releases Atom feed returned HTTP {}",
+        response.status()
+    );
+    let atom = response_text(response, 2 * 1024 * 1024)?;
+    let mut versions = std::collections::BTreeMap::new();
+    for tag in parse_atom_tags(&page, &atom) {
+        if let Ok(version) = rollback_version(&tag) {
+            let latest_version = tag[1..].to_owned();
+            let release_url = format!("{page}/tag/{tag}");
+            versions.entry(version).or_insert_with(|| UpdateInfo {
+                current_version: CURRENT_VERSION.to_owned(),
+                update_available: false,
+                latest_version,
+                release_name: format!("BOBA {tag}"),
+                release_url: release_url.clone(),
+                notes: format!("Release notes: {release_url}"),
+                asset_url: Some(format!("{page}/download/{tag}/{ASSET_NAME}")),
+                asset_size: None,
+                checksums_url: Some(format!("{page}/download/{tag}/{CHECKSUMS_NAME}")),
+                source: source.name().to_owned(),
+            });
+        }
+    }
+    Ok(versions.into_values().rev().collect())
+}
+
 pub(super) fn release(source: Source, tag: Option<&str>) -> Result<UpdateInfo> {
     let suffix = match tag {
         Some(tag) => {
@@ -116,7 +242,12 @@ pub(super) fn release(source: Source, tag: Option<&str>) -> Result<UpdateInfo> {
         }
         None => "/latest".to_owned(),
     };
-    info(source, fetch(source, &suffix)?, tag)
+    fetch(source, &suffix)
+        .and_then(|item| info(source, item, tag))
+        .or_else(|api_err| {
+            release_via_web(source, tag)
+                .with_context(|| format!("GitHub API failed ({api_err:#}), and web fallback failed"))
+        })
 }
 
 pub(super) fn rollback(tag: &str) -> Result<UpdateInfo> {
@@ -140,7 +271,12 @@ fn list(source: Source) -> Result<Vec<UpdateInfo>> {
     let suffix = match source {
         Source::GitHub => "?per_page=100",
     };
-    Ok(eligible(source, fetch(source, suffix)?))
+    fetch(source, suffix)
+        .map(|items| eligible(source, items))
+        .or_else(|api_err| {
+            list_via_atom(source)
+                .with_context(|| format!("GitHub API failed ({api_err:#}), and Atom fallback failed"))
+        })
 }
 
 /// Query eligible older BOBA releases from GitHub (`GattoOwO/boba`) for rollback.
@@ -359,6 +495,22 @@ mod tests {
     }
 
     #[test]
+    fn atom_feed_extracts_only_canonical_boba_release_tags() {
+        let page = Source::GitHub.page();
+        let feed = format!(
+            r#"<feed>
+            <entry><link href="{page}/tag/v1.0.3"/></entry>
+            <entry><link href="{page}/tag/v1.0.2-beta.1"/></entry>
+            <entry><link href="{page}/tag/v1.0.2"/></entry>
+            <entry><link href="https://github.com/skuza-oss/vodka/releases/tag/v0.9.1"/></entry>
+            <entry><link href="{page}/tag/v1.0.2"/></entry>
+            <entry><link href="{page}/tag/v1.0.0"/></entry>
+            </feed>"#
+        );
+        assert_eq!(parse_atom_tags(&page, &feed), ["v1.0.3", "v1.0.2", "v1.0.0"]);
+    }
+
+    #[test]
     #[ignore = "Live read-only request to GattoOwO/boba GitHub Releases"]
     fn official_history_tags_are_usable() {
         let source = Source::GitHub;
@@ -368,7 +520,11 @@ mod tests {
         let exact = release(source, Some(&tag)).unwrap();
         assert_eq!(first.asset_url, exact.asset_url);
         assert_eq!(first.checksums_url, exact.checksums_url);
-        assert_eq!(first.asset_size, exact.asset_size);
+        if let Some(size) = first.asset_size {
+            assert_eq!(Some(size), exact.asset_size);
+        } else {
+            assert!(exact.asset_size.is_some());
+        }
         println!("{source:?}: {} releases through {tag}", history.len());
     }
 }
