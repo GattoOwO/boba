@@ -2074,10 +2074,11 @@ fn texture_shards() -> &'static [Arc<Shard>] {
     })
 }
 
-struct Arena {
-    buffer: ID3D12Resource,
+struct Arena<B = ID3D12Resource> {
+    buffer: B,
     data: *mut u8,
     used: u64,
+    idle_since: Option<u64>,
 }
 
 #[derive(Default)]
@@ -2134,7 +2135,7 @@ fn make_upload(want: Want) -> Option<Made> {
         Want::Arena => {
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
             crate::host::name(&buffer, || "texture events' upload memory".into());
-            Made::Arena(Arena { buffer, data, used: 0 })
+            Made::Arena(Arena { buffer, data, used: 0, idle_since: None })
         }
     })
 }
@@ -2196,6 +2197,7 @@ impl Queue {
             made
         };
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
+        a.idle_since = None;
         let at = a.used;
         a.used += len;
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
@@ -2267,24 +2269,50 @@ impl Queue {
     }
 }
 
-/// Releases idle spare texture upload arenas (and the current arena when no
-/// uploads are queued under RAM pressure) off-lock via the host release thread.
+/// Grace period before an inactive texture upload arena is released under RAM pressure.
+const ARENA_IDLE_MS: u64 = 5_000;
+
+fn arena_expired(idle_since: &mut Option<u64>, now: u64) -> bool {
+    now.saturating_sub(*idle_since.get_or_insert(now)) >= ARENA_IDLE_MS
+}
+
+fn trim_arena_list<B>(
+    spares: &mut Vec<Arena<B>>,
+    current: &mut Option<Arena<B>>,
+    busy: bool,
+    pressure: bool,
+    now: u64,
+) -> Vec<B> {
+    let mut released = Vec::new();
+    // Under RAM pressure keep at most one warm spare while active, and retire
+    // any unused spare or active arena once idle for [`ARENA_IDLE_MS`].
+    let mut keep_spare = pressure;
+    let mut kept = Vec::with_capacity(spares.len());
+    for mut spare in spares.drain(..) {
+        let drop_spare = !pressure || !keep_spare || arena_expired(&mut spare.idle_since, now);
+        if drop_spare {
+            released.push(spare.buffer);
+        } else {
+            keep_spare = false;
+            kept.push(spare);
+        }
+    }
+    *spares = kept;
+    if pressure && !busy && current.as_mut().is_some_and(|a| arena_expired(&mut a.idle_since, now)) {
+        released.push(current.take().unwrap().buffer);
+    }
+    released
+}
+
+/// Releases excess or idle texture upload arenas off-lock via the host release thread.
 pub(crate) fn trim_uploads(pressure: bool) {
-    let (spares, arena) = {
+    let now = crate::host::now_ms();
+    let buffers = {
         let Ok(mut guard) = QUEUE.try_lock() else { return };
         let Some(q) = guard.as_mut() else { return };
-        let spares = std::mem::take(&mut q.spares);
-        let arena = if pressure && q.bytes == 0 && q.uploads.is_empty() {
-            q.arena.take()
-        } else {
-            None
-        };
-        (spares, arena)
+        let busy = q.bytes != 0 || !q.uploads.is_empty();
+        trim_arena_list(&mut q.spares, &mut q.arena, busy, pressure, now)
     };
-    let mut buffers: Vec<ID3D12Resource> = spares.into_iter().map(|a| a.buffer).collect();
-    if let Some(a) = arena {
-        buffers.push(a.buffer);
-    }
     if !buffers.is_empty() {
         let bytes = buffers.len() as u64 * ARENA;
         crate::host::release_later(buffers, bytes);
@@ -8928,5 +8956,40 @@ mod arena_tests {
         assert!(super::straight_len(&layout, &parts).is_some());
         parts.push(crate::texture::Part { mip: 0, slice: 1, footprint: parts[0].footprint, rows: 1080 });
         assert_eq!(super::straight_len(&layout, &parts), None, "two subresources");
+    }
+
+    #[test]
+    fn pressure_trim_keeps_active_arena_until_idle_timeout() {
+        let arena = |id: u32, idle_since: Option<u64>| super::Arena {
+            buffer: id,
+            data: std::ptr::null_mut(),
+            used: ARENA / 4,
+            idle_since,
+        };
+        let mut spares = vec![arena(2, None), arena(3, None)];
+        let mut current = Some(arena(1, None));
+
+        // First pressure tick drops excess spare 3 immediately while keeping current and one warm spare.
+        assert_eq!(super::trim_arena_list(&mut spares, &mut current, false, true, 100), vec![3]);
+        assert_eq!(spares.len(), 1);
+        assert!(current.is_some());
+
+        // Before the idle grace expires, both remain available.
+        assert!(super::trim_arena_list(&mut spares, &mut current, false, true, 100 + super::ARENA_IDLE_MS - 1).is_empty());
+
+        // Busy queue still blocks retiring current even once idle grace expires.
+        assert_eq!(
+            super::trim_arena_list(&mut spares, &mut current, true, true, 100 + super::ARENA_IDLE_MS),
+            vec![2]
+        );
+        assert!(spares.is_empty());
+        assert!(current.is_some());
+
+        // Idle queue lets the inactive current arena retire once idle grace expires.
+        assert_eq!(
+            super::trim_arena_list(&mut spares, &mut current, false, true, 100 + super::ARENA_IDLE_MS),
+            vec![1]
+        );
+        assert!(current.is_none());
     }
 }

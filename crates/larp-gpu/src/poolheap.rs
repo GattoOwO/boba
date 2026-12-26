@@ -334,8 +334,8 @@ impl State {
 /// cleared. A clearing drains both queues and walks every slot, so a small
 /// texture let go in play must not cause one; tight-budget cards use a lower
 /// threshold so dead textures do not accumulate in shader-visible slots.
-const LOOSE_LEAST: u64 = 128 << 20;
-const LOOSE_LEAST_TIGHT: u64 = 48 << 20;
+const LOOSE_LEAST: u64 = 256 << 20;
+const LOOSE_LEAST_TIGHT: u64 = 128 << 20;
 
 fn loose_threshold() -> u64 {
     if crate::cardmem::tight_budget() { LOOSE_LEAST_TIGHT } else { LOOSE_LEAST }

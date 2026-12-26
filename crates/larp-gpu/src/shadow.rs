@@ -957,12 +957,15 @@ fn outside_ranges(ranges: &[(usize, usize)], mut skip: Vec<(usize, usize)>) -> V
 
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// First 1 Hz pressure tick that observed no snapshot checkout (`0` when active).
+static POOL_IDLE_SINCE_MS: AtomicU64 = AtomicU64::new(0);
 
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
 /// for the big heap's, which then got another, until eight of them were
 /// reserved (1.4 GB in one run).
 fn pooled(n: usize) -> Vec<u8> {
+    POOL_IDLE_SINCE_MS.store(0, Ordering::Relaxed);
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let most = n.saturating_mul(4).max(1 << 20);
     let fit = pool
@@ -981,30 +984,64 @@ fn pooled(n: usize) -> Vec<u8> {
 
 /// Maximum total capacity (64 MiB) and single-buffer ceiling retained in [`POOL`].
 const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
+/// Under RAM pressure, keep at most one warm snapshot buffer up to 16 MiB while
+/// active, and retire it after [`SNAPSHOT_POOL_IDLE_MS`] of inactivity.
+const SNAPSHOT_POOL_PRESSURE_KEPT: usize = 16 << 20;
+const SNAPSHOT_POOL_IDLE_MS: u64 = 5_000;
 
-/// Releases idle CPU snapshot buffers under host RAM pressure off-lock.
+fn trim_snapshot_pool_at(pool: &mut Vec<Vec<u8>>, idle_since: &AtomicU64, now: u64) -> Vec<Vec<u8>> {
+    let stamp = now.max(1);
+    let since = match idle_since.compare_exchange(0, stamp, Ordering::AcqRel, Ordering::Relaxed) {
+        Ok(_) => stamp,
+        Err(prev) => prev,
+    };
+    if now.saturating_sub(since) >= SNAPSHOT_POOL_IDLE_MS {
+        return std::mem::take(pool);
+    }
+    let mut kept = false;
+    let mut dropped = Vec::new();
+    let mut retained = Vec::with_capacity(1);
+    for v in pool.drain(..) {
+        if !kept && v.capacity() <= SNAPSHOT_POOL_PRESSURE_KEPT {
+            kept = true;
+            retained.push(v);
+        } else {
+            dropped.push(v);
+        }
+    }
+    *pool = retained;
+    dropped
+}
+
+/// Releases excess or idle CPU snapshot buffers under host RAM pressure off-lock.
 pub(crate) fn trim_snapshot_pool() {
+    let now = crate::host::now_ms();
     let dropped = {
         let Ok(mut pool) = POOL.try_lock() else { return };
-        std::mem::take(&mut *pool)
+        trim_snapshot_pool_at(&mut pool, &POOL_IDLE_SINCE_MS, now)
     };
     drop(dropped);
 }
 
 /// Returns a snapshot buffer to the pool: refuses zero-capacity buffers and
 /// single buffers larger than [`SNAPSHOT_POOL_KEPT`], keeps at most 8 buffers
-/// totaling at most [`SNAPSHOT_POOL_KEPT`] bytes, and drops evictions outside
-/// [`POOL`]'s lock.
+/// totaling at most [`SNAPSHOT_POOL_KEPT`] bytes (2 / 16 MiB under low RAM),
+/// and drops evictions outside [`POOL`]'s lock.
 fn give_back(v: Vec<u8>) {
     if v.capacity() == 0 || v.capacity() > SNAPSHOT_POOL_KEPT {
         return;
     }
+    let (max_buffers, max_bytes) = if crate::heaps::low_ram() {
+        (2usize, SNAPSHOT_POOL_PRESSURE_KEPT)
+    } else {
+        (8usize, SNAPSHOT_POOL_KEPT)
+    };
     let dropped = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.push(v);
         pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-        let mut dropped = if pool.len() > 8 {
-            pool.drain(8..).collect::<Vec<_>>()
+        let mut dropped = if pool.len() > max_buffers {
+            pool.drain(max_buffers..).collect::<Vec<_>>()
         } else {
             Vec::new()
         };
@@ -1012,7 +1049,7 @@ fn give_back(v: Vec<u8>) {
         let mut i = 0;
         while i < pool.len() {
             let next = total.saturating_add(pool[i].capacity());
-            if next <= SNAPSHOT_POOL_KEPT {
+            if next <= max_bytes {
                 total = next;
                 i += 1;
             } else {
@@ -9066,6 +9103,31 @@ mod snapshot_pool_tests {
         assert_eq!(POOL.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
         drop(reused);
         let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    #[test]
+    fn pressure_trim_keeps_one_warm_snapshot_buffer_until_idle_timeout() {
+        let idle = AtomicU64::new(0);
+        let mut pool = vec![
+            Vec::with_capacity(32 << 20),
+            Vec::with_capacity(8 << 20),
+            Vec::with_capacity(4 << 20),
+        ];
+        // Excess buffers and oversized buffers drop immediately while one <=16 MiB warm buffer stays.
+        let dropped = trim_snapshot_pool_at(&mut pool, &idle, 100);
+        assert_eq!(dropped.len(), 2);
+        assert_eq!(pool.len(), 1);
+        assert!(pool[0].capacity() >= (8 << 20));
+        // Before idle timeout, the warm buffer stays retained.
+        assert!(trim_snapshot_pool_at(&mut pool, &idle, 100 + SNAPSHOT_POOL_IDLE_MS - 1).is_empty());
+        assert_eq!(pool.len(), 1);
+        // Active checkout clears the idle timer.
+        idle.store(0, Ordering::Relaxed);
+        assert!(trim_snapshot_pool_at(&mut pool, &idle, 100 + SNAPSHOT_POOL_IDLE_MS).is_empty());
+        // Once idle for the full window, even the last buffer releases.
+        let expired = trim_snapshot_pool_at(&mut pool, &idle, 200 + 2 * SNAPSHOT_POOL_IDLE_MS);
+        assert_eq!(expired.len(), 1);
+        assert!(pool.is_empty());
     }
 }
 

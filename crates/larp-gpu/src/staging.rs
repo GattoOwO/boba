@@ -36,7 +36,7 @@ const ARENA_PIECE_MOST: u64 = 4 << 20;
 const MAX_IDLE_ARENAS: usize = 4;
 const IDLE_MS: u64 = 5_000;
 /// Longer idle grace before releasing an unused `current` arena on a quiet shard
-/// without RAM pressure; under RAM pressure, any reusable `current` goes at once.
+/// without RAM pressure; under RAM pressure, any reusable `current` waits [`IDLE_MS`].
 const CURRENT_IDLE_MS: u64 = 15_000;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
@@ -180,11 +180,12 @@ impl<B> Staging<B> {
     }
 
     /// Like [`Staging::trim`], and when `pressure` is true immediately releases
-    /// every reusable arena (including `current` and idle spares) so the backing
-    /// 64 MiB upload heaps can empty and return to the OS under RAM pressure.
+    /// idle spare arenas while retiring an inactive `current` arena after
+    /// [`IDLE_MS`] so active producers do not thrash upload heaps every tick.
     pub(crate) fn trim_with_pressure(&mut self, finished: u64, now: u64, pressure: bool) -> Vec<B> {
         let mut idle = 0usize;
         let mut released = Vec::new();
+        let current_idle = if pressure { IDLE_MS } else { CURRENT_IDLE_MS };
         for (i, slot) in self.arenas.iter_mut().enumerate() {
             let Some(arena) = slot.as_mut() else {
                 continue;
@@ -193,8 +194,8 @@ impl<B> Staging<B> {
                 continue;
             }
             if Some(i) == self.current {
-                let stale = now.saturating_sub(*arena.usage.idle_since.get_or_insert(now)) >= CURRENT_IDLE_MS;
-                if pressure || stale {
+                let stale = now.saturating_sub(*arena.usage.idle_since.get_or_insert(now)) >= current_idle;
+                if stale {
                     released.push(slot.take().unwrap().buffer);
                     self.current = None;
                 }
@@ -597,15 +598,19 @@ mod tests {
         assert_eq!(staging.trim(5, 100 + CURRENT_IDLE_MS), vec![1]);
         assert_eq!(staging.current, None);
 
-        // Under RAM pressure, current AND idle spares release immediately while in-flight waits.
+        // Under RAM pressure, idle spares release immediately while active current
+        // stays warm until IDLE_MS of inactivity; in-flight arenas stay pinned.
         let mut under_pressure = Staging {
             arenas: vec![make(10, 0, 5, None), make(11, 0, 5, None), make(12, 1, 5, None)],
             current: Some(0),
             name: "pressure current",
             made: |_, _| {},
         };
-        let released = under_pressure.trim_with_pressure(5, 100, true);
-        assert_eq!(released, vec![10, 11]);
+        assert_eq!(under_pressure.trim_with_pressure(5, 100, true), vec![11]);
+        assert_eq!(under_pressure.current, Some(0));
+        assert!(under_pressure.trim_with_pressure(5, 100 + IDLE_MS - 1, true).is_empty());
+        assert_eq!(under_pressure.current, Some(0));
+        assert_eq!(under_pressure.trim_with_pressure(5, 100 + IDLE_MS, true), vec![10]);
         assert_eq!(under_pressure.current, None);
         assert!(under_pressure.arenas[2].is_some(), "in-flight arena stays pinned");
     }
