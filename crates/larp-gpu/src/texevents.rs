@@ -2284,16 +2284,15 @@ fn trim_arena_list<B>(
     now: u64,
 ) -> Vec<B> {
     let mut released = Vec::new();
-    // Under RAM pressure keep at most one warm spare while active, and retire
-    // any unused spare or active arena once idle for [`ARENA_IDLE_MS`].
-    let mut keep_spare = pressure;
+    // Under RAM pressure keep at most one warm spare while active (up to SPARES
+    // otherwise), and retire any unused spare or inactive current arena after
+    // [`ARENA_IDLE_MS`].
+    let max_spares = if pressure { 1 } else { SPARES };
     let mut kept = Vec::with_capacity(spares.len());
     for mut spare in spares.drain(..) {
-        let drop_spare = !pressure || !keep_spare || arena_expired(&mut spare.idle_since, now);
-        if drop_spare {
+        if kept.len() >= max_spares || arena_expired(&mut spare.idle_since, now) {
             released.push(spare.buffer);
         } else {
-            keep_spare = false;
             kept.push(spare);
         }
     }
@@ -8991,5 +8990,16 @@ mod arena_tests {
             vec![1]
         );
         assert!(current.is_none());
+
+        // Without RAM pressure, up to SPARES warm spares stay retained until idle grace expires.
+        let mut calm_spares = vec![arena(4, None), arena(5, None)];
+        let mut calm_current = Some(arena(6, None));
+        assert!(super::trim_arena_list(&mut calm_spares, &mut calm_current, false, false, 100).is_empty());
+        assert_eq!(calm_spares.len(), 2);
+        assert_eq!(
+            super::trim_arena_list(&mut calm_spares, &mut calm_current, false, false, 100 + super::ARENA_IDLE_MS),
+            vec![4, 5]
+        );
+        assert!(calm_current.is_some());
     }
 }

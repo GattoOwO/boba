@@ -1,5 +1,15 @@
 # Changelog
 
+## BOBA 1.0.7 - Fix v1.0.6 RAM-pressure thrashing & preserve GPU crash logs
+
+**Upgrading from BOBA 1.0.2–1.0.6.** Zero shader rebuild: `shader-key` (`50b0c247e2849ec4`, 25,904 programs) and `BOBA_PIPELINE_ABI_HASH` are unchanged, so both your shader cache and `warm-manifest-v2` carry over untouched. Users on `v1.0.3+` receive the 1-click **Update & Restart** banner automatically in `boba-launcher.exe`.
+
+- **Stop 1 Hz upload-heap & snapshot-pool thrashing under `< 3 GiB` RAM pressure (`staging.rs`, `texevents.rs`, `pieces.rs`, `shadow.rs`, PR `#1` by `Nandagopal-K`)**: requires a `5 s` idle window before releasing active `current` upload arenas under RAM pressure, retains up to one warm `texevents` spare (up to `SPARES` when not under pressure) and one `<= 16 MiB` CPU snapshot buffer while active (capping low-RAM snapshot `give_back` at 2 buffers / `16 MiB`), eliminating multi-GB/min WDDM upload-heap churn on `16 GiB` RAM laptops.
+- **Restore opt-in default for `LARP_DSTORAGE_ZLIB_RECLAIM` (`dstorage.rs`, `inflate_cache.rs`, PR `#1` by `Nandagopal-K`)**: keeps the `192 MiB` decoded DirectStorage working set and worker scratch pools active under normal `< 3 GiB` free RAM while preserving opt-in reclamation via `LARP_DSTORAGE_ZLIB_RECLAIM=1`.
+- **Curb full-queue `poolheap` settles & empty `drivercache` scans (`poolheap.rs`, `drivercache.rs`, PR `#1` by `Nandagopal-K`)**: raises loose dead-texture clearing thresholds (`48 -> 128 MiB` tight / `128 -> 256 MiB` normal) while keeping non-RT dead texture accounting intact, and skips periodic `drivercache::on_low_ram()` virtual-memory scans when `last_mapped_mb() == 0`.
+- **Preserve initial GPU failure logs before blocking DRED queries (`host.rs`, PR `#1` by `Nandagopal-K`)**: emits `tracing::error!` (and updates `save_failure` when the removal reason is already known) at the start of `finish_failure()` so driver hangs during DRED/debug queries no longer drop crash details before exit.
+- **Test hygiene (`host.rs`)**: fixed `host::removal_report_tests::drain_small_lists_releases_all_finished_shadows_and_caps_idle_lists` to exercise both the pop (`pop = true`) and sweep-cap (`pop = false`) paths separately.
+
 ## BOBA 1.0.6 - VRAM & RAM leak fixes and memory-pressure reclamation
 
 **Upgrading from BOBA 1.0.2–1.0.5.** Zero shader rebuild: `shader-key` (`50b0c247e2849ec4`, 25,904 programs) and `BOBA_PIPELINE_ABI_HASH` are unchanged, so both your shader cache and `warm-manifest-v2` carry over untouched. Users on `v1.0.3+` receive the 1-click **Update & Restart** banner automatically in `boba-launcher.exe`.

@@ -28199,12 +28199,18 @@ mod removal_report_tests {
             (30, Some("lease-c"), "cmd-c", vec!["shadow-c1"]),
             (50, Some("lease-inflight"), "cmd-d", vec!["shadow-d1"]),
         ];
-        // Pop one completed entry and cap remaining idle completed entries at 1.
+        // Pop path drains finished leases/shadows across all completed entries and skips idle trimming.
         let (leases, shadows, popped, trimmed) = drain_small_lists(&mut pool, 30, true, 1);
         assert_eq!(leases, vec!["lease-a", "lease-b", "lease-c"]);
         assert_eq!(shadows, vec!["shadow-a1", "shadow-a2", "shadow-b1", "shadow-c1"]);
         assert_eq!(popped.as_ref().map(|e| e.2), Some("cmd-a"));
-        assert_eq!(trimmed.len(), 1);
+        assert!(trimmed.is_empty());
+        assert_eq!(pool.len(), 3);
+
+        // Sweep path (`pop == false`) caps remaining idle completed entries at `keep_idle` (1).
+        let (leases2, shadows2, popped2, trimmed2) = drain_small_lists(&mut pool, 30, false, 1);
+        assert!(leases2.is_empty() && shadows2.is_empty() && popped2.is_none());
+        assert_eq!(trimmed2.len(), 1);
         // One idle completed list + one in-flight list remain; in-flight keeps its shadow/lease.
         assert_eq!(pool.len(), 2);
         let inflight = pool.iter().find(|e| e.2 == "cmd-d").expect("in-flight kept");
