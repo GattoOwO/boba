@@ -3853,6 +3853,16 @@ fn finish_failure(claim: ending::Claim, host: Option<&Host>, failure: Failure<'_
             text.clone_into(&mut saved);
         }
     };
+    if host.is_some() {
+        // Log before driver DRED/device queries that may hang past `ending`'s deadline.
+        if let Some(reason) = &reason {
+            let initial = format!("{text}; device removed: {reason}");
+            save(&initial);
+            tracing::error!("{initial}");
+        } else {
+            tracing::error!("{text}");
+        }
+    }
     if stuck {
         if claim.bounded && dred_hw_on() && host.is_some_and(Host::remove_device) {
             reason = Some(REMOVED_HERE.into());

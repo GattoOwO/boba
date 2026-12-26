@@ -389,10 +389,14 @@ enum Rest {
     Own(u32),
 }
 
-struct Upload {
-    buffer: ID3D12Resource,
+/// Grace period before an inactive geometry upload arena is released under RAM pressure.
+const UPLOAD_IDLE_MS: u64 = 5_000;
+
+struct Upload<R = ID3D12Resource> {
+    buffer: R,
     data: *mut u8,
     used: u64,
+    idle_since: Option<u64>,
 }
 
 #[derive(Default)]
@@ -690,6 +694,7 @@ impl State {
             made
         };
         let a = self.upload.as_mut().ok_or(Want::Upload)?;
+        a.idle_since = None;
         let at = a.used;
         a.used += len16;
         // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
@@ -726,17 +731,25 @@ fn make_upload(want: Want) -> Option<Made> {
         Want::Upload => {
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
             crate::host::name(&buffer, || "the pieces' upload memory".into());
-            Made::Upload(Upload { buffer, data, used: 0 })
+            Made::Upload(Upload { buffer, data, used: 0, idle_since: None })
         }
     })
 }
 
-/// Releases the cached geometry upload arena under RAM pressure off-lock.
-/// In-flight cuts hold their own `ID3D12Resource` clone until retired.
+fn take_idle_upload<R>(slot: &mut Option<Upload<R>>, now: u64) -> Option<Upload<R>> {
+    let stale = slot
+        .as_mut()
+        .is_some_and(|u| now.saturating_sub(*u.idle_since.get_or_insert(now)) >= UPLOAD_IDLE_MS);
+    if stale { slot.take() } else { None }
+}
+
+/// Releases an idle geometry upload arena under RAM pressure off-lock.
+/// Active cuts keep the arena warm; in-flight cuts hold their own `ID3D12Resource` clone until retired.
 pub(crate) fn trim_uploads() {
+    let now = crate::host::now_ms();
     let upload = {
         let Ok(mut guard) = STATE.try_lock() else { return };
-        guard.as_mut().and_then(|s| s.upload.take())
+        guard.as_mut().and_then(|s| take_idle_upload(&mut s.upload, now))
     };
     if let Some(u) = upload {
         crate::host::release_later(vec![u.buffer], UPLOAD);
@@ -2013,6 +2026,23 @@ mod tests {
         }
         assert_eq!(s.resting.len(), 2048);
         assert!(s.take_for_release(0, 3 * REACH).is_empty());
+    }
+
+    #[test]
+    fn pressure_trim_keeps_active_upload_arena_until_idle_timeout() {
+        let mut slot = Some(Upload {
+            buffer: 7u32,
+            data: std::ptr::null_mut(),
+            used: UPLOAD / 2,
+            idle_since: None,
+        });
+        assert!(take_idle_upload(&mut slot, 100).is_none());
+        assert!(take_idle_upload(&mut slot, 100 + UPLOAD_IDLE_MS - 1).is_none());
+        // A cut resets idle grace so active arenas do not thrash under pressure.
+        slot.as_mut().unwrap().idle_since = None;
+        assert!(take_idle_upload(&mut slot, 100 + UPLOAD_IDLE_MS).is_none());
+        assert!(take_idle_upload(&mut slot, 200 + 2 * UPLOAD_IDLE_MS).is_some());
+        assert!(slot.is_none());
     }
 }
 
