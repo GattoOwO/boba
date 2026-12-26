@@ -761,7 +761,7 @@ pub(crate) struct Place {
 
 impl Place {
     pub(crate) fn of(list: &HostList) -> Self {
-        Self { list: list.id(), called: crate::list::translating() }
+        Self { list: list.id(), called: crate::list::translating().or_else(|| Some(list.ensure_called())) }
     }
 
     fn called(&self) -> u64 {
@@ -1656,6 +1656,24 @@ mod tests {
         drop(late);
         assert!(frames().sent.is_empty() && frames().unsent.is_empty());
         evaluate.close();
+    }
+
+    #[test]
+    fn direct_list_places_order_strictly_by_submission_stamp() {
+        let earlier = Place { list: 1, called: Some(Arc::new(AtomicU64::new(0))) };
+        let evaluate = Place { list: 2, called: Some(Arc::new(AtomicU64::new(0))) };
+        let later = Place { list: 3, called: Some(Arc::new(AtomicU64::new(0))) };
+        // Before submission stamps arrive, other direct lists are not yet ordered ahead.
+        assert_eq!(earlier.ahead_of(&evaluate), None);
+        assert_eq!(later.ahead_of(&evaluate), None);
+        // As `finalize_direct_submitted` walks lists in submission order:
+        earlier.called.as_ref().unwrap().store(10, std::sync::atomic::Ordering::Release);
+        evaluate.called.as_ref().unwrap().store(11, std::sync::atomic::Ordering::Release);
+        assert_eq!(earlier.ahead_of(&evaluate), Some(10));
+        assert_eq!(later.ahead_of(&evaluate), None);
+        // Once later is stamped after evaluate, it is still behind evaluate.
+        later.called.as_ref().unwrap().store(12, std::sync::atomic::Ordering::Release);
+        assert_eq!(later.ahead_of(&evaluate), None);
     }
 
     #[test]

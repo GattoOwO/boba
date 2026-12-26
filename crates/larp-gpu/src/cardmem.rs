@@ -488,7 +488,10 @@ impl CardPressure {
     fn floor(self) -> u32 {
         match self {
             Self::Unknown | Self::Clear => 0,
-            Self::FgReserve | Self::Margin => CARD_OVER,
+            // Reserve FG burst headroom gently (far bands only: [1, 1, 0, 0])
+            // so 8 GB GPUs keep mid & near textures sharp while well below budget.
+            Self::FgReserve => 1,
+            Self::Margin => CARD_OVER,
             Self::Sustained => EMERGENCY,
             Self::OverBudget => MOST_PRESSURE,
         }
@@ -1660,15 +1663,16 @@ mod tests {
         let mut look = Look::default();
         let mut p = Pressure::default();
         let card = |used| Figures { budget, system: budget, used };
-        assert_eq!(run_fg(&mut look, &mut p, card(target + 1), 0, 900), [1, 2]);
+        assert_eq!(run_fg(&mut look, &mut p, card(target + 1), 0, 900), [1]);
         for used in [10_326 << 20, base, target + 1] {
             assert!(run_fg(&mut look, &mut p, card(used), 0, 900).is_empty());
             assert_eq!(look.pressure(), CardPressure::FgReserve);
             assert_eq!(look.over_since, Some(1));
             assert_eq!(adaptive_drop(p.level, 3), 0);
+            assert_eq!(adaptive_drop(p.level, 2), 0);
         }
         // Recover far mips only once the full reserve is free.
-        assert_eq!(run_fg(&mut look, &mut p, card(target), 0, LOWER_FRAMES * 2), [1, 0]);
+        assert_eq!(run_fg(&mut look, &mut p, card(target), 0, LOWER_FRAMES * 2), [0]);
     }
 
     #[test]
@@ -1678,9 +1682,10 @@ mod tests {
             let mut p = Pressure::default();
             let base = Figures { budget, system: budget, used: target_for(budget, 0) };
             let margin = Figures { used: base.used + 1, ..base };
-            assert_eq!(run_fg(&mut look, &mut p, base, 0, 900), [1, 2]);
-            for _ in 0..2 {
-                assert!(run_fg(&mut look, &mut p, margin, 0, SUSTAINED_FRAMES as u32 - 1).is_empty());
+            assert_eq!(run_fg(&mut look, &mut p, base, 0, 900), [1]);
+            for i in 0..2 {
+                let raised = run_fg(&mut look, &mut p, margin, 0, SUSTAINED_FRAMES as u32 - 1);
+                assert_eq!(raised, if i == 0 { vec![2] } else { vec![] });
                 assert_eq!(look.pressure(), CardPressure::Margin);
                 assert!(run_fg(&mut look, &mut p, base, 0, 1).is_empty());
             }
@@ -1689,6 +1694,7 @@ mod tests {
             assert_eq!(look.pressure(), CardPressure::Sustained);
             assert_eq!(run_fg(&mut look, &mut p, margin, 0, 1), [3]);
             assert_eq!(run_fg(&mut look, &mut p, base, 0, LOWER_FRAMES), [2]);
+            assert_eq!(run_fg(&mut look, &mut p, base, 0, LOWER_FRAMES), [1]);
         }
     }
 
@@ -1701,10 +1707,10 @@ mod tests {
             for (hot, refused) in [(spike, 0), (base, 1)] {
                 let mut look = Look::default();
                 let mut p = Pressure::default();
-                assert_eq!(run_fg(&mut look, &mut p, base, 0, 900), [1, 2]);
-                assert_eq!(run_fg(&mut look, &mut p, hot, refused, RAISE_FRAMES * 2), [3, 4]);
+                assert_eq!(run_fg(&mut look, &mut p, base, 0, 900), [1]);
+                assert_eq!(run_fg(&mut look, &mut p, hot, refused, RAISE_FRAMES * 3), [2, 3, 4]);
                 assert!(run_fg(&mut look, &mut p, margin, 0, 900).is_empty());
-                for level in [3, 2] {
+                for level in [3, 2, 1] {
                     assert!(run_fg(&mut look, &mut p, base, 0, LOWER_FRAMES - 1).is_empty());
                     assert!(run_fg(&mut look, &mut p, base, 1, 1).is_empty());
                     assert!(run_fg(&mut look, &mut p, base, 0, LOWER_FRAMES - 1).is_empty());
@@ -1712,6 +1718,7 @@ mod tests {
                 }
                 assert!(run_fg(&mut look, &mut p, base, 0, 900).is_empty());
                 assert_eq!(adaptive_drop(p.level, 3), 0);
+                assert_eq!(adaptive_drop(p.level, 2), 0);
             }
         }
     }

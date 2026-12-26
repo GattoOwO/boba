@@ -9759,6 +9759,8 @@ struct Deferred {
     ends_at_write: bool,
     /// Work owed once the submission's fence value is known ([`HostList::after_signal`]).
     after_signal: Vec<AfterSignal>,
+    /// Monotonic submission-order slot for direct-list raw-reflection ordering (`crate::rrraw`).
+    called: Option<crate::list::Called>,
 }
 
 /// Batched handle for deferring multiple buffer refreshes / owned holds under one
@@ -9906,7 +9908,9 @@ impl Deferred {
             fed_reads,
             ends_at_write,
             after_signal,
+            called,
         } = self;
+        *called = None;
         after_signal.clear();
         copies.reuse();
         gpu_writes.reuse();
@@ -20762,6 +20766,36 @@ impl HostList {
     /// The list's number since its last reset ([`HostList::id`]).
     pub(crate) fn id(&self) -> u64 {
         self.id.load(Ordering::Relaxed)
+    }
+
+    /// Returns (allocating on demand) the submission-order slot used by
+    /// direct-list `raw_reflections` surface/camera ordering.
+    pub(crate) fn ensure_called(&self) -> crate::list::Called {
+        self.deferred()
+            .called
+            .get_or_insert_with(|| std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)))
+            .clone()
+    }
+
+    /// Returns the submission-order slot if any raw-reflection capture or
+    /// deferred evaluate requested one on this host list.
+    pub(crate) fn existing_called(&self) -> Option<crate::list::Called> {
+        self.deferred().called.clone()
+    }
+
+    /// Clones this host list's recorded barrier layout entries onto `target` so
+    /// split direct-list parts (`defer_rr_evaluate`) observe exact layouts in
+    /// `layout_of_now`.
+    pub(crate) fn clone_entries_to(&self, target: &HostList) {
+        if !self.has_dirty(DIRTY_ENTRIES) {
+            return;
+        }
+        let cloned = self.record.session().entries(|entries| entries.clone());
+        if cloned.is_empty() {
+            return;
+        }
+        target.record.session().entries(|dst| dst.extend(cloned));
+        target.mark_dirty(DIRTY_ENTRIES);
     }
 
     /// What `crate::barriers` keeps of the list's draws and barrier calls.

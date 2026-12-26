@@ -1097,6 +1097,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             placed = Some(held);
             &made[..]
         } else {
+            crate::list::finalize_direct_submitted(lists);
             lists
         };
         larp_tracy::title_thread_name("title: submits");

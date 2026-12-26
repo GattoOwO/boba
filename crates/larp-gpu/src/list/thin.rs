@@ -415,9 +415,18 @@ unsafe fn com_release(ptr: This) {
 
 fn release_refs(refs: impl IntoIterator<Item = usize>) {
     for ptr in refs {
-        // SAFETY: every entry came from `Front::retain`, which called `com_add_ref`.
+        // SAFETY: every entry came from `Front::retain` or `retain_raw`, which called `com_add_ref`.
         unsafe { com_release(ptr as This) };
     }
+}
+
+pub(super) fn retain_raw(ptr: This) {
+    // SAFETY: caller passes a live COM pointer or null.
+    unsafe { com_add_ref(ptr) };
+}
+
+pub(super) fn release_raw(refs: Vec<usize>) {
+    release_refs(refs);
 }
 
 static EMPTY_LISTS_ELIDED: AtomicU64 = AtomicU64::new(0);
@@ -2502,10 +2511,14 @@ pub(crate) fn translating() -> Option<Called> {
     TRANSLATING.with_borrow(Clone::clone)
 }
 
+pub(super) fn stamp_called(called: &Called) {
+    let _ = called.compare_exchange(0, CALLS.fetch_add(1, AcqRel) + 1, AcqRel, Acquire);
+}
+
 fn call(recording: &Recording) {
     if let Some(called) = &recording.called {
         // (One that is handed over twice has run by its first time.)
-        let _ = called.compare_exchange(0, CALLS.fetch_add(1, AcqRel) + 1, AcqRel, Acquire);
+        stamp_called(called);
     }
 }
 
@@ -9787,7 +9800,7 @@ mod upload_tests {
         let list = back.recorded.get_mut().unwrap();
         let part = lease_tests::stub();
         let weak = Arc::downgrade(&part);
-        list.earlier.push(Part { waits: Vec::new(), host: part });
+        list.earlier.push(Part { waits: Vec::new(), host: part, deferred_rr: None });
         list.uploads.push(vec![42]);
         list.gate.push(ValueWait { address: 0, comparison: 8, reference: 0, mask: None });
         let mut back = drop_and_reclaim_back(back);

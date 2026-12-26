@@ -2410,7 +2410,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let ctx = unsafe { &*shared };
     let title_list = read::<usize>(desc, 0x10) as This;
     let epoch = note_call(desc);
-    if beer_in_order(ctx) && crate::list::is_front(title_list) {
+    if beer_in_order(ctx) {
         // SAFETY: the title's own share lives through this call; this is one more.
         let owned = unsafe {
             Arc::increment_strong_count(shared);

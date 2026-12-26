@@ -185,11 +185,26 @@ fn discard_ray_distances(this: This) {
     ids.into_iter().for_each(crate::rr::hit::discard_recording);
 }
 
-/// One part of a title list cut at its waits: the waits the queue stands
-/// at, then the host list that runs once they are met.
+/// Deferred DLSS/Ray Reconstruction evaluate spliced into a direct host list
+/// (`LARP_DEFER_LISTS=0`) so it records at submission time behind the frame's
+/// reflection traces and surface guides.
+struct DeferredRr {
+    refs: Vec<usize>,
+    run: Option<Box<dyn FnOnce(This) + Send>>,
+}
+
+impl Drop for DeferredRr {
+    fn drop(&mut self) {
+        thin::release_raw(std::mem::take(&mut self.refs));
+    }
+}
+
+/// One part of a title list cut at its waits or deferred RR evaluate: the
+/// waits the queue stands at, then the host list that runs once they are met.
 struct Part {
     waits: Vec<ValueWait>,
     host: Arc<HostLease>,
+    deferred_rr: Option<DeferredRr>,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -712,7 +727,7 @@ fn cut(this: This, wait: ValueWait) {
     }
     if let Some(done) = list.host.replace(HostLease::new(fresh)) {
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
-        list.earlier.push(Part { waits, host: done });
+        list.earlier.push(Part { waits, host: done, deferred_rr: None });
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
@@ -816,7 +831,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     }
     if let Some(done) = list.host.replace(HostLease::new(fresh)) {
         let waits = std::mem::take(&mut list.gate);
-        list.earlier.push(Part { waits, host: done });
+        list.earlier.push(Part { waits, host: done, deferred_rr: None });
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
@@ -3592,7 +3607,133 @@ pub use thin::{
     update_dstorage_pressure,
 };
 pub use thin::dstorage_backlog;
-pub(crate) use thin::{Called, DetileQueued, WorkerSlot, defer_rr_evaluate, inline_compile, is_front, pack_owner, rr_early, translating, unpack_owner};
+pub(crate) use thin::{Called, DetileQueued, WorkerSlot, inline_compile, pack_owner, rr_early, translating, unpack_owner};
+
+/// Defers a DLSS/Ray Reconstruction evaluate until submission time so it runs
+/// behind the frame's reflection traces and glass/water surface guides.
+/// Works on both thin (`LARP_DEFER_LISTS=1`) and direct (`LARP_DEFER_LISTS=0`)
+/// command lists.
+pub(crate) fn defer_rr_evaluate(
+    this: This,
+    resources: &[This],
+    run: impl FnOnce(This) + Send + 'static,
+) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    if thin::is_front(this) {
+        return thin::defer_rr_evaluate(this, resources, run);
+    }
+    // SAFETY: the title passes one of our direct lists; one thread records it
+    // exclusively until Close().
+    let list = unsafe { recording(this) };
+    if list.closed || list.compute || list.earlier.iter().any(|p| p.deferred_rr.is_some()) {
+        return false;
+    }
+    let Some(current) = list.host.as_ref() else {
+        return false;
+    };
+    let Some(eval_host) = fresh_list(false) else {
+        return false;
+    };
+    let Some(tail_host) = fresh_list(false) else {
+        return false;
+    };
+    list.state.settle_before_close(current);
+    let open = crate::query::hand_over(current);
+    current.clone_entries_to(&eval_host);
+    current.clone_entries_to(&tail_host);
+    current.close();
+    let mut refs = Vec::with_capacity(resources.len());
+    for &ptr in resources {
+        if !ptr.is_null() && !refs.contains(&(ptr as usize)) {
+            thin::retain_raw(ptr);
+            refs.push(ptr as usize);
+        }
+    }
+    if let Some(done) = list.host.replace(HostLease::new(tail_host)) {
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done, deferred_rr: None });
+        list.earlier.push(Part {
+            waits: Vec::new(),
+            host: HostLease::new(eval_host),
+            deferred_rr: Some(DeferredRr { refs, run: Some(Box::new(run)) }),
+        });
+    }
+    if let Some(host) = list.host.as_ref() {
+        list.state.replay(host);
+        if !open.is_empty() {
+            host.note_gpu_work();
+        }
+        crate::query::take_over(host, open);
+    }
+    true
+}
+
+/// Stamps submission order on direct command lists (`LARP_DEFER_LISTS=0`) and
+/// executes any deferred raw-reflection Ray Reconstruction evaluates in exact
+/// submission order before the batch is detached or sent to the host queue.
+pub(crate) fn finalize_direct_submitted(lists: &[This]) {
+    if !crate::rrraw::state::boot_surfaces() {
+        return;
+    }
+    for &this in lists {
+        if this.is_null() || thin::is_front(this) {
+            continue;
+        }
+        let earlier_len = locked_recording(this).earlier.len();
+        for idx in 0..earlier_len {
+            let pending = {
+                let mut list = locked_recording(this);
+                let Some(part) = list.earlier.get_mut(idx) else {
+                    break;
+                };
+                if let Some(deferred) = part.deferred_rr.take() {
+                    let called = part.host.ensure_called();
+                    thin::stamp_called(&called);
+                    let eval_lease = part.host.clone();
+                    let saved_host = list.host.replace(eval_lease);
+                    let saved_state = std::mem::replace(&mut list.state, spare_state());
+                    let saved_closed = std::mem::replace(&mut list.closed, false);
+                    let saved_pristine = std::mem::replace(&mut list.pristine, false);
+                    Some((deferred, saved_host, saved_state, saved_closed, saved_pristine))
+                } else {
+                    if let Some(called) = part.host.existing_called() {
+                        thin::stamp_called(&called);
+                    }
+                    None
+                }
+            };
+            if let Some((mut deferred, saved_host, saved_state, saved_closed, saved_pristine)) = pending {
+                if let Some(run) = deferred.run.take() {
+                    run(this);
+                }
+                let mut eval_state = {
+                    let mut list = locked_recording(this);
+                    if let Some(eval) = list.host.clone() {
+                        list.state.settle_before_close(&eval);
+                        eval.close();
+                    }
+                    let used_state = std::mem::replace(&mut list.state, saved_state);
+                    list.host = saved_host;
+                    list.closed = saved_closed;
+                    list.pristine = saved_pristine;
+                    used_state
+                };
+                eval_state.clear();
+                keep_spare_state(eval_state);
+                drop(deferred);
+            }
+        }
+        let tail_called = locked_recording(this)
+            .host
+            .as_ref()
+            .and_then(|h| h.existing_called());
+        if let Some(called) = tail_called {
+            thin::stamp_called(&called);
+        }
+    }
+}
 
 /// Configured Windows priority of the list translators, without starting them.
 pub fn translator_priority() -> i32 {
@@ -3901,7 +4042,7 @@ mod lease_tests {
         list.taken = false;
         // Cut at a wait for a memory value, or ended at a bottom-of-pipe
         // write a queue waits for: a host list before this one.
-        list.earlier.push(Part { waits: Vec::new(), host: stub() });
+        list.earlier.push(Part { waits: Vec::new(), host: stub(), deferred_rr: None });
         assert!(!list.whole());
         list.earlier.clear();
         // A wait the queue stands at before it.
@@ -4033,7 +4174,7 @@ mod lease_tests {
         let list = back.recorded.get_mut().unwrap();
         let part = stub();
         let weak = Arc::downgrade(&part);
-        list.earlier.push(Part { waits: Vec::new(), host: part });
+        list.earlier.push(Part { waits: Vec::new(), host: part, deferred_rr: None });
         list.uploads.push(vec![1]);
         list.gate.push(ValueWait { address: 0, comparison: 8, reference: 0, mask: None });
         release_back((&raw const *back).cast());
@@ -4050,7 +4191,7 @@ mod lease_tests {
         // poison the recording mutex as the assertion unwinds.
         let flight = detached(stub());
         mark_sent(std::slice::from_ref(&flight), &[0]);
-        let part = Part { waits: Vec::new(), host: flight.host };
+        let part = Part { waits: Vec::new(), host: flight.host, deferred_rr: None };
         back.recorded.get_mut().unwrap().earlier.push(part);
         let this = (&raw const *back).cast();
         assert!(std::panic::catch_unwind(|| release_back(this)).is_err());
@@ -4090,7 +4231,7 @@ mod lease_tests {
         let list = back.recorded.get_mut().unwrap();
         let (part, last) = (stub(), stub());
         let leases = [Arc::downgrade(&part), Arc::downgrade(&last)];
-        list.earlier.push(Part { waits: Vec::new(), host: part });
+        list.earlier.push(Part { waits: Vec::new(), host: part, deferred_rr: None });
         list.host = Some(last);
         let addr = (&raw const *back) as usize;
         let borrowed = host_lists_of(addr as This);
