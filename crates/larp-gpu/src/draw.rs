@@ -10591,11 +10591,44 @@ impl State {
     }
 
     /// Every texture view the programs of `p` have bound, for the raw reflection passes.
-    fn raw_title_views<'a>(&'a self, compute: bool, p: &'a HostPipeline) -> impl Iterator<Item = View> + 'a {
+    fn raw_title_views<'a>(&'a self, list: u64, compute: bool, p: &'a HostPipeline) -> impl Iterator<Item = View> + 'a {
         p.stages.iter()
             .flat_map(|stage| &stage.translated().used)
             .filter(|used| used.root == RootType::Table && matches!(used.kind, ResourceType::Srv | ResourceType::Uav))
-            .filter_map(move |used| self.raw_title_view(compute, usize::from(used.slot), u64::from(used.table_offset_dwords)))
+            .filter_map(move |used| {
+                self.raw_title_view_as_bound(list, compute, usize::from(used.slot), u64::from(used.table_offset_dwords))
+            })
+    }
+
+    /// The built transient/persistent table bound at `slot` for `list`, if still matching.
+    fn bound_table(&self, list: u64, compute: bool, slot: usize) -> Option<&Built> {
+        let &Root::Table(handle) = self.roots_ref(compute).get(slot)? else { return None };
+        let table = self.table_slots[usize::from(compute)].get(slot)?;
+        if handle == 0 || table.table != handle {
+            return None;
+        }
+        let built = match table.described {
+            Described::Transient(_) => table.built.as_ref(),
+            Described::Persistent(idx) => self.persistent.get(&idx)?,
+            Described::None => return None,
+        };
+        (built.made && built.list == list).then_some(built)
+    }
+
+    /// Reads the view from the snapshot bound to this dispatch (`Built::records`)
+    /// when available, falling back to the live descriptor table for persistent or
+    /// un-snapshotted tables (ported from `larp-more-better` PR #855, `ntsthay`, GPL-3.0).
+    fn raw_title_view_as_bound(&self, list: u64, compute: bool, slot: usize, dwords: u64) -> Option<View> {
+        const DWORDS: u64 = 8;
+        let view = dwords
+            .is_multiple_of(DWORDS)
+            .then_some(dwords / DWORDS)
+            .and_then(|entry| usize::try_from(entry).ok())
+            .and_then(|entry| self.bound_table(list, compute, slot)?.view(entry));
+        match view {
+            Some(view) => Some(crate::descriptor::host::placed_texture(&view).unwrap_or(view)),
+            None => self.raw_title_view(compute, slot, dwords),
+        }
     }
 
     /// The view the title has at a table's entry, for the raw reflection passes.
@@ -10640,8 +10673,13 @@ impl State {
         if crate::rrraw::state::program_bit(program) != 0 {
             p.raw_executed(list, program, token, boot, self.host_pipeline);
         }
-        let foreign = crate::rrraw::behind_program(self.raw_title_views(true, p), || {
-            crate::rrraw::dispatched(list, program, &|slot, dwords| self.raw_title_view(true, slot, dwords), boot)
+        let foreign = crate::rrraw::behind_program(self.raw_title_views(list.id(), true, p), || {
+            crate::rrraw::dispatched(
+                list,
+                program,
+                &|slot, dwords| self.raw_title_view_as_bound(list.id(), true, slot, dwords),
+                boot,
+            )
         });
         if foreign {
             self.after_foreign(list);
@@ -10653,8 +10691,10 @@ impl State {
         let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else { return };
         if crate::rrraw::trace_stages(p.raw_programs()) {
             let viewport = self.viewports.first().map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height]);
-            crate::rrraw::behind_program(self.raw_title_views(false, p), || {
-                crate::rrraw::trace_drawn(list, viewport, &|slot, dwords| self.raw_title_view(false, slot, dwords));
+            crate::rrraw::behind_program(self.raw_title_views(list.id(), false, p), || {
+                crate::rrraw::trace_drawn(list, viewport, &|slot, dwords| {
+                    self.raw_title_view_as_bound(list.id(), false, slot, dwords)
+                });
             });
         }
     }
@@ -16860,6 +16900,17 @@ impl Built {
         if shift != 0 && shift < 16 {
             self.shifted.push((k, shift >> 2));
         }
+    }
+
+    /// Decodes the captured transient record for table slot `entry`, if present
+    /// (ported from `larp-more-better` PR #855, `ntsthay` / `LaciaMemeFrame`, GPL-3.0).
+    fn view(&self, entry: usize) -> Option<View> {
+        let at = usize::from(*self.at.get(entry)?).checked_sub(1)?;
+        let words = *self.records.get(at)?;
+        if words == [0; 4] {
+            return None;
+        }
+        decoded_view(crate::descriptor::record_from_words(words))
     }
 
     /// Records non-heap table slots whose host view has a non-zero raw-buffer
@@ -23352,7 +23403,60 @@ mod promoted_stage_cache_tests {
         assert!(state.srv_gpu_cache.is_empty());
         assert!(state.fed_srv_pad_cache.is_empty());
         assert!(state.srv_pad_gpu_cache.is_empty());
-        assert!(state.fed_pad_gpu_cache.is_empty());
+        assert_eq!(state.fed_pad_gpu_cache.is_empty(), true);
         assert_eq!(state.fed_held, (0, 0));
+    }
+
+    #[test]
+    fn raw_view_as_bound_prefers_bound_snapshot_over_overwritten_table() {
+        const LIST: u64 = 7;
+        const ENTRY: usize = 5;
+        const DWORDS: u64 = 8 * ENTRY as u64;
+
+        #[repr(align(32))]
+        struct Slots([[u32; 8]; 8]);
+
+        let addr = |v: Option<View>| match v? {
+            View::Constant(address, _) => Some(address),
+            _ => None,
+        };
+
+        let mut slots = Box::new(Slots([[0; 8]; 8]));
+        let table = (&raw mut slots.0) as u64;
+        let handle = table + 32 * ENTRY as u64;
+        let mut heap = crate::descriptor::test_view_heap();
+        heap.start = table;
+        let write = |address: u32| {
+            crate::descriptor::create_cbv(std::ptr::null_mut(), &[address, 0, 256, 0], handle);
+        };
+        write(0x1000);
+        let words = crate::descriptor::record_words(handle);
+        let built = Box::new(Built {
+            made: true,
+            list: LIST,
+            at: vec![0, 0, 0, 0, 0, 1],
+            records: vec![words],
+            ..Default::default()
+        });
+        let mut state = State::default();
+        state.heaps[0] = (&*heap as *const crate::descriptor::Heap) as usize;
+        state.compute.push(Root::Table(table));
+        state.table_slots[1].push(SlotTable {
+            table,
+            described: Described::Transient(0),
+            built,
+            used: true,
+        });
+
+        // Clear live descriptor slot: bound snapshot still answers for `LIST`.
+        slots.0[ENTRY] = [0; 8];
+        assert_eq!(addr(state.raw_title_view(true, 0, DWORDS)), None);
+        assert_eq!(addr(state.raw_title_view_as_bound(LIST, true, 0, DWORDS)), Some(0x1000));
+
+        // Overwrite live slot: `LIST` keeps its bound snapshot, another list falls back to live.
+        write(0x2000);
+        assert_eq!(addr(state.raw_title_view_as_bound(LIST, true, 0, DWORDS)), Some(0x1000));
+        assert_eq!(addr(state.raw_title_view_as_bound(LIST + 1, true, 0, DWORDS)), Some(0x2000));
+        assert_eq!(addr(state.raw_title_view_as_bound(LIST, true, 0, DWORDS + 1)), None);
     }
 }

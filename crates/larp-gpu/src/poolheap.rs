@@ -145,6 +145,8 @@ struct Layout {
     /// Object-view keys (index AND generation), never host pointers or COM
     /// references. The layout and its heaps can still drop immediately.
     released: HashSet<u64>,
+    /// The last host submission started when a member of this layout was released.
+    let_go: u64,
 }
 
 impl Drop for Layout {
@@ -160,11 +162,44 @@ impl Drop for Layout {
     }
 }
 
+/// Frames a replaced layout's heaps stay eligible for reuse by the next
+/// layout (ported from `larp-more-better` PR #854, `relaymlg`, GPL-3.0).
+const REUSABLE_KEEP_FRAMES: u64 = 16;
+const REUSABLE_MAX: usize = 4;
+
+/// Heaps from a replaced layout held briefly so the next settings-change
+/// layout can take them directly instead of allocating a second 400–950 MB
+/// heap beside the still-live one on 8 GB cards.
+struct Reusable {
+    id: u64,
+    placement: u64,
+    heaps: Vec<ID3D12Heap>,
+    /// Title members `(object, address)` from this layout not yet released.
+    /// Empty means every title object in these heaps has been let go.
+    live_members: HashSet<(usize, usize)>,
+    /// Last submission started when a member of this layout was released.
+    let_go: u64,
+    retired_at: u64,
+}
+
+impl Drop for Reusable {
+    fn drop(&mut self) {
+        if !self.heaps.is_empty() && let Some(host) = crate::host::host() {
+            for heap in &self.heaps {
+                crate::residency::heap_priority(&host.device, heap, false);
+            }
+        }
+        crate::hostmem::alias_layout_gone(self.id, &self.heaps);
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// By address.
     members: BTreeMap<usize, Member>,
     layouts: Vec<Layout>,
+    /// Heaps from recently replaced layouts eligible for reuse on the next layout.
+    reusable: Vec<Reusable>,
     /// Displaced objects still awaiting Drop. No heap, view or resource holds.
     late: HashMap<(usize, usize), u64>,
     /// Reservations (with their placement) no heap could be made for: not
@@ -214,10 +249,21 @@ impl State {
 
     fn remove_member(&mut self, object: usize, address: usize) -> Option<u64> {
         if let Some(id) = self.late.remove(&(object, address)) {
+            if let Some(reusable) = self.reusable.iter_mut().find(|r| r.id == id) {
+                reusable.live_members.remove(&(object, address));
+                reusable.let_go = crate::host::started();
+            }
             return Some(id);
         }
         self.members.get(&address).filter(|m| m.object == object)?;
-        self.members.remove(&address)?.layout
+        let id = self.members.remove(&address)?.layout;
+        if let Some(id) = id
+            && let Some(layout) = self.layouts.iter_mut().find(|l| l.id == id)
+        {
+            layout.places.remove(&address);
+            layout.let_go = crate::host::started();
+        }
+        id
     }
 
     fn release_views(&mut self, id: u64, keys: Vec<u64>, frame: u64) {
@@ -226,6 +272,20 @@ impl State {
         } else {
             // Eviction can race the unlocked view lookup, even after a drain.
             self.reset.enqueue(keys, frame);
+        }
+    }
+
+    fn prune_reusable(&mut self, frame: u64, dropped: &mut Vec<Reusable>) {
+        let mut i = 0;
+        while i < self.reusable.len() {
+            if frame >= self.reusable[i].retired_at.saturating_add(REUSABLE_KEEP_FRAMES) {
+                dropped.push(self.reusable.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        while self.reusable.len() > REUSABLE_MAX {
+            dropped.push(self.reusable.remove(0));
         }
     }
 
@@ -239,13 +299,30 @@ impl State {
                 continue;
             }
             let mut layout = self.layouts.swap_remove(i);
+            let mut live_members: HashSet<(usize, usize)> = self
+                .late
+                .iter()
+                .filter_map(|(&key, &id)| (id == layout.id).then_some(key))
+                .collect();
             for &address in layout.places.keys() {
                 if self.members.get(&address).is_some_and(|m| m.layout == Some(layout.id)) {
                     let old = self.members.remove(&address).unwrap();
                     if track {
+                        live_members.insert((old.object, address));
                         self.late.insert((old.object, address), layout.id);
                     }
                 }
+            }
+            if track && !layout.heaps.is_empty() {
+                let heaps = std::mem::take(&mut layout.heaps);
+                self.reusable.push(Reusable {
+                    id: layout.id,
+                    placement: layout.placement,
+                    heaps,
+                    live_members,
+                    let_go: layout.let_go,
+                    retired_at: frame,
+                });
             }
             self.reset.enqueue(layout.released.drain(), frame);
             retired.push(layout);
@@ -432,16 +509,20 @@ pub(crate) fn retry_views(keys: HashSet<u64>, cleared: u32) {
 /// regions, so only observed cuts and new placements can retire layouts.
 pub(crate) fn trim_layouts() {
     let mut retired = Vec::new();
+    let mut dropped_reusable = Vec::new();
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    if s.layouts.is_empty() && s.refused.is_empty() {
+    if s.layouts.is_empty() && s.refused.is_empty() && s.reusable.is_empty() {
         return;
     }
+    let frame = crate::frame::current();
     let (placement, ranges) = crate::regions::pool_snapshot();
-    s.prune(placement, &ranges, crate::frame::current(), let_go(), &mut retired);
+    s.prune(placement, &ranges, frame, let_go(), &mut retired);
+    s.prune_reusable(frame, &mut dropped_reusable);
     RESET_AFTER.store(s.reset.after, Release);
     drop(g);
     drop(retired);
+    drop(dropped_reusable);
 }
 
 // Since the start.
@@ -616,6 +697,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
     }
     // Declared before the guard so every early return releases heaps outside STATE.
     let mut retired = Vec::new();
+    let mut dropped_reusable = Vec::new();
     let mut g = state();
     let object = g.as_ref()?.members.get(&address)?.object;
     let s = loop {
@@ -637,20 +719,24 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
         if now != placement || !live.contains(&range) {
             return None;
         }
-        s.prune(placement, &live, crate::frame::current(), let_go(), &mut retired);
+        let frame = crate::frame::current();
+        s.prune(placement, &live, frame, let_go(), &mut retired);
+        s.prune_reusable(frame, &mut dropped_reusable);
         RESET_AFTER.store(s.reset.after, Release);
-        if !retired.is_empty() {
-            // Release the old heaps before budgeting a new layout. Recheck
-            // the reservation and owner after dropping and retaking STATE.
+        if !retired.is_empty() || !dropped_reusable.is_empty() {
+            // Release any retired layouts/expired reusable heaps outside STATE
+            // before budgeting a new layout. Recheck the reservation and owner
+            // after dropping and retaking STATE.
             drop(g);
             retired.clear();
+            dropped_reusable.clear();
             g = state();
             continue;
         }
         if s.refused.contains(&(range.0, range.1, placement)) {
             return None;
         }
-        let result = lay_out(&s.members, range, placement);
+        let result = lay_out(&s.members, &mut s.reusable, range, placement);
         if crate::regions::pool_at(address) != Some((placement, range)) {
             retired.extend(result);
             return None;
@@ -986,14 +1072,61 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
-fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
+/// Whether a heap of a replaced layout (`has`) serves where `asked` is wanted:
+/// same flags and type, alignment at least as strict, and no more than 20% larger.
+/// Ported from `larp-more-better` PR #854 (`relaymlg`, GPL-3.0).
+fn serves(has: &D3D12_HEAP_DESC, asked: &D3D12_HEAP_DESC) -> bool {
+    has.Flags == asked.Flags
+        && has.Properties.Type == asked.Properties.Type
+        && has.Alignment >= asked.Alignment
+        && has.SizeInBytes >= asked.SizeInBytes
+        && has.SizeInBytes - asked.SizeInBytes <= has.SizeInBytes / 5
+}
+
+/// Takes a heap matching `asked` from `reusable` once every title member of that
+/// replaced layout has been released and every GPU submission started by then has
+/// finished (`finished`). Preserves its existing `hostmem` tag and `HIGH` residency.
+fn take_heap(reusable: &mut Vec<Reusable>, asked: &D3D12_HEAP_DESC, finished: u64) -> Option<(ID3D12Heap, u64, u64, u64)> {
+    let (r, h, bytes) = reusable.iter().enumerate().find_map(|(r, layout)| {
+        if !layout.live_members.is_empty() || layout.let_go > finished {
+            return None;
+        }
+        let (h, bytes) = layout.heaps.iter().enumerate().find_map(|(h, heap)| {
+            // SAFETY: plain read-only query on a live COM heap.
+            let desc = unsafe { heap.GetDesc() };
+            serves(&desc, asked).then_some((h, desc.SizeInBytes))
+        })?;
+        Some((r, h, bytes))
+    })?;
+    let layout = &mut reusable[r];
+    let orig_id = layout.id;
+    let orig_placement = layout.placement;
+    let heap = layout.heaps.swap_remove(h);
+    tracing::info!(
+        placement = orig_placement,
+        mb = bytes >> 20,
+        asked_mb = asked.SizeInBytes >> 20,
+        "alias pool: the next layout takes a heap of the one the title replaced"
+    );
+    if layout.heaps.is_empty() {
+        reusable.remove(r);
+    }
+    Some((heap, orig_id, orig_placement, bytes))
+}
+
+fn lay_out(
+    members: &BTreeMap<usize, Member>,
+    reusable: &mut Vec<Reusable>,
+    range: (usize, usize),
+    placement: u64,
+) -> Result<Layout, Why> {
     by_policy(
         AliasPolicy::player(),
         crate::rrraw::state::isolating(),
         |formats| {
             members.range(range.0..range.1).any(|(_, m)| m.fits(placement, range.1) && formats.contains(&m.desc.Format.0))
         },
-        |policy| try_layout(members, range, placement, policy),
+        |policy| try_layout(members, reusable, range, placement, policy),
         || crate::rrraw::state::refuse_reads("too little video memory for their textures"),
     )
 }
@@ -1006,7 +1139,7 @@ fn by_policy<T>(
     player: &AliasPolicy,
     raw: bool,
     holds: impl Fn(&[i32]) -> bool,
-    lay: impl Fn(&AliasPolicy) -> Result<T, Why>,
+    mut lay: impl FnMut(&AliasPolicy) -> Result<T, Why>,
     end_raw: impl FnOnce(),
 ) -> Result<T, Why> {
     if raw {
@@ -1032,6 +1165,7 @@ fn by_policy<T>(
 
 fn try_layout(
     members: &BTreeMap<usize, Member>,
+    reusable: &mut Vec<Reusable>,
     range: (usize, usize),
     placement: u64,
     policy: &AliasPolicy,
@@ -1320,7 +1454,9 @@ fn try_layout(
         }
     }
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
+    let mut taken_back: Vec<(ID3D12Heap, u64, u64)> = Vec::new();
     let mut held = 0u64;
+    let finished = crate::host::finished();
     for (n, there) in placed.iter().enumerate() {
         let (size, alignment) = heap_dimensions(there.iter().map(|&(_, end, i)| {
             // The tiled layout has a sentinel for the highest mapped tile.
@@ -1332,10 +1468,29 @@ fn try_layout(
             Alignment: alignment,
             Flags: flags[n],
         };
+        if let Some((heap, orig_id, orig_placement, bytes)) = take_heap(reusable, &desc, finished) {
+            crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
+            held += bytes;
+            taken_back.push((heap.clone(), orig_id, orig_placement));
+            heaps.push(heap);
+            continue;
+        }
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
         let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
         let Some(heap) = made.as_ref().ok().and(heap) else {
+            // Return any heaps borrowed from `reusable` so they stay tracked cleanly.
+            let frame = crate::frame::current();
+            for (h, orig_id, orig_placement) in taken_back {
+                reusable.push(Reusable {
+                    id: orig_id,
+                    placement: orig_placement,
+                    heaps: vec![h],
+                    live_members: HashSet::new(),
+                    let_go: 0,
+                    retired_at: frame,
+                });
+            }
             tracing::warn!(
                 error = ?made.err(),
                 bytes = desc.SizeInBytes,
@@ -1356,6 +1511,7 @@ fn try_layout(
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
+    drop(taken_back);
     let own: u64 = ones.iter().map(|o| o.size).sum();
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
     LAST[0].store(ones.len() as u64, Relaxed);
@@ -1385,7 +1541,7 @@ fn try_layout(
         .collect();
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let id = NEXT_ID.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).expect("layout IDs exhausted");
-    Ok(Layout { id, range, placement, heaps, places, released: HashSet::new() })
+    Ok(Layout { id, range, placement, heaps, places, released: HashSet::new(), let_go: 0 })
 }
 
 /// The layout of a heap of tiles for members of `sizes` (bytes, alignment),
@@ -2087,7 +2243,7 @@ mod reset_tests {
         let place = Place { heap: 0, offset: 0, desc: buffer_desc(PAGE as u64), tiles: None };
         Layout {
             id, placement, range: (0, PAGE), heaps: Vec::new(),
-            places: HashMap::from([(0, place)]), released: HashSet::new(),
+            places: HashMap::from([(0, place)]), released: HashSet::new(), let_go: 0,
         }
     }
 
@@ -2317,6 +2473,51 @@ mod reset_tests {
             s.remove_member(3, 0);
             assert!(s.members.is_empty());
         }
+    }
+
+    #[test]
+    fn a_heap_serves_a_layout_a_little_smaller() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_FLAG_NONE,
+        };
+        let heap = |mb: u64| D3D12_HEAP_DESC {
+            SizeInBytes: mb << 20,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: PAGE as u64,
+            Flags: D3D12_HEAP_FLAG_NONE,
+        };
+        let has = heap(1000);
+        for (mb, expected) in [(1000, true), (999, true), (800, true), (799, false), (1001, false)] {
+            assert_eq!(serves(&has, &heap(mb)), expected, "{mb} MB");
+        }
+        assert!(!serves(&has, &D3D12_HEAP_DESC { Alignment: 4 << 20, ..heap(1000) }));
+        assert!(serves(&D3D12_HEAP_DESC { Alignment: 4 << 20, ..has }, &heap(1000)));
+        assert!(!serves(&has, &D3D12_HEAP_DESC { Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, ..heap(1000) }));
+    }
+
+    #[test]
+    fn reusable_tracks_live_members_until_every_late_object_is_removed() {
+        let mut s = State::default();
+        s.reusable.push(Reusable {
+            id: 7,
+            placement: 1,
+            heaps: Vec::new(),
+            live_members: HashSet::from([(10, 0), (11, PAGE)]),
+            let_go: 0,
+            retired_at: 5,
+        });
+        s.late.insert((10, 0), 7);
+        s.late.insert((11, PAGE), 7);
+        assert_eq!(s.remove_member(10, 0), Some(7));
+        assert_eq!(s.reusable[0].live_members.len(), 1);
+        assert_eq!(s.remove_member(11, PAGE), Some(7));
+        assert!(s.reusable[0].live_members.is_empty());
+        let mut dropped = Vec::new();
+        s.prune_reusable(5 + REUSABLE_KEEP_FRAMES - 1, &mut dropped);
+        assert!(dropped.is_empty());
+        s.prune_reusable(5 + REUSABLE_KEEP_FRAMES, &mut dropped);
+        assert_eq!(dropped.len(), 1);
+        assert!(s.reusable.is_empty());
     }
 }
 

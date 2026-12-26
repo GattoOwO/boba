@@ -59,6 +59,12 @@ pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize)
 /// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("larp.wndproc");
 
+/// Whether `hwnd` is a title window subclassed by [`hook`].
+pub(crate) fn is_title_window(hwnd: HWND) -> bool {
+    // SAFETY: read-only Win32 property lookup on an HWND.
+    !hwnd.is_null() && unsafe { !wm::GetPropW(hwnd, TITLE_PROC).is_null() }
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,

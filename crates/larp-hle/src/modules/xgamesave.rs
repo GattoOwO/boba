@@ -83,6 +83,11 @@ pub(super) fn flush_on_console_event() {
     }
 }
 
+/// Whether a save update is currently queued or writing to disk.
+pub(crate) fn save_pending() -> bool {
+    !SAVES.flush(std::time::Duration::ZERO)
+}
+
 /// Allow accepted commits a shared grace period across orderly exit paths.
 /// A stalled writer can leave a .new directory. The previous committed
 /// version stays readable until the atomic rename publishes its replacement.

@@ -23,6 +23,7 @@ mod rain;
 mod record_room;
 mod run;
 mod shader;
+mod smallpool;
 mod subrender;
 mod shader_manifest;
 mod title_opt;

@@ -2364,7 +2364,7 @@ pub fn wait_until_all_made() {
     if let Some(h) = crate::host::host() {
         crate::host::apply_background_mode(h);
     }
-    super::shed_dxil();
+    shed_dxil_and_arm();
     let held_ms = began.elapsed().as_millis() as u64;
     super::blobs::report_cache_reuse("render phases");
     tracing::info!(
@@ -2723,9 +2723,10 @@ fn progress(baseline: ProgressCounts) {
                         preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
                         "pipelines: startup queue drained, switching to steady workers"
                     );
-                    super::shed_dxil();
+                    shed_dxil_and_arm();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
+                    shed_late_dxil();
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
@@ -4292,6 +4293,84 @@ fn worker_makes(p: &Pending, asked: Instant, make: impl FnOnce(&Pending)) {
     finished();
 }
 
+/// Translated code made since the last shed that is worth another one
+/// (ported from `larp-more-better` PR #891 / #796, `davemathews12`, GPL-3.0).
+const SHED_AGAIN_BYTES: u64 = 64 << 20;
+/// The least time between two background late-DXIL sheds.
+const SHED_AGAIN_MS: u64 = 60_000;
+
+/// Tracks when translated DXIL compiled after warmup should be shed again
+/// without editing `pipeline.rs` (preserving `BOBA_PIPELINE_ABI_HASH`).
+struct ShedAgain {
+    /// Resident DXIL bytes after the last shed (`u64::MAX` before the first
+    /// shed or while a background shed is already running).
+    floor: AtomicU64,
+    ended_ms: AtomicU64,
+}
+
+static SHED_AGAIN: ShedAgain = ShedAgain::new();
+
+impl ShedAgain {
+    const fn new() -> Self {
+        Self { floor: AtomicU64::new(u64::MAX), ended_ms: AtomicU64::new(0) }
+    }
+
+    fn ended(&self, resident: u64, now_ms: u64) {
+        self.ended_ms.store(now_ms, Ordering::Relaxed);
+        self.floor.store(resident, Ordering::Release);
+    }
+
+    fn claim(&self, resident: u64, now_ms: u64) -> bool {
+        let floor = self.floor.load(Ordering::Acquire);
+        floor != u64::MAX
+            && resident.saturating_sub(floor) >= SHED_AGAIN_BYTES
+            && now_ms.saturating_sub(self.ended_ms.load(Ordering::Relaxed)) >= SHED_AGAIN_MS
+            && self.floor.compare_exchange(floor, u64::MAX, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    }
+}
+
+fn shed_dxil_and_arm() {
+    super::shed_dxil();
+    SHED_AGAIN.ended(super::kept()[3], crate::host::now_ms());
+}
+
+fn shed_late_dxil() {
+    let resident = super::kept()[3];
+    let now = crate::host::now_ms();
+    if !SHED_AGAIN.claim(resident, now) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("larp-shed-dxil".into()).spawn(move || {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
+        // SAFETY: priority hint on this background thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
+        shed_dxil_and_arm();
+    });
+    if let Err(error) = spawned {
+        SHED_AGAIN.ended(resident, now);
+        tracing::warn!(%error, "pipelines: could not start the late DXIL shed worker");
+    }
+}
+
+#[cfg(test)]
+mod late_shed_tests {
+    use super::*;
+
+    #[test]
+    fn late_dxil_shed_waits_for_first_shed_bytes_and_cooldown() {
+        let gate = ShedAgain::new();
+        assert!(!gate.claim(SHED_AGAIN_BYTES * 2, SHED_AGAIN_MS * 10), "no shed before warmup shed");
+        gate.ended(0, 1_000);
+        assert!(!gate.claim(SHED_AGAIN_BYTES - 1, 1_000 + SHED_AGAIN_MS), "below byte threshold");
+        assert!(!gate.claim(SHED_AGAIN_BYTES, 1_000 + SHED_AGAIN_MS - 1), "before cooldown");
+        assert!(gate.claim(SHED_AGAIN_BYTES, 1_000 + SHED_AGAIN_MS), "claims once ready");
+        assert!(!gate.claim(SHED_AGAIN_BYTES * 4, SHED_AGAIN_MS * 10), "blocks concurrent shed");
+        gate.ended(16 << 20, 2 * SHED_AGAIN_MS);
+        assert!(!gate.claim((16 << 20) + SHED_AGAIN_BYTES - 1, 3 * SHED_AGAIN_MS));
+        assert!(gate.claim((16 << 20) + SHED_AGAIN_BYTES, 3 * SHED_AGAIN_MS));
+    }
+}
+
 /// The workers' time since the start, in ns: waiting for a pipeline to
 /// make, and making them (of which the translations' and the host's are
 /// `TRANSLATION_NS` and the blobs' counts). Read by [`say_drained`].
@@ -4306,7 +4385,7 @@ fn say_drained() {
     use super::blobs::{LOADED, MADE};
     let peak = PEAK.swap(0, Ordering::Relaxed);
     if peak >= 10 {
-        super::shed_dxil();
+        shed_dxil_and_arm();
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),

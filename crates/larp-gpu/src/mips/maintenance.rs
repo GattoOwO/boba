@@ -250,18 +250,77 @@ fn users_all_shown(store: &Store, g: &Group) -> bool {
     }
 }
 
+/// The slots a background compaction pass reads under one hold of `MIPS`
+/// (ported from `larp-more-better` PR #890 / #792, `davemathews12`, GPL-3.0).
+const COMPACT_SCAN_SLOTS: usize = 1024;
+/// Pause between read-lock holds on the background worker so waiting writers
+/// (`with_mips`, `try_drain_sent`, `publish_ready`) can acquire the lock promptly.
+const COMPACT_SCAN_REST: std::time::Duration = std::time::Duration::from_millis(1);
+
+#[derive(Default)]
+struct Scan {
+    at: usize,
+    groups: HashMap<*const Hosted, Group>,
+    blocked: HashSet<*const Hosted>,
+}
+
+impl Scan {
+    /// Reads the next [`COMPACT_SCAN_SLOTS`] slots; returns whether more slots remain.
+    fn part(&mut self, m: &Mips, rank: impl Fn(u64) -> Option<usize>) -> bool {
+        let from = self.at.min(m.slots.len());
+        self.at = (from + COMPACT_SCAN_SLOTS).min(m.slots.len());
+        for (index, slot) in (from..).zip(&m.slots[from..self.at]) {
+            let Some(r) = slot.record.as_ref() else {
+                continue;
+            };
+            let Some((_, _, hosted)) = r.shown.as_ref() else {
+                continue;
+            };
+            let Some(at) = rank(hosted.heap()) else {
+                continue;
+            };
+            let key = Arc::as_ptr(hosted);
+            if !movable(r, hosted) {
+                self.blocked.insert(key);
+                continue;
+            }
+            let group = self.groups.entry(key).or_insert_with(|| Group {
+                rank: at,
+                hosted: hosted.clone(),
+                name: r.shown_name,
+                handles: Vec::new(),
+            });
+            if group.name != r.shown_name {
+                self.blocked.insert(key);
+            }
+            group.handles.push(Member {
+                handle: handle_of(index as u32, slot.generation),
+                next_change: r.next_change,
+                row_epoch: r.loaded.as_ref().map(|l| l.row_epoch),
+            });
+        }
+        self.at < m.slots.len()
+    }
+
+    fn found(self) -> Vec<Group> {
+        let Scan { groups, blocked, .. } = self;
+        groups.into_iter().filter(|(key, _)| !blocked.contains(key)).map(|(_, group)| group).collect()
+    }
+}
+
 fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Option<Vec<Group>> {
     let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
-    let mut guard = caller.acquire_read(lock)?;
-    let has_sparse_kept = guard.as_ref().is_some_and(|m| {
-        !m.store.kept.is_empty()
-            && m.store
-                .kept
-                .values()
-                .any(|name| m.store.by_name.get(name).is_some_and(|s| rank(s.hosted.heap()).is_some()))
-    });
+    let has_sparse_kept = {
+        let guard = caller.acquire_read(lock)?;
+        guard.as_ref().is_some_and(|m| {
+            !m.store.kept.is_empty()
+                && m.store
+                    .kept
+                    .values()
+                    .any(|name| m.store.by_name.get(name).is_some_and(|s| rank(s.hosted.heap()).is_some()))
+        })
+    };
     if has_sparse_kept {
-        drop(guard);
         let mut retired = Vec::new();
         let mut write = caller.acquire_write(lock)?;
         if let Some(m) = write.as_mut() {
@@ -277,47 +336,35 @@ fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Op
         }
         drop(write);
         drop(retired);
-        guard = caller.acquire_read(lock)?;
     }
-    let m = guard.as_ref()?;
-    let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
-    let mut blocked = HashSet::new();
-    for (index, slot) in m.slots.iter().enumerate() {
-        let Some(r) = slot.record.as_ref() else {
-            continue;
-        };
-        let Some((_, _, hosted)) = r.shown.as_ref() else {
-            continue;
-        };
-        let Some(at) = rank(hosted.heap()) else {
-            continue;
-        };
-        let key = Arc::as_ptr(hosted);
-        if !movable(r, hosted) {
-            blocked.insert(key);
-            continue;
+    let mut scan = Scan::default();
+    match caller {
+        Caller::Worker => loop {
+            let more = {
+                let guard = caller.acquire_read(lock)?;
+                let m = guard.as_ref()?;
+                scan.part(m, rank)
+            };
+            if !more {
+                break;
+            }
+            std::thread::sleep(COMPACT_SCAN_REST);
+        },
+        Caller::Submission => {
+            let guard = caller.acquire_read(lock)?;
+            let m = guard.as_ref()?;
+            while scan.part(m, rank) {}
         }
-        let group = groups.entry(key).or_insert_with(|| Group {
-            rank: at,
-            hosted: hosted.clone(),
-            name: r.shown_name,
-            handles: Vec::new(),
-        });
-        if group.name != r.shown_name {
-            blocked.insert(key);
-        }
-        group.handles.push(Member {
-            handle: handle_of(index as u32, slot.generation),
-            next_change: r.next_change,
-            row_epoch: r.loaded.as_ref().map(|l| l.row_epoch),
-        });
     }
-    let mut order: Vec<_> = groups
-        .into_iter()
-        .filter(|(key, group)| !blocked.contains(key) && users_all_shown(&m.store, group))
-        .map(|(_, group)| group)
-        .collect();
-    drop(guard);
+    let found = scan.found();
+    // Partition under the read lock, then drop rejected groups (and any last
+    // `Arc<Hosted>` references) only after releasing `MIPS`.
+    let (mut order, away): (Vec<_>, Vec<_>) = {
+        let guard = caller.acquire_read(lock)?;
+        let m = guard.as_ref()?;
+        found.into_iter().partition(|group| users_all_shown(&m.store, group))
+    };
+    drop(away);
     // Keep the continuation after a full refusal budget stable even
     // though the map groups aliases in arbitrary iteration order.
     order.sort_unstable_by_key(|group| (group.rank, group.handles[0].handle));
@@ -776,6 +823,89 @@ mod refusal_tests {
         assert_eq!(probe(&sparse, 6), [1, 2]);
         sparse.pressure.at_budget = true;
         assert_eq!(probe(&sparse, 7), [1, 2]);
+    }
+
+    #[test]
+    fn scan_reads_a_bounded_part_of_slots_per_hold_and_merges_aliases_across_parts() {
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = crate::texevents::handle_shape(&key, 0).expect("64x64 RGBA8 shape");
+        let shared = Hosted::for_compaction_test(7);
+        let blocked_late = Hosted::for_compaction_test(8);
+        let dense = Hosted::for_compaction_test(9);
+        for h in [&shared, &blocked_late, &dense] {
+            h.settle_for_test();
+        }
+        let mut m = Mips::default();
+        let mut shared_handles = Vec::new();
+        let slots = COMPACT_SCAN_SLOTS * 3 + 5;
+        for i in 0..slots {
+            let (hosted, movable_flag) = match i {
+                0 => (&shared, true),
+                1 => (&blocked_late, true),
+                _ if i == COMPACT_SCAN_SLOTS * 2 => (&shared, true),
+                _ if i == slots - 1 => (&blocked_late, false),
+                _ => (&dense, true),
+            };
+            let rec = Record {
+                range: Range {
+                    kind: Kind::Whole,
+                    texinfo: 0,
+                    class: 0,
+                    desc: key,
+                    first: 0,
+                    size: 16384,
+                    cpu_read: false,
+                    shifted: false,
+                    content: None,
+                },
+                key,
+                shown: Some((0, shape.clone(), hosted.clone())),
+                shown_name: None,
+                shown_whole: true,
+                shown_hashes: None,
+                target: 0,
+                changes: VecDeque::new(),
+                next_change: 0,
+                cpu_slices: BTreeMap::new(),
+                cpu_image: None,
+                loaded: Some(Box::new(Loading {
+                    field: true,
+                    told: true,
+                    objects: u32::from(!movable_flag),
+                    row_prefix: None,
+                    row_epoch: 0,
+                    readback: Readback::Card(hosted.clone(), None),
+                    landing: None,
+                })),
+            };
+            let idx = m.slots.len() as u32;
+            m.slots.push(Slot { generation: 1, record: Some(rec) });
+            if Arc::ptr_eq(hosted, &shared) {
+                shared_handles.push(handle_of(idx, 1));
+            }
+        }
+        let rank = |heap: u64| [8, 7].iter().position(|&h| h == heap);
+
+        let mut scan = Scan::default();
+        let mut holds = 1usize;
+        assert!(scan.part(&m, rank));
+        assert_eq!(scan.at, COMPACT_SCAN_SLOTS);
+        assert_eq!(scan.groups[&Arc::as_ptr(&shared)].handles.len(), 1);
+        while scan.part(&m, rank) {
+            holds += 1;
+        }
+        assert_eq!(holds + 1, slots.div_ceil(COMPACT_SCAN_SLOTS));
+
+        let found = scan.found();
+        assert_eq!(found.len(), 1, "late unmovable alias blocks the whole group");
+        assert!(Arc::ptr_eq(&found[0].hosted, &shared));
+        let got: Vec<u64> = found[0].handles.iter().map(|h| h.handle).collect();
+        assert_eq!(got, shared_handles);
+        assert_eq!(found[0].rank, 1);
+
+        let mut shrunk = Scan { at: slots, ..Default::default() };
+        m.slots.truncate(3);
+        assert!(!shrunk.part(&m, rank));
     }
 }
 

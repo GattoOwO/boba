@@ -365,6 +365,12 @@ pub fn run(
     larp_hle::mouselook::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());
+    if larp_game::identify(&hash).is_some() {
+        // SAFETY: recognized Series 1.0.2.1 build before any title thread starts.
+        if let Err(why) = unsafe { larp_hle::native_pause::install(&image) } {
+            tracing::warn!(why, "pause menu: native Exit to Desktop unavailable");
+        }
+    }
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
@@ -396,6 +402,7 @@ pub fn run(
     crate::hooks::turn_limit(&hash, image.base());
     // SAFETY: this image is mapped for the original hash, before any title thread starts.
     unsafe { crate::batch_contexts::install(&hash, image.base()) };
+    crate::smallpool::install(&hash, image.base());
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     // SAFETY: this image is mapped for the original hash, before any title thread starts.

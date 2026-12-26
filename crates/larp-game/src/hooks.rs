@@ -1357,6 +1357,10 @@ pub struct Hooks {
     /// The aim and speed vignette's two blocks (`apps/larp` `hooks.rs` `aim_vignette`).
     pub aim_vignette: Option<AimVignette>,
     pub population: Option<Population>,
+    /// 16-byte pool scaled at boot to prevent the ~1 hr `+0x3e425da` crash
+    /// (`apps/larp` `smallpool.rs`, ported from `larp-more-better` PR #873 / #505,
+    /// `davemathews12`, disassembly `@xd2333`, GPL-3.0).
+    pub small_pool: Option<SmallPool>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2297,6 +2301,20 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
+    small_pool: Some(SmallPool {
+        // The maker, up to where it hands the pool its element size (0x10).
+        maker: 0x5DC_1000,
+        maker_end: 0x5DC_1061,
+        lookup: 0x50C_EF40,
+        hash: 0xFD0C_01EF,
+        // `mov rcx, [rip + 0x5A90154]` at title+0x3E42545, in the take.
+        pool: 0x98D_26A0,
+        element_size_at: 0x8,
+        count_at: 0xC,
+        in_use_at: 0x10,
+        element_size: 0x10,
+        empty: 0xFFFE,
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2437,6 +2455,27 @@ pub struct Population {
     pub vehicle_density: Function,
     /// `CVehiclePopulation` parked/ambient vehicle density multiplier (leaf returning `f32` in `xmm0`).
     pub vehicle_parked_density: Function,
+}
+
+/// A pool of 16-byte elements the title takes from at title+0x3E42545 (`apps/larp` `smallpool.rs`):
+/// scaled at boot so it does not run out and hit `int3` at title+0x3E425DA. The call that looks its
+/// size up is found between `maker` and `maker_end` when the title is loaded, by the function it
+/// calls and the pool's hash.
+/// Ported from `larp-more-better/larp-more-better` PR #873 / #505 (`davemathews12`, disassembly
+/// `@xd2333`, GPL-3.0).
+#[derive(Debug, Clone, Copy)]
+pub struct SmallPool {
+    pub maker: usize,
+    pub maker_end: usize,
+    pub lookup: usize,
+    pub hash: u32,
+    pub pool: usize,
+    pub element_size_at: usize,
+    pub count_at: usize,
+    pub in_use_at: usize,
+    pub element_size: u32,
+    /// The free list's index when nothing is free: 16 bits, so a pool holds fewer than this.
+    pub empty: u32,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.

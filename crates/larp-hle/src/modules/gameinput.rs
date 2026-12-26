@@ -3424,6 +3424,9 @@ mod host {
 
     /// The foreground window is one of ours (the title's or our fallback).
     pub(super) fn focused() -> bool {
+        if crate::native_pause::asking() {
+            return false;
+        }
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {

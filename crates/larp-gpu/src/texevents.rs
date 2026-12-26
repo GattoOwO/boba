@@ -671,6 +671,12 @@ impl Hosted {
         Arc::new(h)
     }
 
+    /// Marks this test texture as settled on the card (copied long ago).
+    #[cfg(test)]
+    pub(crate) fn settle_for_test(&self) {
+        self.sent.store(1, Relaxed);
+    }
+
     #[cfg(test)]
     pub(crate) fn failed_for_test(&self) {
         assert!(self.made.set(None).is_ok());
@@ -4937,6 +4943,38 @@ fn feed(
     uploaded
 }
 
+/// The copies of `f`'s subresources out of upload memory laid out from `offset`.
+fn placed_copies(f: &Footprints, offset: u64) -> Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+    f.parts
+        .iter()
+        .zip(&f.subresources)
+        .map(|(p, &sub)| {
+            let mut footprint = p.footprint;
+            footprint.Offset += offset;
+            (sub, footprint)
+        })
+        .collect()
+}
+
+/// The bytes from the start of a texture's memory that are its upload as they lie:
+/// one linear level of one slice whose rows are as far apart in title memory as in
+/// the upload (`parts`). `None` for any other texture.
+/// Ported from `larp-more-better` PR #871 (`davemathews12`, GPL-3.0).
+fn straight_len(layout: &larp_formats::texture::Layout, parts: &[crate::texture::Part]) -> Option<usize> {
+    let ([mip], [part]) = (&layout.mips[..], parts) else { return None };
+    let placed = &part.footprint.Footprint;
+    let element = u64::from(layout.desc.element_bytes);
+    let pitch = u64::from(mip.pitch) * element;
+    let straight = layout.desc.swizzle == larp_formats::texture::Swizzle::LINEAR
+        && layout.slices == 1
+        && (mip.depth, mip.offset) == (1, 0)
+        && (part.mip, part.slice, placed.Depth) == (0, 0, 1)
+        && part.rows == mip.height
+        && pitch == u64::from(placed.RowPitch);
+    let len = u64::from(mip.height.checked_sub(1)?) * pitch + u64::from(mip.width) * element;
+    (straight && len <= layout.size).then_some(len as usize)
+}
+
 /// [`feed`] of the textures that have a host copy; `unmade` takes those that
 /// have none.
 fn feed_made(
@@ -5037,42 +5075,73 @@ fn feed_made(
     let runs = union(all_runs);
     let mut hash = None;
     let mut fed = smallvec::SmallVec::<[_; 1]>::with_capacity(jobs.len());
-    let ((), _missing) = with_runs(address, size, &runs, Reader::Object, |tiled| {
-        if check_on() {
-            hash = Some(hash_runs(tiled, &runs));
-        }
-        for (resource, kind, host, layout, f) in jobs {
-            // A host copy fed already that misses an event keeps the last
-            // one's contents: counted apart.
-            let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
-                add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
-                continue;
-            };
-            if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts) {
-                add(NOT_DETILED, 1);
-                if host.fed() {
-                    add(EVENT_LOST, 1);
+    let mut _missing = 0;
+    // Ported from `larp-more-better` PR #871 (`davemathews12`, GPL-3.0):
+    // a linear video plane whose rows already match the D3D12 upload pitch
+    // copies straight into upload memory once, avoiding the intermediate
+    // scratch read + row-by-row `detile_into` pass.
+    let is_video = matches!(fill, Fill::Video { .. });
+    let straight = is_video && !check_on() && {
+        let copied: Option<Vec<Cut>> = jobs
+            .iter()
+            .map(|(_, _, _, layout, f)| {
+                let len = straight_len(layout, &f.parts)?;
+                let part_off = f.parts[0].footprint.Offset;
+                if part_off.checked_add(len as u64).is_none_or(|end| end > f.total) {
+                    return None;
                 }
-                continue;
+                let cut = upload_then(f.total, |_| true, |_, cut| cut)?;
+                // SAFETY: `cut.2` points to `f.total` writable bytes and `part_off + len <= f.total`.
+                let to = unsafe { std::slice::from_raw_parts_mut(cut.2.add(part_off as usize), len) };
+                crate::host::read_title(address as *const u8, to).then_some(cut)
+            })
+            .collect();
+        copied.is_some_and(|cuts| {
+            for ((resource, kind, host, _, f), (buffer, offset, _)) in jobs.drain(..).zip(cuts) {
+                add(counts.textures + kind, 1);
+                add(counts.bytes + kind, f.total);
+                lock(&OBJECT_UPLOADS).push(ObjectUpload {
+                    host: host.clone(),
+                    buffer,
+                    copies: placed_copies(&f, offset),
+                });
+                fed.push((resource, host));
             }
-            let copies = f
-                .parts
-                .iter()
-                .zip(&f.subresources)
-                .map(|(p, &sub)| {
-                    let mut footprint = p.footprint;
-                    footprint.Offset += offset;
-                    (sub, footprint)
-                })
-                .collect();
-            add(counts.textures + kind, 1);
-            add(counts.bytes + kind, f.total);
-            // Queued before the host copy is said fed: a list that finds it
-            // fed is submitted after this upload's drain.
-            lock(&OBJECT_UPLOADS).push(ObjectUpload { host: host.clone(), buffer, copies });
-            fed.push((resource, host));
-        }
-    });
+            true
+        })
+    };
+    if !straight {
+        ((), _missing) = with_runs(address, size, &runs, Reader::Object, |tiled| {
+            if check_on() {
+                hash = Some(hash_runs(tiled, &runs));
+            }
+            for (resource, kind, host, layout, f) in jobs {
+                // A host copy fed already that misses an event keeps the last
+                // one's contents: counted apart.
+                let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
+                    add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
+                    continue;
+                };
+                if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts) {
+                    add(NOT_DETILED, 1);
+                    if host.fed() {
+                        add(EVENT_LOST, 1);
+                    }
+                    continue;
+                }
+                add(counts.textures + kind, 1);
+                add(counts.bytes + kind, f.total);
+                // Queued before the host copy is said fed: a list that finds it
+                // fed is submitted after this upload's drain.
+                lock(&OBJECT_UPLOADS).push(ObjectUpload {
+                    host: host.clone(),
+                    buffer,
+                    copies: placed_copies(&f, offset),
+                });
+                fed.push((resource, host));
+            }
+        });
+    }
     let uploaded = fed.len();
     if uploaded == 0 {
         stated(address, fill, from);
@@ -8763,5 +8832,69 @@ mod arena_tests {
         assert!(!ahead(Some(ARENA), SPARES, false), "spares full");
         assert!(!ahead(Some(ARENA), 0, true), "one is being made");
         assert!(!ahead(Some(0), SPARES - 1, true), "one is being made");
+    }
+
+    fn test_video_plane(
+        width: u32,
+        height: u32,
+        swizzle: larp_formats::texture::Swizzle,
+        row_pitch: u32,
+    ) -> (larp_formats::texture::Layout, Vec<crate::texture::Part>) {
+        use larp_formats::texture::{Desc, Dimension, Layout};
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width,
+            height,
+            depth: 1,
+            mips: 1,
+            samples: 1,
+            element_bytes: 1,
+            block: 1,
+            swizzle,
+        };
+        let mut footprint = super::D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        footprint.Footprint.Width = width;
+        footprint.Footprint.Height = height;
+        footprint.Footprint.Depth = 1;
+        footprint.Footprint.RowPitch = row_pitch;
+        let part = crate::texture::Part { mip: 0, slice: 0, footprint, rows: height };
+        (Layout::new(&desc).expect("a valid plane"), vec![part])
+    }
+
+    #[test]
+    fn a_video_plane_copied_straight_is_the_upload_its_rows_laid_out_make() {
+        use larp_formats::texture::Swizzle;
+        for (width, height) in [(1920u32, 1080u32), (960, 540), (512, 256), (256, 128), (300, 7)] {
+            let row_pitch = width.next_multiple_of(256);
+            let (layout, parts) = test_video_plane(width, height, Swizzle::LINEAR, row_pitch);
+            let title: Vec<u8> = (0..layout.size).map(|i| (i * 31 + i / 251) as u8).collect();
+            let mut rows = vec![0u8; (row_pitch * height) as usize];
+            assert!(crate::texture::detile_into(&layout, &title, rows.as_mut_ptr(), &parts));
+
+            let len = super::straight_len(&layout, &parts)
+                .unwrap_or_else(|| panic!("{width}x{height} goes up in one copy"));
+            let mut once = vec![0u8; rows.len()];
+            assert!(crate::host::read_title(title.as_ptr(), &mut once[..len]));
+            for y in 0..height as usize {
+                let row = y * row_pitch as usize..y * row_pitch as usize + width as usize;
+                assert_eq!(once[row.clone()], rows[row], "{width}x{height} row {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_plane_whose_rows_need_laying_out_is_not_copied_straight() {
+        use larp_formats::texture::Swizzle;
+        let (tiled, parts) = test_video_plane(1920, 1080, Swizzle::SW_64KB_S, 2048);
+        assert_eq!(super::straight_len(&tiled, &parts), None, "tiled");
+        let (layout, parts) = test_video_plane(1920, 1080, Swizzle::LINEAR, 2304);
+        assert_eq!(super::straight_len(&layout, &parts), None, "another row pitch");
+        let (layout, mut parts) = test_video_plane(1920, 1080, Swizzle::LINEAR, 2048);
+        parts[0].rows = 1088;
+        assert_eq!(super::straight_len(&layout, &parts), None, "more rows than the texture has");
+        parts[0].rows = 1080;
+        assert!(super::straight_len(&layout, &parts).is_some());
+        parts.push(crate::texture::Part { mip: 0, slice: 1, footprint: parts[0].footprint, rows: 1080 });
+        assert_eq!(super::straight_len(&layout, &parts), None, "two subresources");
     }
 }
