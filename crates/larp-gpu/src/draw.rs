@@ -2336,6 +2336,16 @@ impl FedTableSrvCache {
             self.epoch = 1;
         }
     }
+
+    fn reuse(&mut self) {
+        use crate::host::Reuse;
+        self.spill.reuse();
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.entries.fill([FedTableSrvEntry::default(); 2]);
+            self.epoch = 1;
+        }
+    }
 }
 
 // emit/abi.rs allows 48 bundled SRVs and 8 UAVs. Only the raw shift
@@ -2384,6 +2394,22 @@ impl FlatBundleCache {
         if self.generation == 0 {
             self.buckets.fill((0, 0));
             self.generation = 1;
+        }
+    }
+
+    fn reuse(&mut self) {
+        use crate::host::Reuse;
+        self.pool.reuse();
+        self.copies.reuse();
+        if self.buckets.capacity().saturating_mul(std::mem::size_of::<(u32, usize)>()) > crate::host::KEEP_BYTES {
+            self.buckets = Vec::new();
+            self.generation = 1;
+        } else {
+            self.generation = self.generation.wrapping_add(1);
+            if self.generation == 0 {
+                self.buckets.fill((0, 0));
+                self.generation = 1;
+            }
         }
     }
 
@@ -7363,23 +7389,23 @@ impl State {
         kept_unk.reuse();
         *cbv_cache_key = Default::default();
         *cbv_epoch = 0;
-        cbv_gpu_cache.clear();
-        const_raw_srv.clear();
-        table_const_raw_srv.clear();
-        host_views.clear();
+        cbv_gpu_cache.reuse();
+        const_raw_srv.reuse();
+        table_const_raw_srv.reuse();
+        host_views.reuse();
         *srv_cache_key = (0, 0, 0, 0);
-        srv_gpu_cache.clear();
-        fed_srv_pad_cache.clear();
+        srv_gpu_cache.reuse();
+        fed_srv_pad_cache.reuse();
         *srv_pad_gpu_key = (0, 0, 0, 0, 0);
-        srv_pad_gpu_cache.clear();
-        fed_pad_gpu_cache.clear();
-        fed_table_srv_cache.clear();
+        srv_pad_gpu_cache.reuse();
+        fed_pad_gpu_cache.reuse();
+        fed_table_srv_cache.reuse();
         *table_srv_cache_key = Default::default();
-        table_srv_slot_cache.clear();
-        placeholder_slots.clear();
+        table_srv_slot_cache.reuse();
+        placeholder_slots.reuse();
         *placeholder_epoch = 0;
-        null_shape_slots.clear();
-        bundle_cache.clear();
+        null_shape_slots.reuse();
+        bundle_cache.reuse();
         *bundle_slots = SingleSlots::default();
         bundle_records.clear();
         promoted_stage_cache.invalidate();

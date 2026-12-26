@@ -188,7 +188,9 @@ pub fn freeing(allocator: usize, at: usize) {
         // SAFETY: whole pages of the heap's reservation that no live
         // allocation reaches; the allocator has not freed the range yet,
         // so none is handed it meanwhile.
-        unsafe { VirtualFree(from as *mut _, size, MEM_DECOMMIT) };
+        if unsafe { VirtualFree(from as *mut _, size, MEM_DECOMMIT) } != 0 {
+            crate::watch::clear_decommitted_journal(from, size);
+        }
     });
 }
 

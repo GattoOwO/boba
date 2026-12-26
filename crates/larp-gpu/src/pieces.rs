@@ -731,6 +731,18 @@ fn make_upload(want: Want) -> Option<Made> {
     })
 }
 
+/// Releases the cached geometry upload arena under RAM pressure off-lock.
+/// In-flight cuts hold their own `ID3D12Resource` clone until retired.
+pub(crate) fn trim_uploads() {
+    let upload = {
+        let Ok(mut guard) = STATE.try_lock() else { return };
+        guard.as_mut().and_then(|s| s.upload.take())
+    };
+    if let Some(u) = upload {
+        crate::host::release_later(vec![u.buffer], UPLOAD);
+    }
+}
+
 /// `len` bytes of upload memory: the buffer, the offset in it, where the
 /// CPU writes them. `STATE` protects the table only: memory to be made (a
 /// new upload buffer, or a buffer of its own over [`OWN_UPLOAD`]) is made

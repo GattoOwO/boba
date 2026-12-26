@@ -2247,6 +2247,7 @@ fn ahead(used: Option<u64>, spares: usize, making: bool) -> bool {
 impl Queue {
     fn make_ahead(&mut self) -> bool {
         let go = crate::perf_flags::upload_arena_ahead()
+            && !crate::heaps::low_ram()
             && ahead(self.arena.as_ref().map(|a| a.used), self.spares.len(), self.making);
         if go {
             self.making = true;
@@ -2263,6 +2264,30 @@ impl Queue {
         } else {
             Some(arena)
         }
+    }
+}
+
+/// Releases idle spare texture upload arenas (and the current arena when no
+/// uploads are queued under RAM pressure) off-lock via the host release thread.
+pub(crate) fn trim_uploads(pressure: bool) {
+    let (spares, arena) = {
+        let Ok(mut guard) = QUEUE.try_lock() else { return };
+        let Some(q) = guard.as_mut() else { return };
+        let spares = std::mem::take(&mut q.spares);
+        let arena = if pressure && q.bytes == 0 && q.uploads.is_empty() {
+            q.arena.take()
+        } else {
+            None
+        };
+        (spares, arena)
+    };
+    let mut buffers: Vec<ID3D12Resource> = spares.into_iter().map(|a| a.buffer).collect();
+    if let Some(a) = arena {
+        buffers.push(a.buffer);
+    }
+    if !buffers.is_empty() {
+        let bytes = buffers.len() as u64 * ARENA;
+        crate::host::release_later(buffers, bytes);
     }
 }
 
@@ -2463,7 +2488,14 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
             }
         }
-        (f(bytes), missing)
+        let out = (f(bytes), missing);
+        // Shed oversized per-thread read scratch so a single large texture read
+        // does not pin 16-32 MiB on every worker thread for the whole session.
+        const READ_RETAIN_CAP: usize = 4 << 20;
+        if read.capacity() > READ_RETAIN_CAP {
+            *read = Vec::new();
+        }
+        out
     })
 }
 

@@ -2,9 +2,9 @@
 //! larpcity/larp #1544). Archive reads and decoded store hits use the same
 //! slot. Both slots together retain at most the old store reader's allowance.
 
-use std::cell::RefCell;
 use std::collections::TryReserveError;
 use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 pub(super) const RETAIN_CAP: usize = 8 << 20;
 
@@ -22,12 +22,52 @@ struct Pool {
     streak: Option<(Slot, usize, u8)>,
 }
 
+impl Pool {
+    const fn new() -> Self {
+        Self { idle: [Vec::new(), Vec::new()], live: 0, streak: None }
+    }
+}
+
+/// Every thread's scratch pool so RAM-pressure reclamation reaches parked
+/// workers too. Exited threads prune out on the next registration or release.
+static WORKER_POOLS: Mutex<Vec<Weak<Mutex<Pool>>>> = Mutex::new(Vec::new());
+
 thread_local! {
-    static POOL: RefCell<Pool> = const { RefCell::new(Pool {
-        idle: [Vec::new(), Vec::new()],
-        live: 0,
-        streak: None,
-    }) };
+    static POOL: Arc<Mutex<Pool>> = {
+        let pool = Arc::new(Mutex::new(Pool::new()));
+        let mut workers = WORKER_POOLS.lock().unwrap_or_else(|e| e.into_inner());
+        workers.retain(|w| w.strong_count() != 0);
+        workers.push(Arc::downgrade(&pool));
+        pool
+    };
+}
+
+fn lock_pool(pool: &Mutex<Pool>) -> MutexGuard<'_, Pool> {
+    pool.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Releases idle per-worker scratch buffers under host RAM pressure.
+/// In-flight `Scratch` instances own their `Vec<u8>` directly; each buffer
+/// drops outside both locks.
+#[cold]
+pub(super) fn release_idle() {
+    release_idle_in(&WORKER_POOLS);
+}
+
+fn release_idle_in(workers: &Mutex<Vec<Weak<Mutex<Pool>>>>) {
+    let pools: Vec<Arc<Mutex<Pool>>> = {
+        let mut workers = workers.lock().unwrap_or_else(|e| e.into_inner());
+        workers.retain(|w| w.strong_count() != 0);
+        workers.iter().filter_map(Weak::upgrade).collect()
+    };
+    for pool in pools {
+        let old = {
+            let mut guard = lock_pool(&pool);
+            guard.streak = None;
+            std::mem::replace(&mut guard.idle, [Vec::new(), Vec::new()])
+        };
+        drop(old);
+    }
 }
 
 /// A request owns its bytes until its last use, including on decoder replay.
@@ -59,7 +99,8 @@ impl Scratch {
         len: usize,
         reserve: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), TryReserveError>,
     ) -> Result<Self, TryReserveError> {
-        let mut bytes = POOL.with_borrow_mut(|pool| {
+        let mut bytes = POOL.with(|pool| {
+            let mut pool = lock_pool(pool);
             let previous = pool.streak.take();
             pool.live += 1;
             if !(1..=RETAIN_CAP).contains(&len) {
@@ -88,7 +129,8 @@ impl Scratch {
         if bytes.len() < len {
             let extra = len - bytes.len();
             if let Err(error) = reserve(&mut bytes, extra) {
-                POOL.with_borrow_mut(|pool| {
+                POOL.with(|pool| {
+                    let mut pool = lock_pool(pool);
                     pool.live -= 1;
                     pool.streak = None;
                 });
@@ -121,12 +163,11 @@ impl DerefMut for Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let cap = self.bytes.capacity();
-        let _ = POOL.try_with(|cell| {
-            let Ok(mut pool) = cell.try_borrow_mut() else {
-                return;
-            };
+        let mut evicted = [Vec::new(), Vec::new()];
+        let _ = POOL.try_with(|pool| {
+            let mut pool = lock_pool(pool);
             pool.live -= 1;
-            if !(1..=RETAIN_CAP).contains(&cap) {
+            if !(1..=RETAIN_CAP).contains(&cap) || super::inflate_cache::under_pressure() {
                 pool.streak = None;
                 return;
             }
@@ -136,15 +177,16 @@ impl Drop for Scratch {
                 // A conflict always allocated a fresh vector. Its initialized
                 // length still holds the original request after truncate().
                 if pool.idle[slot].capacity() < self.bytes.len() {
-                    pool.idle[1 - slot] = Vec::new();
-                    pool.idle[slot] = std::mem::take(&mut self.bytes);
+                    evicted[0] = std::mem::take(&mut pool.idle[1 - slot]);
+                    evicted[1] = std::mem::replace(&mut pool.idle[slot], std::mem::take(&mut self.bytes));
                     return;
                 }
             }
             if cap > pool.idle[slot].capacity() && cap + pool.idle[1 - slot].capacity() <= RETAIN_CAP {
-                pool.idle[slot] = std::mem::take(&mut self.bytes);
+                evicted[0] = std::mem::replace(&mut pool.idle[slot], std::mem::take(&mut self.bytes));
             }
         });
+        drop(evicted);
     }
 }
 
@@ -177,7 +219,8 @@ mod tests {
     }
 
     fn capacities() -> [usize; 2] {
-        POOL.with_borrow(|pool| {
+        POOL.with(|pool| {
+            let pool = lock_pool(pool);
             let caps = pool.idle.each_ref().map(Vec::capacity);
             assert!(caps.iter().sum::<usize>() <= RETAIN_CAP);
             caps
@@ -235,7 +278,10 @@ mod tests {
         assert_eq!(capacities(), [0, 4 * MIB]);
         drop(live);
         assert_eq!(capacities(), [4 * MIB; 2]);
-        POOL.with_borrow(|pool| assert!(pool.live == 0 && pool.streak.is_none()));
+        POOL.with(|pool| {
+            let pool = lock_pool(pool);
+            assert!(pool.live == 0 && pool.streak.is_none());
+        });
     }
 
     #[test]
@@ -263,7 +309,9 @@ mod tests {
             assert_eq!(source.as_ptr(), at);
             assert_eq!(source.len(), 1 << 20);
         }
-        POOL.with_borrow(|pool| assert_eq!(pool.idle.iter().map(Vec::capacity).sum::<usize>(), RETAIN_CAP));
+        POOL.with(|pool| {
+            assert_eq!(lock_pool(pool).idle.iter().map(Vec::capacity).sum::<usize>(), RETAIN_CAP);
+        });
     }
 
     #[test]
@@ -275,9 +323,30 @@ mod tests {
         drop(Scratch::read(RETAIN_CAP / 2 + 1).unwrap());
         drop(Scratch::intermediate(RETAIN_CAP / 2 + 1).unwrap());
         drop(Scratch::read(RETAIN_CAP + 1).unwrap());
-        POOL.with_borrow(|pool| {
-            assert!(pool.idle.iter().map(Vec::capacity).sum::<usize>() <= RETAIN_CAP)
+        POOL.with(|pool| {
+            assert!(lock_pool(pool).idle.iter().map(Vec::capacity).sum::<usize>() <= RETAIN_CAP)
         });
         assert_eq!(Scratch::read(1).unwrap().as_ptr(), at);
+    }
+
+    #[test]
+    fn release_idle_frees_retained_worker_scratch() {
+        let live = Arc::new(Mutex::new(Pool::new()));
+        {
+            let mut g = lock_pool(&live);
+            g.idle[0] = Vec::with_capacity(4 * MIB);
+            g.idle[1] = Vec::with_capacity(4 * MIB);
+            g.streak = Some((Slot::Read, 5, 2));
+        }
+        let dead = Arc::new(Mutex::new(Pool::new()));
+        let workers = Mutex::new(vec![Arc::downgrade(&live), Arc::downgrade(&dead)]);
+        drop(dead);
+
+        release_idle_in(&workers);
+
+        let g = lock_pool(&live);
+        assert_eq!(g.idle.each_ref().map(Vec::capacity), [0, 0]);
+        assert!(g.streak.is_none());
+        assert_eq!(workers.lock().unwrap().len(), 1, "dead worker weak pruned");
     }
 }

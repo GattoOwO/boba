@@ -2288,9 +2288,89 @@ fn sweep() {
     crate::heaps::trim_idle_card_spare();
     crate::ownedslab::sweep();
     trim_idle_bind_spares();
+    crate::dlssfg::trim_idle_inputs(now);
     let finished = finished();
+    trim_small_and_copy_lists(finished);
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+}
+
+/// Maximum idle completed helper lists kept per pool across seconds.
+const SMALL_LISTS_KEEP: usize = 16;
+
+/// Detach completed leases and held shadows from finished `SmallList` entries
+/// while locked, optionally popping one for reuse or trimming excess idle lists.
+/// All dropped objects are returned so destruction happens outside the pool lock.
+fn drain_small_lists<L, C, H>(
+    pool: &mut Vec<(u64, Option<L>, C, Vec<H>)>,
+    finished: u64,
+    pop: bool,
+    keep_idle: usize,
+) -> (Vec<L>, Vec<H>, Option<(u64, Option<L>, C, Vec<H>)>, Vec<C>) {
+    let mut leases = Vec::new();
+    let mut shadows = Vec::new();
+    for (n, lease, _, held) in pool.iter_mut() {
+        if *n <= finished {
+            if let Some(l) = lease.take() {
+                leases.push(l);
+            }
+            if !held.is_empty() {
+                shadows.append(held);
+            }
+        }
+    }
+    let popped = if pop {
+        pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i))
+    } else {
+        None
+    };
+    let mut trimmed = Vec::new();
+    if !pop {
+        let mut idle = 0usize;
+        let mut i = 0;
+        while i < pool.len() {
+            if pool[i].0 <= finished {
+                if idle >= keep_idle {
+                    trimmed.push(pool.swap_remove(i).2);
+                    continue;
+                }
+                idle += 1;
+            }
+            i += 1;
+        }
+    }
+    (leases, shadows, popped, trimmed)
+}
+
+fn trim_small_and_copy_lists(finished: u64) {
+    for pool_lock in [&SMALL_LISTS, &SMALL_COMPUTE_LISTS] {
+        let Ok(mut pool) = pool_lock.try_lock() else { continue };
+        let (leases, shadows, _, trimmed) =
+            drain_small_lists(&mut pool, finished, false, SMALL_LISTS_KEEP);
+        drop(pool);
+        drop(leases);
+        drop(shadows);
+        drop(trimmed);
+    }
+    if let Ok(mut pool) = COPY_LISTS.try_lock() {
+        let leases = completed_leases(pool.iter_mut().map(|(n, lease, _)| (*n, lease)), finished);
+        let mut trimmed = Vec::new();
+        let mut idle = 0usize;
+        let mut i = 0;
+        while i < pool.len() {
+            if pool[i].0 <= finished {
+                if idle >= SMALL_LISTS_KEEP {
+                    trimmed.push(pool.swap_remove(i).2);
+                    continue;
+                }
+                idle += 1;
+            }
+            i += 1;
+        }
+        drop(pool);
+        drop(leases);
+        drop(trimmed);
+    }
 }
 
 /// Detach completed leases while the pool is locked. The native allocator
@@ -13711,14 +13791,15 @@ impl Host {
         let kind = crate::queues::allocator_kind(compute);
         let is_compute = kind == crate::allocators::COMPUTE;
         let finished = FINISHED.load(Ordering::Acquire);
-        let (leases, kept) = {
+        let (leases, shadows, kept) = {
             let pool_lock = if is_compute { &SMALL_COMPUTE_LISTS } else { &SMALL_LISTS };
             let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let leases = completed_leases(pool.iter_mut().map(|(n, lease, ..)| (*n, lease)), finished);
-            let kept = pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i));
-            (leases, kept)
+            let (leases, shadows, kept, _) =
+                drain_small_lists(&mut pool, finished, true, usize::MAX);
+            (leases, shadows, kept)
         };
         drop(leases);
+        drop(shadows);
         let list = match kept {
             Some((_, _, list, held)) => {
                 drop(held);
@@ -28098,6 +28179,29 @@ mod removal_report_tests {
             Ok(())
         });
         assert_eq!(next, Ok(Some(2)));
+    }
+
+    #[test]
+    fn drain_small_lists_releases_all_finished_shadows_and_caps_idle_lists() {
+        let mut pool = vec![
+            (10, Some("lease-a"), "cmd-a", vec!["shadow-a1", "shadow-a2"]),
+            (20, Some("lease-b"), "cmd-b", vec!["shadow-b1"]),
+            (30, Some("lease-c"), "cmd-c", vec!["shadow-c1"]),
+            (50, Some("lease-inflight"), "cmd-d", vec!["shadow-d1"]),
+        ];
+        // Pop one completed entry and cap remaining idle completed entries at 1.
+        let (leases, shadows, popped, trimmed) = drain_small_lists(&mut pool, 30, true, 1);
+        assert_eq!(leases, vec!["lease-a", "lease-b", "lease-c"]);
+        assert_eq!(shadows, vec!["shadow-a1", "shadow-a2", "shadow-b1", "shadow-c1"]);
+        assert_eq!(popped.as_ref().map(|e| e.2), Some("cmd-a"));
+        assert_eq!(trimmed.len(), 1);
+        // One idle completed list + one in-flight list remain; in-flight keeps its shadow/lease.
+        assert_eq!(pool.len(), 2);
+        let inflight = pool.iter().find(|e| e.2 == "cmd-d").expect("in-flight kept");
+        assert_eq!(inflight.1, Some("lease-inflight"));
+        assert_eq!(inflight.3, vec!["shadow-d1"]);
+        let idle = pool.iter().find(|e| e.2 != "cmd-d").expect("one idle kept");
+        assert!(idle.1.is_none() && idle.3.is_empty());
     }
 }
 

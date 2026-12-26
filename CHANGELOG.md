@@ -1,5 +1,17 @@
 # Changelog
 
+## BOBA 1.0.6 - VRAM & RAM leak fixes and memory-pressure reclamation
+
+**Upgrading from BOBA 1.0.2–1.0.5.** Zero shader rebuild: `shader-key` (`50b0c247e2849ec4`, 25,904 programs) and `BOBA_PIPELINE_ABI_HASH` are unchanged, so both your shader cache and `warm-manifest-v2` carry over untouched. Users on `v1.0.3+` receive the 1-click **Update & Restart** banner automatically in `boba-launcher.exe`.
+
+- **Reclaim descriptor-pinned dead textures (`resource.rs`, `poolheap.rs`)**: extends loose descriptor-slot clearing to all dropped non-layout host textures (not only render targets) and lowers the loose reclamation threshold to `48 MiB` on tight-budget (`<= 8 GB`) GPUs so streamed-out textures release VRAM promptly.
+- **Trim idle Frame Generation input copy spikes (`dlssfg.rs`, `host.rs`)**: tracks per-slot last-use timestamps on FG depth/motion-vector copy pairs and trims spike-allocated idle pairs after `10 s` down to `3` steady slots (or `2` under VRAM pressure).
+- **Drain completed helper command lists (`host.rs`)**: detaches leases and `held` buffer shadows from every finished entry in `SMALL_LISTS` and `SMALL_COMPUTE_LISTS` (dropping off-lock), caps idle helper lists at `16`, and sweeps them once per second.
+- **Default-on DirectStorage decoded cache reclamation (`dstorage.rs`, `inflate_cache.rs`, `scratch.rs`)**: flips `LARP_DSTORAGE_ZLIB_RECLAIM` to default ON (`LARP_DSTORAGE_ZLIB_RECLAIM=0` opts out) and releases per-worker DirectStorage `Scratch` buffers alongside decoded blocks under host RAM pressure.
+- **Upload arena pressure release & `16 GiB` RAM spare cap (`staging.rs`, `heaps.rs`, `shadow.rs`, `heapfeed.rs`, `texevents.rs`, `pieces.rs`)**: releases idle `current` upload arenas immediately under RAM pressure (and after `15 s` idle otherwise), caps upload heap spares at `3` on `<= 16 GiB` RAM hosts, gates `texevents::Queue::make_ahead()` on `!low_ram()`, and trims snapshot/upload pools on RAM pressure.
+- **Prune decommitted write-watch journal pages (`cold_skip.rs`, `watch.rs`, `pager.rs`, `wcdemand.rs`)**: clears full decommitted `64 KiB` pages from the write-watch journal after `MEM_DECOMMIT` while keeping `2 MiB` chunk write marks intact whenever a live neighbor page remains in that chunk.
+- **Bounded minor container & metadata cleanup (`draw.rs`, `drivercache.rs`, `object.rs`, `texevents.rs`)**: switches the remaining `draw::State::clear()` maps and caches to bounded `.reuse()`, allows `drivercache::on_low_ram()` to scan late DXCache mappings under `< 2 GiB` physical RAM, removes stale debug names in `object::clear_private_data()` via lock-free `NAMED_COUNT`, and caps `texevents` thread-local `READ` buffers at `4 MiB`.
+
 ## BOBA 1.0.5 - 1-hour crash fix, 8 GB settings-change heap reuse, smoother compaction & ESC Exit to Desktop
 
 **Upgrading from BOBA 1.0.2–1.0.4.** Zero shader rebuild: `shader-key` (`50b0c247e2849ec4`, 25,904 programs) and `BOBA_PIPELINE_ABI_HASH` are unchanged, so both your shader cache and `warm-manifest-v2` carry over untouched. Users on `v1.0.3+` receive the 1-click **Update & Restart** banner automatically in `boba-launcher.exe`.

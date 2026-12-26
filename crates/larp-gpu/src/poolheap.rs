@@ -330,10 +330,16 @@ impl State {
     }
 }
 
-/// The bytes of targets outside a layout let go before their slots are
+/// The bytes of textures outside a layout let go before their slots are
 /// cleared. A clearing drains both queues and walks every slot, so a small
-/// target let go in play must not cause one; a frame reset lets go of far more.
+/// texture let go in play must not cause one; tight-budget cards use a lower
+/// threshold so dead textures do not accumulate in shader-visible slots.
 const LOOSE_LEAST: u64 = 128 << 20;
+const LOOSE_LEAST_TIGHT: u64 = 48 << 20;
+
+fn loose_threshold() -> u64 {
+    if crate::cardmem::tight_budget() { LOOSE_LEAST_TIGHT } else { LOOSE_LEAST }
+}
 
 /// Keys from retired layouts, and of targets outside a layout once they are
 /// worth a clearing. Allow three submit
@@ -360,11 +366,16 @@ impl ResetViews {
     /// what they may hold together is worth a clearing, or go with one that
     /// is coming in the same frame. Later arrivals must not indefinitely
     /// postpone a drain already scheduled for a retired layout.
+    #[cfg(test)]
     fn enqueue_loose(&mut self, keys: impl IntoIterator<Item = u64>, bytes: u64, frame: u64) {
+        self.enqueue_loose_at(keys, bytes, frame, LOOSE_LEAST);
+    }
+
+    fn enqueue_loose_at(&mut self, keys: impl IntoIterator<Item = u64>, bytes: u64, frame: u64, least: u64) {
         self.loose.extend(keys);
         self.loose_bytes = self.loose_bytes.saturating_add(bytes);
         let join = self.after == frame.saturating_add(3);
-        if join || (self.loose_bytes >= LOOSE_LEAST && self.after == 0) {
+        if join || (self.loose_bytes >= least && self.after == 0) {
             let keys = std::mem::take(&mut self.loose);
             self.enqueue(keys, frame);
         }
@@ -428,7 +439,7 @@ impl ResetViews {
         }
         self.after = 0;
         let batch = std::mem::take(&mut self.keys);
-        if self.loose_bytes >= LOOSE_LEAST {
+        if self.loose_bytes >= loose_threshold() {
             let keys = std::mem::take(&mut self.loose);
             self.enqueue(keys, frame);
         }
@@ -584,7 +595,7 @@ pub(crate) fn gone(object: usize, address: Option<usize>, target: Option<u64>) {
     let s = g.get_or_insert_with(State::default);
     match id {
         Some(id) => s.release_views(id, keys, frame),
-        None => s.reset.enqueue_loose(keys, target.unwrap_or(0), frame),
+        None => s.reset.enqueue_loose_at(keys, target.unwrap_or(0), frame, loose_threshold()),
     }
     RESET_AFTER.store(s.reset.after, Release);
 }
@@ -2404,6 +2415,16 @@ mod reset_tests {
         reset.enqueue_loose([6], 1, 45);
         assert_eq!(reset.take(47, (90, 90)), Some(HashSet::from([5, 7])));
         assert_eq!(reset.loose, HashSet::from([6]));
+    }
+
+    #[test]
+    fn loose_reset_uses_tight_threshold_when_specified() {
+        let mut reset = ResetViews::default();
+        reset.enqueue_loose_at([1], LOOSE_LEAST_TIGHT - 1, 10, LOOSE_LEAST_TIGHT);
+        assert_eq!(reset.after, 0);
+        reset.enqueue_loose_at([2], 1, 12, LOOSE_LEAST_TIGHT);
+        assert_eq!(reset.after, 15);
+        assert_eq!(reset.take(15, (10, 10)), Some(HashSet::from([1, 2])));
     }
 
     #[test]

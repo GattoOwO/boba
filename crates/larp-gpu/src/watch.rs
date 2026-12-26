@@ -405,7 +405,8 @@ fn journal_record_range(first: usize, last: usize, now: u64) {
     }
 }
 
-#[cfg(test)]
+/// Prunes tracked page and sub-page journal entries for `[first, last)` (in
+/// 64 KiB `PAGE` indices) once those pages have been decommitted or released.
 fn journal_clear_range(first: usize, last: usize) {
     if first >= last {
         return;
@@ -427,6 +428,20 @@ fn journal_clear_range(first: usize, last: usize) {
                 sub.remove(&p);
             }
         }
+    }
+}
+
+/// Prunes write-watch journal entries covering strictly whole 64 KiB pages
+/// inside `[at, at + len)` after pages have been decommitted or unmapped.
+pub(crate) fn clear_decommitted_journal(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let Some(end) = at.checked_add(len) else { return };
+    let first = at.div_ceil(PAGE);
+    let last = end / PAGE;
+    if first < last {
+        journal_clear_range(first, last);
     }
 }
 

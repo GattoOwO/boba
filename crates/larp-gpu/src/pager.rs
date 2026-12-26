@@ -1625,7 +1625,9 @@ impl State {
         // out in and no storage read writes (`give`, `settle_for_take`).
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
-        if !done {
+        if done {
+            crate::watch::clear_decommitted_journal(at, len);
+        } else {
             tracing::error!(
                 at = format_args!("{at:#x}"),
                 len = format_args!("{len:#x}"),

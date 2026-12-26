@@ -60,8 +60,9 @@ impl Written {
         self.note(page, asking, mode() != 0)
     }
 
-    /// Clears tracked pages and chunk marks overlapping `[first, last)` in tests.
-    #[cfg(test)]
+    /// Clears tracked pages in `[first, last)` and removes per-2 MiB chunk
+    /// marks only for chunks that no longer have any tracked pages (so a live
+    /// neighbor sharing a 2 MiB chunk never loses its write mark).
     pub(crate) fn clear_range(&mut self, first: usize, last: usize) {
         if first >= last {
             return;
@@ -73,7 +74,10 @@ impl Written {
         let chunks = first / CHUNK_PAGES..last.div_ceil(CHUNK_PAGES);
         let mark_keys: Vec<usize> = self.marks.range(chunks).map(|(&c, _)| c).collect();
         for c in mark_keys {
-            self.marks.remove(&c);
+            let chunk_start = c * CHUNK_PAGES;
+            if self.pages.range(chunk_start..chunk_start + CHUNK_PAGES).next().is_none() {
+                self.marks.remove(&c);
+            }
         }
     }
 
@@ -387,5 +391,30 @@ mod tests {
         w.extend_noted(0, 32, Some(&mut marks), &mut noted);
         assert_eq!(marks, [(0, 3)]);
         assert_eq!(w.get(&33), Some(&9), "read as the map it holds");
+    }
+
+    #[test]
+    fn clear_range_drops_chunk_mark_only_when_chunk_is_empty() {
+        let mut w = Written::new();
+        w.note(2, 10, true);
+        w.note(5, 11, true);
+        w.note(CHUNK_PAGES + 1, 12, true);
+        // Clearing page 2 leaves page 5 live in chunk 0, so chunk 0's mark must stay.
+        w.clear_range(0, 4);
+        assert_eq!(w.get(&2), None);
+        assert_eq!(w.get(&5), Some(&11));
+        let (mut marks, mut noted) = (Vec::new(), Vec::new());
+        w.extend_noted(0, CHUNK_PAGES * 2, Some(&mut marks), &mut noted);
+        assert_eq!(marks.len(), 2);
+        assert_eq!(marks[0].0, 0);
+        assert_eq!(marks[1].0, 1);
+
+        // Clearing the rest of chunk 0 removes chunk 0's mark while preserving chunk 1.
+        w.clear_range(4, CHUNK_PAGES);
+        marks.clear();
+        noted.clear();
+        w.extend_noted(0, CHUNK_PAGES * 2, Some(&mut marks), &mut noted);
+        assert_eq!(marks, [(1, 3)]);
+        assert_eq!(noted, [(CHUNK_PAGES + 1, 12)]);
     }
 }

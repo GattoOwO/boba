@@ -267,6 +267,7 @@ static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
 #[cold]
 pub(super) fn release_decoded() {
     RELEASES.fetch_add(1, Relaxed);
+    super::scratch::release_idle();
     for worker in WORKER_SPARES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         if let Some(spares) = worker.upgrade() {
             let old = std::mem::replace(&mut *lock_spares(&spares), Spares::new());
@@ -1268,7 +1269,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn reclaim_defaults_off_and_preserves_cache_hits_and_spares() {
+    fn reclaim_defaults_on_and_opt_out_preserves_cache_hits_and_spares() {
         if !alone("LARP_TEST_ZLIB_RECLAIM_OFF") {
             return;
         }
@@ -1277,9 +1278,15 @@ pub(super) mod tests {
         LIMIT.set(Some(MIB));
         let active = decode(&src, 4096, MIB);
         keep_spares(RELEASES.load(Relaxed), std::iter::once(vec![0; 4096]));
-        for value in [None, Some("0"), Some("off"), Some("invalid")] {
+        for value in [None, Some("1"), Some("invalid")] {
             let policy = super::super::Scheduling::from_env(|name| {
                 value.filter(|_| name == "LARP_DSTORAGE_ZLIB_RECLAIM").map(str::to_owned)
+            });
+            assert!(policy.ram_pressure_handler().is_some());
+        }
+        for value in ["0", "off", "false", "no"] {
+            let policy = super::super::Scheduling::from_env(|name| {
+                (name == "LARP_DSTORAGE_ZLIB_RECLAIM").then(|| value.to_owned())
             });
             assert!(policy.ram_pressure_handler().is_none());
             assert!(matches!(lookup(&req), Lookup::Hit(hit) if Arc::ptr_eq(&active, &hit)));

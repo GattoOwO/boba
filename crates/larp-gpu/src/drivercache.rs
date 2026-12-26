@@ -132,8 +132,8 @@ fn try_request_pressure_retrim(
 /// that pass a head start over what the layer would have to make again. One
 /// that has to wait for the cooldown after another gets none.
 pub(crate) fn on_low_ram(headroom: Option<(u64, u64)>) -> bool {
+    let had_mapped = last_mapped_mb() != 0;
     if let Some(worker) = WORKER.get()
-        && last_mapped_mb() != 0
         && try_request_pressure_retrim(
             crate::pipeline::recovering_preloads(),
             headroom,
@@ -143,7 +143,10 @@ pub(crate) fn on_low_ram(headroom: Option<(u64, u64)>) -> bool {
         && request_retrim(false)
     {
         worker.unpark();
-        return crate::host::now_ms() >= RESTED_MS.load(Ordering::Relaxed);
+        // Grant `crate::ram` a head start only when DXCache was already known
+        // to be mapped; a late probe after Look 5 still wakes the worker in
+        // the background without delaying reserve reclamation.
+        return had_mapped && crate::host::now_ms() >= RESTED_MS.load(Ordering::Relaxed);
     }
     false
 }

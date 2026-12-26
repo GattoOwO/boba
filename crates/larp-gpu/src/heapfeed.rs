@@ -903,15 +903,24 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
 /// drain takes. Each lock is released before its arenas leave, and they
 /// leave on the release thread.
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let Some(mut released) = trim_unlocked(&FEED, |feed| feed.staging.trim(finished, now)) else {
-        return;
-    };
+    trim_uploads_with_pressure(finished, now, crate::ram::giving());
+}
+
+pub(crate) fn trim_uploads_with_pressure(finished: u64, now: u64, pressure: bool) {
+    let mut released = trim_unlocked(&FEED, |feed| feed.staging.trim_with_pressure(finished, now, pressure))
+        .unwrap_or_default();
     for shard in shards() {
-        released.extend(trim_unlocked(shard, |shard| shard.staging.trim(finished, now)).unwrap_or_default());
+        released.extend(
+            trim_unlocked(shard, |shard| shard.staging.trim_with_pressure(finished, now, pressure))
+                .unwrap_or_default(),
+        );
     }
-    released.extend(trim_unlocked(&SUBMIT_COALESCE, |sc| sc.staging.trim(finished, now)).unwrap_or_default());
+    released.extend(
+        trim_unlocked(&SUBMIT_COALESCE, |sc| sc.staging.trim_with_pressure(finished, now, pressure))
+            .unwrap_or_default(),
+    );
     if !released.is_empty() {
-        tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
+        tracing::debug!(arenas = released.len(), pressure, "fed graphics heap: released idle upload arenas");
         // SAFETY: plain queries of live buffers.
         let bytes = released.iter().map(|arena| unsafe { arena.GetDesc() }.Width).sum();
         crate::host::release_later(released, bytes);

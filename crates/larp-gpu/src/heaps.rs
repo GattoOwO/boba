@@ -349,9 +349,24 @@ static GROWTH: [Mutex<()>; KINDS] = [const { Mutex::new(()) }; KINDS];
 static UPLOAD_GROWTH: crate::refill::Refill = crate::refill::Refill::new();
 const UPLOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 const UPLOAD_LIMIT: usize = 8;
+/// Tighter idle upload heap cap on `<= 16 GiB` RAM hosts so upload heaps do
+/// not bloat to 512 MiB during calm intervals between streaming bursts.
+const UPLOAD_LIMIT_16G: usize = 3;
 const UPLOAD_IDLE_MS: u64 = 10_000;
 // Publish the entire reserve policy at once to growth and return paths.
 static UPLOAD_SPARES: AtomicUsize = AtomicUsize::new(UPLOAD_LIMIT);
+
+fn upload_limit_for(total_ram: Option<u64>) -> usize {
+    match total_ram {
+        Some(bytes) if bytes <= (17u64 << 30) => UPLOAD_LIMIT_16G,
+        _ => UPLOAD_LIMIT,
+    }
+}
+
+fn upload_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| upload_limit_for(crate::ram::memory().map(|m| m.total)))
+}
 static LOW_RAM: AtomicBool = AtomicBool::new(false);
 /// The card is close to its budget. Kept apart from [`LOW_RAM`]: only this
 /// makes a heap's release wait on the thread that lets it go.
@@ -395,11 +410,17 @@ fn upload_spares(ram: bool, headroom: Option<(u64, u64)>, video: Option<[u64; 4]
 /// Whether a heap may be made ahead of need. Not from the first second the PC
 /// is short of memory, even while the spares it has may still stay.
 fn upload_growth_allowed() -> bool {
-    growth_ahead(UPLOAD_SPARES.load(Ordering::Relaxed), low_ram())
+    let spares = UPLOAD_SPARES.load(Ordering::Relaxed);
+    growth_ahead_for(spares, low_ram(), upload_limit())
 }
 
+fn growth_ahead_for(spares: usize, ram: bool, cap: usize) -> bool {
+    spares >= cap && !ram
+}
+
+#[cfg(test)]
 fn growth_ahead(spares: usize, ram: bool) -> bool {
-    spares == UPLOAD_LIMIT && !ram
+    growth_ahead_for(spares, ram, UPLOAD_LIMIT)
 }
 
 fn needs_room(pool: &Pool) -> bool {
@@ -475,13 +496,19 @@ pub(crate) fn second() {
     if give {
         crate::pager::reclaim_kept();
         crate::mips::trim_read_pool();
+        crate::shadow::trim_snapshot_pool();
+        let (finished, now) = (crate::host::finished(), crate::host::now_ms());
+        crate::shadow::trim_uploads_with_pressure(finished, now, true);
+        crate::heapfeed::trim_uploads_with_pressure(finished, now, true);
+        crate::texevents::trim_uploads(true);
+        crate::pieces::trim_uploads();
     }
     let video = crate::host::host().and_then(|h| h.video_memory());
-    let limit = upload_spares(give, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
+    let limit = upload_spares(give, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed)).min(upload_limit());
     UPLOAD_SPARES.store(limit, Ordering::Relaxed);
     CARD_SHORT.store(card_short(video), Ordering::Relaxed);
     crate::detile_gpu::trim_idle();
-    let pressure = limit < UPLOAD_LIMIT;
+    let pressure = limit < upload_limit();
     if pressure || crate::perf_flags::upload_heap_retain() {
         trim_upload_spares(ram, limit);
     }
@@ -513,7 +540,7 @@ fn trim_upload_spares(ram: bool, limit: usize) {
                 } else if let Some(heap) = slot.take() {
                     retired.push((Kind::Upload, heap));
                 }
-                if limit == UPLOAD_LIMIT {
+                if limit >= upload_limit() {
                     break;
                 }
             }
@@ -640,10 +667,10 @@ fn defer_heap(kind: Kind, heap: Heap, relief: bool) -> Option<Heap> {
 }
 
 /// How many empty heaps of `kind` stay when one is given back: uploads have
-/// `limit` of them with the reserve on (`retain`) or under pressure, every
-/// other pool one.
+/// `limit` of them with the reserve on (`retain`) or under pressure (`limit <= 1`),
+/// every other pool one.
 fn spares_kept(kind: Kind, limit: usize, retain: bool) -> usize {
-    if kind == Kind::Upload && (retain || limit < UPLOAD_LIMIT) { limit } else { 1 }
+    if kind == Kind::Upload && (retain || limit <= 1) { limit } else { 1 }
 }
 
 /// Whether one of `empties` empty heaps goes only because the PC is short of
@@ -651,7 +678,7 @@ fn spares_kept(kind: Kind, limit: usize, retain: bool) -> usize {
 fn let_go_for_ram(kind: Kind, empties: usize) -> bool {
     crate::ram::giving()
         && !CARD_SHORT.load(Ordering::Relaxed)
-        && empties <= spares_kept(kind, UPLOAD_LIMIT, crate::perf_flags::upload_heap_retain())
+        && empties <= spares_kept(kind, upload_limit(), crate::perf_flags::upload_heap_retain())
 }
 
 /// Offers what the release thread refused again, until each pool is back at
@@ -875,7 +902,7 @@ fn return_piece<H>(
         (i != heap && h.as_ref().is_some_and(Heap::empty)).then_some(i)
     });
     // As many stay as [`spares_kept`] says.
-    if kind == Kind::Upload && (retain || limit < UPLOAD_LIMIT) {
+    if kind == Kind::Upload && (retain || limit <= 1) {
         retire_on_return(limit, heap, others)
     } else {
         others.next().map(|_| heap)
@@ -887,7 +914,7 @@ fn return_piece<H>(
 /// "Heaps go back").
 fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
     let retain = kind == Kind::Upload && crate::perf_flags::upload_heap_retain();
-    let limit = UPLOAD_SPARES.load(Ordering::Relaxed);
+    let limit = UPLOAD_SPARES.load(Ordering::Relaxed).min(upload_limit());
     // A frame can wait for this thread. Short of RAM a heap the release
     // thread has no room for stays, for the next buffers or the next sweep.
     let defer = !kind.on_card() && low_ram() && reaper().is_some();
@@ -1561,6 +1588,22 @@ mod tests {
         assert_eq!(heap_size_for(0), HEAP);
         assert!(SMALL_CARD_HEAP >= MOST);
         assert_eq!(SMALL_CARD_HEAP % STEP, 0);
+    }
+
+    #[test]
+    fn upload_limit_tightens_for_16gib_hosts_and_preserves_retain_off() {
+        assert_eq!(upload_limit_for(Some(16 << 30)), UPLOAD_LIMIT_16G);
+        assert_eq!(upload_limit_for(Some(17 << 30)), UPLOAD_LIMIT_16G);
+        assert_eq!(upload_limit_for(Some(18 << 30)), UPLOAD_LIMIT);
+        assert_eq!(upload_limit_for(Some(32 << 30)), UPLOAD_LIMIT);
+        assert_eq!(upload_limit_for(None), UPLOAD_LIMIT);
+        assert!(growth_ahead_for(UPLOAD_LIMIT_16G, false, UPLOAD_LIMIT_16G));
+        assert!(!growth_ahead_for(UPLOAD_LIMIT_16G, true, UPLOAD_LIMIT_16G));
+        assert!(!growth_ahead_for(1, false, UPLOAD_LIMIT_16G));
+        assert_eq!(spares_kept(Kind::Upload, UPLOAD_LIMIT_16G, true), UPLOAD_LIMIT_16G);
+        assert_eq!(spares_kept(Kind::Upload, UPLOAD_LIMIT_16G, false), 1);
+        assert_eq!(spares_kept(Kind::Upload, 0, false), 0);
+        assert_eq!(spares_kept(Kind::Upload, 1, false), 1);
     }
 }
 

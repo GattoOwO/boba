@@ -197,6 +197,14 @@ fn clear_private_data_in(
 }
 
 fn clear_private_data(object: usize) {
+    if NAMED_COUNT.load(Ordering::Acquire) != 0 {
+        let mut guard = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(named) = guard.as_mut()
+            && named.remove(&object).is_some()
+        {
+            NAMED_COUNT.store(named.len(), Ordering::Release);
+        }
+    }
     if PRIVATE_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -274,12 +282,22 @@ pub(crate) const fn d3d12_object<const N: usize>(mut f: [*const (); N]) -> [*con
 /// named (`crate::host::names_on`): each is taken by the naming of the
 /// object's host copy ([`title_name`]).
 static NAMED: std::sync::Mutex<Option<std::collections::HashMap<usize, String>>> = std::sync::Mutex::new(None);
+static NAMED_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// The name the title gave object `this`, once: for the name of its host
 /// copy. (Taken, not read: an object that ends with its name still here
 /// would hand it to the next one made at its address.)
 pub(crate) fn title_name(this: This) -> Option<String> {
-    NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(&(this as usize))
+    if NAMED_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let mut guard = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    let named = guard.as_mut()?;
+    let out = named.remove(&(this as usize));
+    if out.is_some() {
+        NAMED_COUNT.store(named.len(), Ordering::Release);
+    }
+    out
 }
 
 /// The object methods' name setter: names reach our log, and the host copy
@@ -300,7 +318,9 @@ pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT 
             tracing::debug!(%name, "object names: the title names its objects, the first");
         }
         let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-        named.get_or_insert_default().insert(this as usize, name);
+        let map = named.get_or_insert_default();
+        map.insert(this as usize, name);
+        NAMED_COUNT.store(map.len(), Ordering::Release);
     }
     S_OK
 }
@@ -531,5 +551,18 @@ mod tests {
         assert_eq!(get_private_data(b_raw, &id_a, &mut missing_len, std::ptr::null_mut()), NOT_FOUND);
         assert_eq!(missing_len, 0);
         assert_eq!(release_boxed::<TestBox>(b_raw), 0);
+    }
+
+    #[test]
+    fn clear_private_data_removes_stale_named_entry() {
+        let addr = 0xdead_beefusize;
+        {
+            let mut guard = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+            let map = guard.get_or_insert_default();
+            map.insert(addr, "orphan-tex".into());
+            NAMED_COUNT.store(map.len(), Ordering::Release);
+        }
+        clear_private_data(addr);
+        assert!(title_name(addr as This).is_none());
     }
 }

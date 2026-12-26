@@ -3053,7 +3053,10 @@ impl Drop for Resource {
                 );
             }
         }
-        let target = made.as_ref().filter(|_| !fills(&self.desc)).map(|(host, _)| host.bytes);
+        // Queue any released texture object with a live host copy (not just
+        // render targets) so dead read-only textures pinned in shader-visible
+        // descriptor slots are also reclaimed once loose bytes cross threshold.
+        let loose_bytes = made.as_ref().map(|(host, _)| host.bytes).filter(|&bytes| bytes > 0);
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some((host, twin)) = made {
@@ -3066,7 +3069,7 @@ impl Drop for Resource {
             Backing::Address(at) => Some(at as usize),
             _ => None,
         };
-        crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, address, target);
+        crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, address, loose_bytes);
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);

@@ -676,7 +676,7 @@ impl Scheduling {
             barrier_prio: storage_default_on(get("LARP_DSTORAGE_BARRIER_PRIO").as_deref()),
             land_protect: storage_default_on(get("LARP_DSTORAGE_LAND_PROTECT").as_deref()),
             topology_v2: storage_opt_in(get("LARP_DSTORAGE_TOPOLOGY_V2").as_deref()),
-            zlib_reclaim: storage_opt_in(get("LARP_DSTORAGE_ZLIB_RECLAIM").as_deref()),
+            zlib_reclaim: storage_default_on(get("LARP_DSTORAGE_ZLIB_RECLAIM").as_deref()),
         }
     }
 }
@@ -3095,13 +3095,15 @@ mod queue_tests {
     #[test]
     fn barrier_priority_and_land_protection_default_on_with_independent_opt_outs() {
         let defaults = Scheduling::from_env(|_| None);
-        assert!(defaults.barrier_prio && defaults.land_protect);
+        assert!(defaults.barrier_prio && defaults.land_protect && defaults.zlib_reclaim);
         assert!(!defaults.topology_v2);
         for value in ["0", "off", "false", "no", " NO "] {
             let barrier = Scheduling::from_env(|key| (key == "LARP_DSTORAGE_BARRIER_PRIO").then(|| value.to_owned()));
-            assert!(!barrier.barrier_prio && barrier.land_protect && !barrier.topology_v2);
+            assert!(!barrier.barrier_prio && barrier.land_protect && barrier.zlib_reclaim && !barrier.topology_v2);
             let land = Scheduling::from_env(|key| (key == "LARP_DSTORAGE_LAND_PROTECT").then(|| value.to_owned()));
-            assert!(land.barrier_prio && !land.land_protect && !land.topology_v2);
+            assert!(land.barrier_prio && !land.land_protect && land.zlib_reclaim && !land.topology_v2);
+            let reclaim = Scheduling::from_env(|key| (key == "LARP_DSTORAGE_ZLIB_RECLAIM").then(|| value.to_owned()));
+            assert!(reclaim.barrier_prio && reclaim.land_protect && !reclaim.zlib_reclaim && !reclaim.topology_v2);
         }
     }
 

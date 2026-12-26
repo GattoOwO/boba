@@ -620,6 +620,8 @@ struct InputCopies {
     depth: ID3D12Resource,
     vectors: ID3D12Resource,
     made_for: [D3D12_RESOURCE_DESC; 2],
+    /// Coarse host timestamp (ms) when this slot was last claimed for a frame.
+    last_used_ms: AtomicU64,
 }
 
 /// A frame's inputs, from its dispatch to its present.
@@ -646,6 +648,11 @@ struct Inputs {
 /// A slot with no references outside the pool is safe to write again.
 /// Sized with headroom for record-ahead lists, submitted inputs, and pacer/SL holds.
 const COPY_SLOTS: usize = 12;
+/// Steady-state pair count kept warm while FG is active; spike pairs above
+/// this are trimmed after [`COPY_IDLE_MS`] of continuous inactivity.
+const COPY_STEADY_SLOTS: usize = 3;
+const COPY_STEADY_PRESSURE_SLOTS: usize = 2;
+const COPY_IDLE_MS: u64 = 10_000;
 static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
 
 pub(crate) fn input_counts() -> Option<[usize; 2]> {
@@ -789,8 +796,12 @@ fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) ->
     }
     // Arm before allocation, including reuse and failed or stale recordings.
     TRIM.store(true, Release);
+    let now_ms = crate::host::now_ms();
     let replace = match copy_slot(&pool, |copies| copies.made_for == made_for)? {
-        CopySlot::Reuse(index) => return Some(pool[index].clone()),
+        CopySlot::Reuse(index) => {
+            pool[index].last_used_ms.store(now_ms, Relaxed);
+            return Some(pool[index].clone());
+        }
         CopySlot::Replace(index) => Some(index),
         CopySlot::New => None,
     };
@@ -798,6 +809,7 @@ fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) ->
         depth: texture(&made_for[0], INPUT_REST)?,
         vectors: texture(&made_for[1], INPUT_REST)?,
         made_for,
+        last_used_ms: AtomicU64::new(now_ms),
     });
     COPIES_MADE.fetch_add(1, Relaxed);
     tracing::debug!(
@@ -1942,6 +1954,44 @@ fn trim_copies<T>(pool: &Mutex<Vec<Arc<T>>>, retry: &AtomicBool, idle: impl FnOn
         pool.extract_if(.., |pair| Arc::strong_count(pair) == 1).collect();
     retry.store(!pool.is_empty(), Release);
     drop(pool);
+    drop(detached);
+}
+
+fn trim_excess_slots<T>(
+    pool: &mut Vec<Arc<T>>,
+    keep: usize,
+    now_ms: u64,
+    last_used: impl Fn(&T) -> u64,
+) -> smallvec::SmallVec<[Arc<T>; COPY_SLOTS]> {
+    let mut detached = smallvec::SmallVec::new();
+    let mut i = 0;
+    while pool.len() > keep && i < pool.len() {
+        let idle = Arc::strong_count(&pool[i]) == 1
+            && now_ms.saturating_sub(last_used(&pool[i])) >= COPY_IDLE_MS;
+        if idle {
+            detached.push(pool.swap_remove(i));
+        } else {
+            i += 1;
+        }
+    }
+    detached
+}
+
+/// Drops spike-allocated idle FG input copy pairs that have sat unused for
+/// [`COPY_IDLE_MS`] while frame generation stays active. Called once a second
+/// from `host::sweep` so VRAM returns after temporary hitches without churning
+/// steady-state pairs.
+pub(crate) fn trim_idle_inputs(now_ms: u64) {
+    let over_target = crate::cardmem::figures()
+        .is_some_and(|f| f.budget != 0 && f.used >= f.target());
+    let keep = if over_target { COPY_STEADY_PRESSURE_SLOTS } else { COPY_STEADY_SLOTS };
+    let detached = {
+        let Ok(mut pool) = COPIES.try_lock() else { return };
+        if pool.len() <= keep {
+            return;
+        }
+        trim_excess_slots(&mut pool, keep, now_ms, |c| c.last_used_ms.load(Relaxed))
+    };
     drop(detached);
 }
 
@@ -3786,6 +3836,34 @@ mod tests {
         in_flight.pop();
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
+
+    #[test]
+    fn trim_excess_slots_drops_only_cold_idle_spike_slots() {
+        // (id, last_used_ms)
+        let mut pool: Vec<_> = [
+            (0usize, 1_000u64),
+            (1, 1_000),
+            (2, 15_000),
+            (3, 1_000),
+            (4, 1_000),
+            (5, 16_000),
+        ]
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+        // Hold slot 0 in-flight so it cannot be trimmed even though it is old.
+        let _in_flight = pool[0].clone();
+        let dropped = super::trim_excess_slots(&mut pool, super::COPY_STEADY_SLOTS, 20_000, |&(_, t)| t);
+        assert_eq!(pool.len(), super::COPY_STEADY_SLOTS);
+        assert_eq!(dropped.len(), 3);
+        let kept_ids: Vec<usize> = pool.iter().map(|s| s.0).collect();
+        assert!(kept_ids.contains(&0), "in-flight slot kept");
+        assert!(kept_ids.contains(&2), "warm slot kept");
+        assert!(kept_ids.contains(&5), "warm slot kept");
+        for d in dropped {
+            assert!(matches!(d.0, 1 | 3 | 4));
+        }
     }
 
     #[test]

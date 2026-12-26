@@ -982,6 +982,15 @@ fn pooled(n: usize) -> Vec<u8> {
 /// Maximum total capacity (64 MiB) and single-buffer ceiling retained in [`POOL`].
 const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
 
+/// Releases idle CPU snapshot buffers under host RAM pressure off-lock.
+pub(crate) fn trim_snapshot_pool() {
+    let dropped = {
+        let Ok(mut pool) = POOL.try_lock() else { return };
+        std::mem::take(&mut *pool)
+    };
+    drop(dropped);
+}
+
 /// Returns a snapshot buffer to the pool: refuses zero-capacity buffers and
 /// single buffers larger than [`SNAPSHOT_POOL_KEPT`], keeps at most 8 buffers
 /// totaling at most [`SNAPSHOT_POOL_KEPT`] bytes, and drops evictions outside
@@ -5181,12 +5190,16 @@ fn copy_off_lock() -> bool {
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
     crate::directslab::reclaim();
+    trim_uploads_with_pressure(finished, now, crate::ram::giving());
+}
+
+pub(crate) fn trim_uploads_with_pressure(finished: u64, now: u64, pressure: bool) {
     let released = match OWNED_SENDS.try_lock() {
-        Ok(mut sends) => sends.staging.trim(finished, now),
+        Ok(mut sends) => sends.staging.trim_with_pressure(finished, now, pressure),
         Err(_) => return,
     };
     if !released.is_empty() {
-        tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
+        tracing::debug!(arenas = released.len(), pressure, "buffer objects: released idle upload arenas");
         // SAFETY: plain queries of live buffers after unlocking OWNED_SENDS.
         crate::host::release_each(released, |arena| unsafe { arena.GetDesc() }.Width);
     }
