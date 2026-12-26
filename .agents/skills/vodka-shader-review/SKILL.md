@@ -1,6 +1,6 @@
 ---
 name: vodka-shader-review
-description: "Check VODKA shader translation, replacement and driver pipeline changes for rendering and cache regressions."
+description: "Check BOBA shader translation, replacement and driver pipeline changes for rendering and cache regressions."
 ---
 
 # Review shader behavior

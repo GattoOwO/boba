@@ -1,6 +1,6 @@
 ---
 name: sol-loop
-description: "Run a bounded GPT Sol review of a VODKA change only when the user explicitly requests Sol review or a Sol loop."
+description: "Run a bounded GPT Sol review of a BOBA change only when the user explicitly requests Sol review or a Sol loop."
 ---
 
 # Sol loop

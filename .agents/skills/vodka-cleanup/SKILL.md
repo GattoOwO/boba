@@ -1,6 +1,6 @@
 ---
 name: vodka-cleanup
-description: "Reclaim disk space from completed VODKA builds and benchmark runs while preserving active work, evidence, caches and rollback."
+description: "Reclaim disk space from completed BOBA builds and benchmark runs while preserving active work, evidence, caches and rollback."
 ---
 
 # Clean completed work

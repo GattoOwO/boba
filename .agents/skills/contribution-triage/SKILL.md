@@ -1,6 +1,6 @@
 ---
 name: contribution-triage
-description: "Assess VODKA PR eligibility or a backlog against CONTRIBUTING.md and prepare specific, evidence-based recommendations."
+description: "Assess BOBA PR eligibility or a backlog against CONTRIBUTING.md and prepare specific, evidence-based recommendations."
 ---
 
 # Triage contributions

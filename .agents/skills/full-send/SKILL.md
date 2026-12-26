@@ -1,6 +1,6 @@
 ---
 name: full-send
-description: "Coordinate an explicitly requested end-to-end VODKA change through proof, review and PR delivery, with a separate merge decision."
+description: "Coordinate an explicitly requested end-to-end BOBA change through proof, review and PR delivery, with a separate merge decision."
 ---
 
 # Full send

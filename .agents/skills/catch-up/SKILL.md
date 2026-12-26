@@ -1,9 +1,9 @@
 ---
 name: catch-up
-description: "Summarize a dormant VODKA thread, issue, branch or PR and recommend whether the work still matters."
+description: "Summarize a dormant BOBA thread, issue, branch or PR and recommend whether the work still matters."
 ---
 
-# Catch up on VODKA
+# Catch up on BOBA
 
 Stay read-only. For a T3 thread ID, use `t3_thread_read` first. Reconstruct the goal and latest user corrections, then compare the handoff with the current base, working diff, PR head, checks, reviews, issue status and overlapping work. Treat old summaries as leads. Label unavailable live information and distinguish observed proof from prior claims.
 

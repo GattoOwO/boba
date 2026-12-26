@@ -1,9 +1,9 @@
 ---
 name: modernize
-description: "Assess a stale VODKA PR against its current base, recommend whether to keep it, and refresh it when authorized."
+description: "Assess a stale BOBA PR against its current base, recommend whether to keep it, and refresh it when authorized."
 ---
 
-# Modernize a VODKA PR
+# Modernize a BOBA PR
 
 Apply [full-stop](../full-stop/SKILL.md) permissions. Record the PR link, author, head repository, branch and SHA, actual base SHA, merge base, review state and original intent. Compare the full proposed change with intervening base commits and competing fixes. Check for moved responsibilities, new invariants, obsolete paths and duplicate behavior even if Git reports no conflicts.
 

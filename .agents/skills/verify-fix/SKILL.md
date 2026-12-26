@@ -1,6 +1,6 @@
 ---
 name: verify-fix
-description: "Verify a VODKA bug fix independently against its baseline, including a negative control and the actual user path."
+description: "Verify a BOBA bug fix independently against its baseline, including a negative control and the actual user path."
 ---
 
 # Prove a fix

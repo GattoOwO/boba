@@ -1,13 +1,13 @@
 ---
 name: full-stop
-description: "Prepare a VODKA change for human merge. Use for an implementation handoff or a PR readiness check, never for incidental emphasis."
+description: "Prepare a BOBA change for human merge. Use for an implementation handoff or a PR readiness check, never for incidental emphasis."
 ---
 
 # Full stop
 
 Default to an open PR ready for a human to merge. For a readiness question, inspect and report only. If there is no PR and filing is outside scope, hand back the local diff or draft.
 
-## Authority for every VODKA workflow
+## Authority for every BOBA workflow
 
 A skill name grants no permissions. Follow the actual request and repository rules. Require explicit authorization for each action to change remotes, stage, commit, rebase, push (including force pushes), create or change a PR, post, merge, publish, perform destructive work or touch the active install. Do not run live tests or deploy without explicit authorization. Respect existing grants within scope. Questions and disagreements never trigger WIP, draft, title, queue or auto-merge changes.
 

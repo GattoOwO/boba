@@ -1,9 +1,9 @@
 ---
 name: file-pr
-description: "Draft, open or update a VODKA pull request using the public contribution rules, observed evidence and AI disclosure."
+description: "Draft, open or update a BOBA pull request using the public contribution rules, observed evidence and AI disclosure."
 ---
 
-# File a VODKA PR
+# File a BOBA PR
 
 Read `CONTRIBUTING.md` and `.github/pull_request_template.md` for the target repository. Check the actual base, head, existing PRs and complete diff. Keep one problem per PR. Confirm maintainer agreement first for new features, major design changes and platform support. Flag discrepancies before submission. Follow [full-stop](../full-stop/SKILL.md) permissions. Default to a draft in the reply. Creating, editing or publishing a PR requires explicit authorization for that action.
 

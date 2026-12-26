@@ -1,4 +1,4 @@
-# Contributing to VODKA
+# Contributing to BOBA
 
 The most useful contribution is a problem you can reproduce and a change someone else can verify. A good report, independent test or confirmation that a bug is fixed on the latest release can save as much review time as a patch.
 

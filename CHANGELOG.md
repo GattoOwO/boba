@@ -1,6 +1,49 @@
 # Changelog
 
-## 0.9.1 - Raw reflections, faster driving streaming, road and shadow fixes
+## BOBA 1.0.5 - 1-hour crash fix, 8 GB settings-change heap reuse, smoother compaction & ESC Exit to Desktop
+
+**Upgrading from BOBA 1.0.2–1.0.4.** Zero shader rebuild: `shader-key` (`50b0c247e2849ec4`, 25,904 programs) and `BOBA_PIPELINE_ABI_HASH` are unchanged, so both your shader cache and `warm-manifest-v2` carry over untouched. Users on `v1.0.3+` receive the 1-click **Update & Restart** banner automatically in `boba-launcher.exe`.
+
+- **1-hour crash prevention (`smallpool.rs`, `LARP_SMALLPOOL_SCALE`)**: scales the title's 16-byte pool 4x at boot (≤512 KiB RAM, fail-closed signature check) to prevent `0x80000003` at `+0x3e425da` (ported from `larp-more-better` PR `#873` by `davemathews12`, disassembly `@xd2333`).
+- **Stay out of 3–5 FPS after settings changes on 8 GB GPUs (`poolheap.rs`)**: reuses the replaced alias-pool `ID3D12Heap` (keeping `HIGH` residency and exact `hostmem` tracking) instead of allocating a second 400–950 MB heap beside a still-live one (ported from `larp-more-better` PR `#854` by `relaymlg` & `LaciaMemeFrame`).
+- **Chunked mip-compaction scanning (`mips/maintenance.rs`)**: scans 1,024 slots per `MIPS` read hold with 1 ms background worker pauses and drops rejected `Arc<Hosted>` groups off-lock (ported from `larp-more-better` PR `#890` by `davemathews12`).
+- **Post-warmup late DXIL shedding (`pipeline/make.rs`)**: sheds late trickle-compiled translated shader code on a `THREAD_PRIORITY_LOWEST` thread without touching `pipeline.rs` or `BOBA_PIPELINE_ABI_HASH` (ported from `larp-more-better` PR `#891` by `davemathews12`).
+- **Single-copy linear Bink video uploads (`texevents.rs`)**: copies matching linear video planes straight into upload memory once instead of double-copying through scratch (ported from `larp-more-better` PR `#871` by `davemathews12`).
+- **Bound-snapshot raw-reflection view reads (`draw.rs`)**: prefers captured `Built::records` views over live descriptor table reads for raw reflection passes (ported from `larp-more-better` PR `#855` by `ntsthay` & `LaciaMemeFrame`).
+- **Native ESC pause menu "Exit to Desktop" (`native_pause` / `scriptevents.rs`, `LARP_ESC_EXIT`)**: adds a confirmed **Exit to Desktop** entry with active-save guard and dialog input gating in the main ESC pause menu (ported from `larp-more-better` PR `#867` by `Anon0ne`).
+- **Opt-in Reflex intra-frame sleep weighting (`reflex.rs`, `LARP_REFLEX_MIN_QUEUE=1`)**: default OFF until paired A/B verified; includes safe driver-refusal fallback and Streamline re-apply (ported from `larp-more-better` PR `#882` by `Erfan-XRay` & `davemathews12`).
+
+## BOBA 1.0.4 - Direct-list in-order `raw_reflections` RR & gentler 8 GB `FgReserve` thinning
+
+- **In-order `raw_reflections` Ray Reconstruction on direct command lists (`LARP_DEFER_LISTS=0`)**: splits direct `HostList` recording cleanly at `defer_rr_evaluate`, preserves barrier layouts and query ownership across segments, executes deferred RR evaluates in strict GPU submission order (`finalize_direct_submitted`), and stamps monotonic submission order onto direct `HostList` captures (`surfaces::Place`) — fixing driving/tunnel lighting flicker, `own_camera` misses, and dropped glass/water reflection guides while keeping zero `thin_wait_ms` hitches.
+- **Gentler `FgReserve` VRAM mip thinning (`cardmem.rs`)**: lowered `CardPressure::FgReserve` floor from level 2 (`[2, 1, 1, 0]`) to level 1 (`[1, 1, 0, 0]`) so 8 GB GPUs running Frame Generation keep mid-distance and near textures full-res while VRAM still has headroom, leaving `Margin`, `Sustained`, and `OverBudget` unchanged.
+
+## BOBA 1.0.3 - Built-in GitHub auto-updater & rollback (`GattoOwO/boba`)
+
+- Re-enabled and hardened `boba-launcher.exe`'s automatic self-updater and version rollback strictly against `https://github.com/GattoOwO/boba` Releases (zero discontinued third-party hosts).
+- Verifies `SHA256SUMS.txt`, paired `BOBA-BUILD-ID` stamps, and `VS_VERSION_INFO`, atomically replacing `boba.exe`, `boba-launcher.exe`, and `shader-replace/` while preserving saves, settings, caches, and vendor runtimes.
+- Added a rate-limit-free `github.com` `/releases/latest` + `HEAD` + `/releases.atom` fallback so automatic updates and rollback work reliably behind VPNs and shared-IP CGNAT.
+
+## BOBA 1.0.2 - Faster warm shader loading & update-resilient warm manifest
+
+- Keyed `warm-manifest-v2` to a compile-time SHA-256 hash of shader translation and pipeline ABI sources (`BOBA_PIPELINE_ABI_HASH` in `crates/larp-gpu/build.rs`) so non-shader BOBA updates reuse `warm-manifest-v2` immediately.
+- Unlocked 6–8+ warm-start pipeline workers on 16 GB PCs (while parking immediately under RAM pressure) and scaled `DiskIndex::scan` up to 16 threads.
+
+## BOBA 1.0.1 - Baked smoothness defaults & universal `x86-64-v3` Fat-LTO build
+
+- Baked smoothness defaults into the runtime (all independently overridable without touching the shader cache): `LARP_DEFER_LISTS=0`, `LARP_TUPDATE_HLE=1`, `LARP_JOIN_WAKE_LEAN=1`, `LARP_HIRES_SLEEP=1`, `LARP_FAST_SCAN_4D9D9F0=1`, and `LARP_RT_COLLECTOR_PREFETCH=1`.
+- Fixed launcher shader-pack digest alignment and switched release builds to universal `x86-64-v3` + Fat-LTO with runtime AVX-512F / AVX2+FMA+POPCNT dispatch.
+
+## BOBA 1.0.0 - Initial BOBA release (offline-hardened runtime, launcher & upstream ports)
+
+- Rebranded runtime and Tauri v2 desktop launcher to **BOBA** (`boba.exe`, `boba-launcher.exe`) on top of upstream VODKA `v0.9.1`, removing discontinued upstream endpoints.
+- Selectively ported GPL-3.0-or-later improvements from **PengVIn** (`LARP_PENGVIN_MIXER`, `_JOBS`, `_VISIBILITY`, `_CONTENTION`), **larp-more-better** (AVX-512/AVX2 occlusion rasterizer, `T_Update` HLE, join-wake, wide-small shadow, DPI awareness, event-driven GameInput arrivals, DXGI memory reservation, loaded-texture dedup), **Tequila** (`LARP_TITLE_MIP_BIAS`, `LARP_CARD_AWAKE`), and **VIctory Bogdy** (`LARP_HAIR_SUN_SHADOW`, `LARP_HIRES_SLEEP`).
+
+---
+
+## Upstream VODKA History (v0.1.0–v0.9.1)
+
+### 0.9.1 - Raw reflections, faster driving streaming, road and shadow fixes
 
 ⚠️ AMD Radeon support is experimental (RDNA 2 or newer). Even high-end GPUs may crash, show missing textures or fail to start. Start with FSR and frame generation off.
 

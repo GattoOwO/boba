@@ -1,9 +1,9 @@
 ---
 name: babysit-pr
-description: "Watch a VODKA pull request through CI and review when monitoring was requested or authorized work depends on pending results."
+description: "Watch a BOBA pull request through CI and review when monitoring was requested or authorized work depends on pending results."
 ---
 
-# Watch a VODKA PR
+# Watch a BOBA PR
 
 Follow [full-stop](../full-stop/SKILL.md) permissions. Monitoring alone authorizes observation. Check the live URL, head and base SHAs, draft status, mergeability, required checks, reviews and unresolved threads. Use native PR tools and `ci_logs` where available. Match failures to the current head and distinguish product failures from infrastructure problems. Verify bot claims against code and account for unresolved human objections.
 

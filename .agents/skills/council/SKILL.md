@@ -1,6 +1,6 @@
 ---
 name: council
-description: "Route an explicit request for a VODKA council or multi-model review to the repository council workflow."
+description: "Route an explicit request for a BOBA council or multi-model review to the repository council workflow."
 ---
 
 # Council

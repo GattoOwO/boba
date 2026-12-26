@@ -1,6 +1,6 @@
 ---
 name: vodka-benchmark
-description: "Run or assess a controlled VODKA performance comparison with frame-time and cache evidence."
+description: "Run or assess a controlled BOBA performance comparison with frame-time and cache evidence."
 ---
 
 # Compare builds

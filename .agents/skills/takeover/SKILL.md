@@ -1,9 +1,9 @@
 ---
 name: takeover
-description: "Continue an existing VODKA PR, branch or agent handoff when asked to take responsibility for finishing it."
+description: "Continue an existing BOBA PR, branch or agent handoff when asked to take responsibility for finishing it."
 ---
 
-# Take over VODKA work
+# Take over BOBA work
 
 Read the original request, later corrections, source PR or thread, review findings and complete diff. Match the handoff to the actual repository, base, contributor head SHA and uncommitted edits. For a T3 thread ID, read the thread first. Link a PR immediately on takeover with `link_pull_request` and the full URL where available.
 

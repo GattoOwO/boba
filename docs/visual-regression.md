@@ -122,8 +122,8 @@ Stop on any failed collection. The collector prints the exact child path on succ
 $run = './scripts/virage/run-vodka-virage.ps1'
 $common = @{Profile=$profile; SuiteRoot=$suite; VirageDir=$virage; GameExe=$game; RunsDir=$private;
             CacheDir=$seed; TitleSettingsDir=$settings; DlssDir=$runtime; RuntimeSha256=$runtimePin}
-$a = @{Executable=(Join-Path $stageA 'vodka.exe'); Inventory=$inventoryA}
-$b = @{Executable=(Join-Path $stageB 'vodka.exe'); Inventory=$inventoryB}
+$a = @{Executable=(Join-Path $stageA 'boba.exe'); Inventory=$inventoryA}
+$b = @{Executable=(Join-Path $stageB 'boba.exe'); Inventory=$inventoryB}
 $scored = 'vodka-gate'
 $visual = 'vodka-visual-all-zones'
 $A1 = & $run @common @a -Role A -Track $scored

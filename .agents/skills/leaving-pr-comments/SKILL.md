@@ -1,9 +1,9 @@
 ---
 name: leaving-pr-comments
-description: "Draft a VODKA PR comment, inline review or thread reply on the user’s behalf, or post one when explicitly authorized."
+description: "Draft a BOBA PR comment, inline review or thread reply on the user’s behalf, or post one when explicitly authorized."
 ---
 
-# VODKA PR comments
+# BOBA PR comments
 
 Read the live thread, current head and cited lines. Address the question directly, credit the original contributor and cite observed behavior, a check or a code location. Identify unverified judgments. Recheck old findings against the current diff.
 
