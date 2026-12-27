@@ -421,6 +421,79 @@ unsafe fn call_stub_with(memory: &impl Memory, target: usize, old: &[u8], stub: 
     unsafe { patch_with(memory, target, old, &new) }
 }
 
+/// Encodes an unconditional x86-64 zero-clobber indirect jump (`jmp qword ptr [rip + 0]; <target>`).
+pub fn absolute_jump(target: usize) -> [u8; 14] {
+    let mut out = [0u8; 14];
+    out[..6].copy_from_slice(&JUMP);
+    out[6..].copy_from_slice(&(target as u64).to_le_bytes());
+    out
+}
+
+/// Puts `stub` (position-independent code that jumps back to verified title
+/// continuations) in a page of ours near `target` and writes a 5-byte `jmp rel32`
+/// (`E9 disp32`) to it over the instructions `old` there (whole instructions,
+/// five bytes or more; any trailing bytes become `nop`).
+///
+/// # Safety
+/// `target` is mapped code whose bytes `old` are whole instructions that no
+/// branch enters except at their first; `stub` preserves every live register
+/// required by the continuations it jumps to; no thread is executing those bytes.
+pub unsafe fn jump_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), DetourError> {
+    // SAFETY: as this function's contract.
+    unsafe { jump_stub_with(&System, target, old, stub) }
+}
+
+unsafe fn jump_stub_with(memory: &impl Memory, target: usize, old: &[u8], stub: &[u8]) -> Result<(), DetourError> {
+    if !(5..=64).contains(&old.len()) {
+        return Err(DetourError::Length(old.len()));
+    }
+    if stub.is_empty() {
+        return Err(DetourError::Length(0));
+    }
+    let room = stub.len().next_multiple_of(SLOT);
+    if room > PAGE {
+        return Err(DetourError::Length(stub.len()));
+    }
+    let at = {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + room <= PAGE;
+        let index = match pages.iter().position(serves) {
+            Some(index) => index,
+            None => {
+                let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))?;
+                pages.push((page as usize, 0));
+                pages.len() - 1
+            }
+        };
+        let (page, used) = pages[index];
+        // SAFETY: room of ours in one page, which nothing runs yet; what else is in the page can go
+        // on running meanwhile.
+        unsafe { write_code(memory, page + used, stub, Some(PAGE_EXECUTE_READ)) }?;
+        pages[index].1 = used + room;
+        page + used
+    };
+    let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
+    let mut new = vec![0x90u8; old.len()];
+    new[0] = 0xE9;
+    new[1..5].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: as this function's contract.
+    unsafe { patch_with(memory, target, old, &new) }
+}
+
+/// Restores `original` bytes at `target` (used to roll back an incomplete
+/// multi-site patch before title code starts).
+///
+/// # Safety
+/// `target..target + original.len()` is mapped idle code previously patched by
+/// this loader before any title thread executes it.
+pub unsafe fn restore_bytes(target: usize, original: &[u8]) -> Result<(), DetourError> {
+    if original.is_empty() {
+        return Err(DetourError::Length(0));
+    }
+    // SAFETY: as this function's contract.
+    unsafe { write_code(&System, target, original, None) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,5 +597,26 @@ mod tests {
         // SAFETY: as above.
         unsafe { call_stub_with(&Failing::at(&[]), page, &OLD, &stub) }.unwrap();
         assert_eq!(bytes()[0], 0xe8);
+    }
+
+    #[test]
+    fn jump_stub_handles_23_byte_span_and_restores_cleanly() {
+        const OLD: [u8; 23] = [0x90; 23];
+        // SAFETY: a fresh executable page of ours that nothing runs.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(page, 0);
+            std::ptr::copy_nonoverlapping(OLD.as_ptr(), page as *mut u8, OLD.len());
+            // `mov eax, 42; ret`
+            let stub = [0xb8, 42, 0, 0, 0, 0xc3];
+            jump_stub(page, &OLD, &stub).unwrap();
+            let patched = std::slice::from_raw_parts(page as *const u8, OLD.len());
+            assert_eq!(patched[0], 0xe9);
+            assert!(patched[5..].iter().all(|&b| b == 0x90));
+            let f: extern "C" fn() -> u32 = std::mem::transmute(page);
+            assert_eq!(f(), 42);
+            restore_bytes(page, &OLD).unwrap();
+            assert_eq!(std::slice::from_raw_parts(page as *const u8, OLD.len()), &OLD);
+        }
     }
 }

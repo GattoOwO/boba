@@ -308,33 +308,18 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 /// heaps, `taken` of them in pieces. Past [`COMPACT_SLACK_BLOCKS`] heaps'
 /// worth and a quarter of the heaps, the free space is stranded in heaps
 /// that hold a few textures each. With the card past its target
-/// (`card_over`), the quarter is not waited for: the streaming pressure
-/// thins textures then. Only past the budget do we accept two blocks
-/// of slack, leaving one spare after reclaiming a whole block.
+/// (`card_over`), accept two blocks of slack immediately (LMB #822) so a
+/// stranded block can be reclaimed before hitting WDDM budget overrun.
 /// (LarpCity PR #5691: heap compaction.)
 pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
-    compaction_wanted_with(heaps, taken, block, card_over, || {
-        crate::cardmem::figures().is_some_and(|f| f.over_budget())
-    })
-}
-
-fn compaction_wanted_with(
-    heaps: u64,
-    taken: u64,
-    block: u64,
-    card_over: bool,
-    over_budget: impl FnOnce() -> bool,
-) -> bool {
     let free = heaps.saturating_sub(taken);
     if block == 0 || free < 2 * block {
         return false;
     }
-    if free >= block * COMPACT_SLACK_BLOCKS {
-        return card_over || free * 4 >= heaps;
+    if card_over {
+        return true;
     }
-    // The caller reports crossing the target. Only query the budget in
-    // the narrow range where the answer changes the decision.
-    card_over && over_budget()
+    free >= block * COMPACT_SLACK_BLOCKS && free * 4 >= heaps
 }
 
 /// [`compaction_wanted`]'s free space, in heaps. (LarpCity PR #5691.)
@@ -448,16 +433,18 @@ mod tests {
     }
 
     #[test]
-    fn two_blocks_of_slack_trigger_compaction_only_past_budget() {
+    fn two_blocks_of_slack_trigger_compaction_when_over_target() {
         const B: u64 = BLOCK_COMPACT;
-        let wanted = |free, over_budget| compaction_wanted_with(40 * B, 40 * B - free, B, true, || over_budget);
+        let wanted = |free, card_over| compaction_wanted(40 * B, 40 * B - free, B, card_over);
         assert!(!wanted(2 * B - 1, true));
         assert!(wanted(2 * B, true));
         assert!(!wanted(2 * B, false));
+        assert!(wanted(3 * B - 1, true));
         assert!(!wanted(3 * B - 1, false));
-        assert!(wanted(3 * B, false));
-        assert!(!compaction_wanted_with(8 * B, 6 * B, B, false, || unreachable!()));
-        assert!(compaction_wanted_with(12 * B, 9 * B, B, false, || unreachable!()));
+        assert!(wanted(3 * B, true));
+        assert!(!wanted(3 * B, false));
+        assert!(!compaction_wanted(8 * B, 6 * B, B, false));
+        assert!(compaction_wanted(12 * B, 9 * B, B, false));
     }
 
     unsafe extern "C" {
@@ -576,8 +563,8 @@ mod tests {
         let block = select_block_size(None, Some(launch));
         assert_eq!(block, BLOCK);
         assert!(compaction_wanted(1408 << 20, 1033 << 20, block, true));
-        assert!(!compaction_wanted_with(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, || false));
-        assert!(compaction_wanted_with(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, || true));
+        assert!(compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true));
+        assert!(!compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, false));
     }
 
     #[test]

@@ -83,6 +83,20 @@ pub(super) fn flush_on_console_event() {
     }
 }
 
+/// Accepts a commit that takes `time` and then runs `landed`.
+#[cfg(test)]
+pub(super) fn accept_slow_commit(time: std::time::Duration, landed: fn()) {
+    let hr = SAVES.schedule(
+        || Ok(|_: HRESULT| None),
+        move |_turn| {
+            std::thread::sleep(time);
+            landed();
+            S_OK
+        },
+    );
+    assert_eq!(hr, S_OK);
+}
+
 /// Whether a save update is currently queued or writing to disk.
 pub(crate) fn save_pending() -> bool {
     !SAVES.flush(std::time::Duration::ZERO)

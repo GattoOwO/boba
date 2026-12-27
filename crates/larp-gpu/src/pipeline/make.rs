@@ -4329,8 +4329,15 @@ impl ShedAgain {
     }
 }
 
+fn prune_pipeline_names() {
+    if let Some(map) = PIPELINE_NAMES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        map.retain(|_, weak| weak.strong_count() > 0);
+    }
+}
+
 fn shed_dxil_and_arm() {
     super::shed_dxil();
+    prune_pipeline_names();
     SHED_AGAIN.ended(super::kept()[3], crate::host::now_ms());
 }
 

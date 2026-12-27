@@ -2938,8 +2938,16 @@ impl Store {
             return;
         }
         let Some(holes) = holes() else { return };
-        let mut short = kept_deficit(asked, going, holes);
-        while short > 0 {
+        let short = kept_deficit(asked, going, holes);
+        let floor = figures.map_or(0, |f| {
+            let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+            trim_floor(dedicated, f.used, f.base_target(), f.reserve(), self.limit, kept_floor())
+        });
+        self.drop_for(frame, short, floor, retired);
+    }
+
+    fn drop_for(&mut self, frame: u64, mut short: u64, floor: u64, retired: &mut Vec<Stored>) {
+        while short > 0 && self.kept_bytes > floor {
             let Some(bytes) = self.drop_oldest(frame, retired) else { break };
             short = short.saturating_sub(bytes);
         }
@@ -3042,6 +3050,59 @@ pub(crate) fn kept_cap() -> Option<u64> {
 
 fn parse_kept_cap(value: &str) -> Option<u64> {
     value.trim().parse::<u64>().ok()?.checked_mul(1 << 20)
+}
+
+/// Cards under 19.5 GiB retain a small kept-mip floor while card usage stays
+/// at or under `base_target`, adapted from `larp-more-better` PR #879
+/// (`@davemathews12`, GPL-3.0-or-later).
+const SMALL_CARD_FLOOR_THRESHOLD: u64 = (19 << 30) + (512 << 20);
+
+/// `LARP_KEPT_FLOOR_MB=<n>`: explicit override for the kept-mip floor kept
+/// during reserve trims, in MiB (`0` allows draining all kept mips even while
+/// under target).
+fn kept_floor() -> Option<u64> {
+    static FLOOR: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let floor = parse_kept_floor(std::env::var("LARP_KEPT_FLOOR_MB").ok().as_deref());
+        if let Some(bytes) = floor {
+            tracing::info!(
+                mb = bytes >> 20,
+                "kept mip levels: retention floor of reserve trims (LARP_KEPT_FLOOR_MB)"
+            );
+        }
+        floor
+    })
+}
+
+fn parse_kept_floor(value: Option<&str>) -> Option<u64> {
+    let mb: u64 = value?.trim().parse().ok()?;
+    Some(mb.min(1 << 20) << 20)
+}
+
+/// Kept textures spared during reserve trimming while `used <= target` on
+/// cards below [`SMALL_CARD_FLOOR_THRESHOLD`]: a quarter of `reserve`; once
+/// usage crosses `target`, none (`0`) so over-budget eviction drains fully.
+fn kept_under_target(used: u64, target: u64, reserve: u64) -> u64 {
+    if used > target { 0 } else { reserve / 4 }
+}
+
+fn trim_floor(
+    dedicated: u64,
+    used: u64,
+    target: u64,
+    reserve: u64,
+    limit: u64,
+    override_floor: Option<u64>,
+) -> u64 {
+    override_floor
+        .unwrap_or_else(|| {
+            if dedicated > 0 && dedicated < SMALL_CARD_FLOOR_THRESHOLD {
+                kept_under_target(used, target, reserve)
+            } else {
+                0
+            }
+        })
+        .min(limit)
 }
 
 /// The bytes of the kept textures (`crate::hostmem`'s line), read lock-free.
@@ -5468,8 +5529,9 @@ mod row_tests {
 #[cfg(test)]
 mod kept_limit_tests {
     use super::{
-        AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, credits_holes,
-        kept_budget, kept_cap, kept_deficit, kept_limit, try_trim,
+        AtomicU64, CompactionMode, Mips, Relaxed, RwLock, SMALL_CARD_FLOOR_THRESHOLD, compaction_mode,
+        compaction_pressure, credits_holes, kept_budget, kept_cap, kept_deficit, kept_limit,
+        kept_under_target, parse_kept_floor, trim_floor, try_trim,
     };
     use crate::cardmem::{Figures, TEST_GENERATED_EACH, compaction_threshold_for};
 
@@ -5538,6 +5600,55 @@ mod kept_limit_tests {
                 assert_eq!(result, Some((kept_limit(f.target(), cap), asked)));
             }
         }
+    }
+
+    #[test]
+    fn kept_floor_protects_small_cards_under_target_and_drains_past_target() {
+        assert_eq!(parse_kept_floor(None), None);
+        assert_eq!(parse_kept_floor(Some("0")), Some(0));
+        assert_eq!(parse_kept_floor(Some(" 256 ")), Some(256 << 20));
+        assert_eq!(parse_kept_floor(Some("invalid")), None);
+
+        for budget_mb in [3_300u64, 5_200, 6_837, 9_100, 14_500] {
+            let f = Figures { budget: budget_mb << 20, system: budget_mb << 20, used: 0 };
+            let target = f.base_target();
+            let reserve = f.reserve();
+            let limit = kept_limit(target, None);
+            let small_card = (budget_mb + 1_000) << 20;
+
+            assert_eq!(kept_under_target(target + 1, target, reserve), 0);
+            let floor = trim_floor(small_card, target, target, reserve, limit, None);
+            assert!(floor >= 64 << 20);
+            assert!(floor * 3 <= limit * 2, "{budget_mb} MB: floor {} of {}", floor >> 20, limit >> 20);
+            // Over target drains to zero.
+            assert_eq!(trim_floor(small_card, target + 1, target, reserve, limit, None), 0);
+            // Large cards (>= 19.5 GiB) and unknown cards keep zero floor.
+            assert_eq!(trim_floor(SMALL_CARD_FLOOR_THRESHOLD, target, target, reserve, limit, None), 0);
+            assert_eq!(trim_floor(0, target, target, reserve, limit, None), 0);
+            // Explicit LARP_KEPT_FLOOR_MB overrides the automatic policy (clamped to limit).
+            assert_eq!(trim_floor(small_card, target, target, reserve, limit, Some(0)), 0);
+            assert_eq!(trim_floor(small_card, target + 1, target, reserve, limit, Some(limit + 1)), limit);
+        }
+
+        // Exercise Store::drop_for directly on an 8 GB card under target.
+        let mut store = super::Store::default();
+        let entry = 16 << 20;
+        for i in 1..=16u64 {
+            keep(&mut store, i, entry);
+        }
+        let mut retired = Vec::new();
+        let floor = kept_under_target(6_160 << 20, 6_623 << 20, 427 << 20);
+        store.drop_for(10, 200 << 20, floor, &mut retired);
+        assert!(
+            store.kept_bytes <= floor && store.kept_bytes > floor.saturating_sub(entry),
+            "kept_bytes={} floor={} entry={}",
+            store.kept_bytes,
+            floor,
+            entry
+        );
+        // Crossing over target drops the rest when short requires it.
+        store.drop_for(11, 200 << 20, 0, &mut retired);
+        assert_eq!(store.kept_bytes, 0);
     }
 
     #[test]

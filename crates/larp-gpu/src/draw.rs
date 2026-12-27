@@ -5126,6 +5126,22 @@ impl Seen {
         self.empty_list_bits();
     }
 
+    /// Empties all bitsets and releases oversized backing storage so pooled
+    /// `State` instances never hoard megabytes after a single high-slot draw.
+    fn reuse(&mut self) {
+        (self.live, self.list, self.refresh, self.textures) = (0, 0, 0, 0);
+        self.named.reuse();
+        self.read.reuse();
+        self.write.reuse();
+        self.texture.reuse();
+        self.owned_read.reuse();
+        self.owned_write.reuse();
+        self.object_read.reuse();
+        self.buffers_emptied += 1;
+        self.textures_emptied += 1;
+        self.objects_emptied += 1;
+    }
+
     /// Every made-readable bit, at another host list or serial.
     fn empty_list_bits(&mut self) {
         self.read.clear();
@@ -5340,6 +5356,40 @@ impl Bits {
         }
         self.set.clear();
     }
+
+    /// Clears all set bits and drops oversized backing buffers (`> 8 KiB`,
+    /// 65,536 bits) across `State::clear()` so up to 448 pooled `State`s do
+    /// not permanently retain multi-hundred-KiB bitsets.
+    fn reuse(&mut self) {
+        const KEEP_WORDS: usize = (8 << 10) / size_of::<u64>();
+        if self.words.capacity() > KEEP_WORDS {
+            self.words = Vec::new();
+            self.set = Vec::new();
+        } else {
+            self.clear();
+            crate::host::Reuse::reuse(&mut self.set);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn bits_reuse_keeps_small_storage_and_sheds_oversized_bitsets() {
+    let mut bits = Bits::default();
+    bits.set(128);
+    assert!(bits.test(128));
+    bits.reuse();
+    assert!(!bits.test(128));
+    assert!(bits.words.capacity() > 0, "small bitsets keep warm storage");
+
+    // Touching a high staged-descriptor slot index grows `words` past 8 KiB.
+    bits.set(200_000);
+    assert!(bits.test(200_000));
+    assert!(bits.words.capacity() * size_of::<u64>() > (8 << 10));
+    bits.reuse();
+    assert!(!bits.test(200_000));
+    assert_eq!(bits.words.capacity(), 0);
+    assert_eq!(bits.set.capacity(), 0);
 }
 
 /// Single dynamic slots a list takes at a time (`State::single`).
@@ -6251,6 +6301,41 @@ impl WatchSlots {
     }
 }
 
+/// Number of shards for [`Picks`]'s `only_held` snapshot cache so adding or
+/// removing one dynamic copy only rebuilds ~1/64th of the held copies
+/// (ported from VIctory Bogdy PR #654 by `@EmoIce`, GPL-3.0-or-later).
+const HELD_SHARDS: usize = 64;
+
+#[inline]
+fn held_shard(key: usize) -> usize {
+    ((key >> 6) ^ (key >> 13)) & (HELD_SHARDS - 1)
+}
+
+/// Immutable classification of a picked host copy for partitioning [`Picks`]'s
+/// published snapshots between `only_held` and refreshable copies.
+trait SpanClass {
+    fn is_only_held(&self) -> bool {
+        false
+    }
+    fn uploaded_object(&self) -> Option<&std::sync::Arc<crate::bufobj::Object>> {
+        None
+    }
+}
+
+impl SpanClass for crate::shadow::Shadow {
+    #[inline]
+    fn is_only_held(&self) -> bool {
+        self.only_held()
+    }
+    #[inline]
+    fn uploaded_object(&self) -> Option<&std::sync::Arc<crate::bufobj::Object>> {
+        crate::shadow::Shadow::uploaded_object(self)
+    }
+}
+
+impl SpanClass for u32 {}
+impl SpanClass for () {}
+
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
@@ -6281,9 +6366,23 @@ struct Picks<T = crate::shadow::Shadow> {
     /// The slots whose view reads a copy.
     views: u32,
     /// Cached snapshot of `(shadow, min_from, max_to)` for every entry in
-    /// `spans`. Adding/removing a copy or moving an outer endpoint clears
-    /// the cache immediately. A pass already using the old slice owns its own reference.
+    /// `spans` (diagnostics builds and unit tests). Adding/removing a copy or
+    /// moving an outer endpoint clears the cache immediately.
     published: Option<std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>>,
+    /// Sharded keys of `only_held` copies present in `spans`.
+    held_keys: [crate::host::FastSet<usize>; HELD_SHARDS],
+    /// Per-shard cached `Arc<[Arc<T>]>` for `only_held` copies; invalidated
+    /// only when an `only_held` copy is inserted into or removed from that shard.
+    held_shards: [Option<std::sync::Arc<[std::sync::Arc<T>]>>; HELD_SHARDS],
+    /// Cached outer sharded snapshot of all `only_held` copies.
+    published_held: Option<std::sync::Arc<[std::sync::Arc<[std::sync::Arc<T>]>]>>,
+    /// Keys of non-`only_held` (`!is_only_held()`) copies in `spans`.
+    refresh_keys: crate::host::FastSet<usize>,
+    /// Cached snapshot of `(shadow, min_from, max_to)` for `!is_only_held()`
+    /// copies only.
+    published_refresh: Option<std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>>,
+    /// Active `bufobj::Object` pointer -> count of `only_held` spans naming it.
+    uploaded_counts: crate::host::FastMap<usize, u32>,
 }
 
 impl<T> Default for Picks<T> {
@@ -6302,6 +6401,12 @@ impl<T> Default for Picks<T> {
             spans: Default::default(),
             views: 0,
             published: None,
+            held_keys: std::array::from_fn(|_| Default::default()),
+            held_shards: std::array::from_fn(|_| None),
+            published_held: None,
+            refresh_keys: Default::default(),
+            published_refresh: None,
+            uploaded_counts: Default::default(),
         }
     }
 }
@@ -6438,13 +6543,18 @@ impl<T> Picks<T> {
         }
     }
 
-    fn take(&mut self, slot: u32) -> Option<Picked<T>> {
+    fn take(&mut self, slot: u32) -> Option<Picked<T>>
+    where
+        T: SpanClass,
+    {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
             self.by_entry.remove(&(entry, slot));
         }
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let mut removed_span = false;
+            let mut bounds_changed = false;
             if let Some(span) = self.spans.get_mut(&key) {
                 let mut from_removed = false;
                 if let Some(n) = span.from.get_mut(from) {
@@ -6463,19 +6573,45 @@ impl<T> Picks<T> {
                     }
                 }
                 if span.from.is_empty() {
-                    self.spans.remove(&key);
-                    self.published = None;
+                    removed_span = true;
                 } else {
                     if from_removed && *from == span.min_from {
                         span.min_from = *span.from.keys().next().unwrap();
-                        self.published = None;
+                        bounds_changed = true;
                     }
                     if to_removed && *to == span.max_to {
                         span.max_to = *span.to.keys().next_back().unwrap();
-                        self.published = None;
+                        bounds_changed = true;
                     }
                 }
                 self.views -= 1;
+            }
+            if removed_span {
+                self.spans.remove(&key);
+                self.published = None;
+                if shadow.is_only_held() {
+                    let shard = held_shard(key);
+                    self.held_keys[shard].remove(&key);
+                    self.held_shards[shard] = None;
+                    self.published_held = None;
+                    if let Some(obj) = shadow.uploaded_object() {
+                        let obj_key = std::sync::Arc::as_ptr(obj) as usize;
+                        if let HashEntry::Occupied(mut count) = self.uploaded_counts.entry(obj_key) {
+                            *count.get_mut() -= 1;
+                            if *count.get() == 0 {
+                                count.remove();
+                            }
+                        }
+                    }
+                } else {
+                    self.refresh_keys.remove(&key);
+                    self.published_refresh = None;
+                }
+            } else if bounds_changed {
+                self.published = None;
+                if !shadow.is_only_held() {
+                    self.published_refresh = None;
+                }
             }
         }
         if let HashEntry::Occupied(mut watch) = self.by_watch.entry(was.watch)
@@ -6487,7 +6623,10 @@ impl<T> Picks<T> {
         Some(was)
     }
 
-    fn put(&mut self, slot: u32, picked: Picked<T>) {
+    fn put(&mut self, slot: u32, picked: Picked<T>)
+    where
+        T: SpanClass,
+    {
         if let Some(entry) = picked.entry {
             self.by_entry.insert((entry, slot));
         }
@@ -6496,13 +6635,20 @@ impl<T> Picks<T> {
             if let Some(span) = self.spans.get_mut(&key) {
                 *span.from.entry(*from).or_default() += 1;
                 *span.to.entry(*to).or_default() += 1;
+                let mut bounds_changed = false;
                 if *from < span.min_from {
                     span.min_from = *from;
-                    self.published = None;
+                    bounds_changed = true;
                 }
                 if *to > span.max_to {
                     span.max_to = *to;
+                    bounds_changed = true;
+                }
+                if bounds_changed {
                     self.published = None;
+                    if !shadow.is_only_held() {
+                        self.published_refresh = None;
+                    }
                 }
             } else {
                 let mut from_map = std::collections::BTreeMap::new();
@@ -6514,6 +6660,19 @@ impl<T> Picks<T> {
                     Span { shadow: shadow.clone(), from: from_map, to: to_map, min_from: *from, max_to: *to },
                 );
                 self.published = None;
+                if shadow.is_only_held() {
+                    let shard = held_shard(key);
+                    self.held_keys[shard].insert(key);
+                    self.held_shards[shard] = None;
+                    self.published_held = None;
+                    if let Some(obj) = shadow.uploaded_object() {
+                        let obj_key = std::sync::Arc::as_ptr(obj) as usize;
+                        *self.uploaded_counts.entry(obj_key).or_default() += 1;
+                    }
+                } else {
+                    self.refresh_keys.insert(key);
+                    self.published_refresh = None;
+                }
             }
             self.views += 1;
         }
@@ -6534,7 +6693,10 @@ impl<T> Picks<T> {
         slot: u32,
         mirrored: Mirrored,
         inspect: impl FnOnce(&Self, Option<View>, Option<BufferCopy>) -> Option<Picked<T>>,
-    ) {
+    )
+    where
+        T: SpanClass,
+    {
         let (view, copy) = match mirrored {
             Mirrored::Held => return,
             Mirrored::Resolved(view) => (view, None),
@@ -6545,22 +6707,110 @@ impl<T> Picks<T> {
     }
 
     /// Updates `slot` to `now`, skipping all index/span mutations when nothing
-    /// changed.
-    fn update(&mut self, slot: u32, now: Option<Picked<T>>) {
+    /// changed. Updating a slot whose copy stays the same `Arc<T>` adjusts
+    /// bounds in place so `only_held` shard snapshots stay warm.
+    fn update(&mut self, slot: u32, now: Option<Picked<T>>)
+    where
+        T: SpanClass,
+    {
         match (self.slots.get(&slot), now.as_ref()) {
             (None, None) => return,
             (Some(was), Some(next)) if was.same(next) => return,
             _ => {}
         }
-        self.take(slot);
-        if let Some(now) = now {
-            self.put(slot, now);
+        if let Some(next) = now {
+            let same_copy = self.slots.get(&slot).and_then(|was| {
+                let (w_shadow, w_from, w_to) = was.copy.as_ref()?;
+                let (n_shadow, n_from, n_to) = next.copy.as_ref()?;
+                std::sync::Arc::ptr_eq(w_shadow, n_shadow).then_some((
+                    std::sync::Arc::as_ptr(w_shadow) as usize,
+                    *w_from,
+                    *w_to,
+                    *n_from,
+                    *n_to,
+                    was.entry,
+                    was.watch,
+                ))
+            });
+            if let Some((key, w_from, w_to, n_from, n_to, w_entry, w_watch)) = same_copy {
+                if w_entry != next.entry {
+                    if let Some(e) = w_entry {
+                        self.by_entry.remove(&(e, slot));
+                    }
+                    if let Some(e) = next.entry {
+                        self.by_entry.insert((e, slot));
+                    }
+                }
+                if w_watch != next.watch {
+                    if let HashEntry::Occupied(mut watch) = self.by_watch.entry(w_watch)
+                        && watch.get_mut().remove(slot)
+                    {
+                        watch.remove();
+                        self.unindex_watch(w_watch);
+                    }
+                    match self.by_watch.entry(next.watch) {
+                        HashEntry::Occupied(mut watch) => watch.get_mut().insert(slot),
+                        HashEntry::Vacant(watch) => {
+                            watch.insert(WatchSlots::new(slot));
+                            self.index_watch(next.watch);
+                        }
+                    }
+                }
+                if (w_from, w_to) != (n_from, n_to)
+                    && let Some(span) = self.spans.get_mut(&key)
+                {
+                    let mut bounds_changed = false;
+                    if w_from != n_from {
+                        *span.from.entry(n_from).or_default() += 1;
+                        let mut removed = false;
+                        if let Some(n) = span.from.get_mut(&w_from) {
+                            *n -= 1;
+                            if *n == 0 {
+                                span.from.remove(&w_from);
+                                removed = true;
+                            }
+                        }
+                        if n_from < span.min_from || (removed && w_from == span.min_from) {
+                            span.min_from = *span.from.keys().next().unwrap();
+                            bounds_changed = true;
+                        }
+                    }
+                    if w_to != n_to {
+                        *span.to.entry(n_to).or_default() += 1;
+                        let mut removed = false;
+                        if let Some(n) = span.to.get_mut(&w_to) {
+                            *n -= 1;
+                            if *n == 0 {
+                                span.to.remove(&w_to);
+                                removed = true;
+                            }
+                        }
+                        if n_to > span.max_to || (removed && w_to == span.max_to) {
+                            span.max_to = *span.to.keys().next_back().unwrap();
+                            bounds_changed = true;
+                        }
+                    }
+                    if bounds_changed {
+                        self.published = None;
+                        if !span.shadow.is_only_held() {
+                            self.published_refresh = None;
+                        }
+                    }
+                }
+                self.slots.insert(slot, next);
+                return;
+            }
+            self.take(slot);
+            self.put(slot, next);
+        } else {
+            self.take(slot);
         }
     }
 
     /// Returns the cached snapshot of `(shadow, min_from, max_to)` for every
     /// copy in `spans`, rebuilding only when a span was added, removed, or
     /// changed its outer endpoints.
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     fn published_spans(&mut self) -> std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]> {
         let snapshot = self.published.get_or_insert_with(|| {
             let built: Vec<_> =
@@ -6568,6 +6818,55 @@ impl<T> Picks<T> {
             std::sync::Arc::from(built)
         });
         snapshot.clone()
+    }
+
+    /// Returns `(held_batch, refresh_spans)` with `only_held` copies cached in
+    /// 64 independent shards (never invalidated by range-only changes) and
+    /// `!only_held` copies in a separate compact refresh slice.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    fn published_parts(
+        &mut self,
+    ) -> (
+        std::sync::Arc<[std::sync::Arc<[std::sync::Arc<T>]>]>,
+        std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>,
+    ) {
+        let held = self
+            .published_held
+            .get_or_insert_with(|| {
+                let mut shards = Vec::with_capacity(HELD_SHARDS);
+                for i in 0..HELD_SHARDS {
+                    if self.held_keys[i].is_empty() {
+                        self.held_shards[i] = None;
+                        continue;
+                    }
+                    let shard = self.held_shards[i].get_or_insert_with(|| {
+                        let built: Vec<_> = self.held_keys[i]
+                            .iter()
+                            .filter_map(|k| self.spans.get(k).map(|span| span.shadow.clone()))
+                            .collect();
+                        std::sync::Arc::from(built)
+                    });
+                    shards.push(shard.clone());
+                }
+                std::sync::Arc::from(shards)
+            })
+            .clone();
+        let refresh = self
+            .published_refresh
+            .get_or_insert_with(|| {
+                let built: Vec<_> = self
+                    .refresh_keys
+                    .iter()
+                    .filter_map(|k| {
+                        self.spans
+                            .get(k)
+                            .map(|span| (span.shadow.clone(), span.min_from, span.max_to))
+                    })
+                    .collect();
+                std::sync::Arc::from(built)
+            })
+            .clone();
+        (held, refresh)
     }
 
     /// What a look at a slot no event named found changed, as an index of
@@ -7346,7 +7645,7 @@ impl State {
         *held_raw_bufs = HeldRawBufs::default();
         *raw_list = 0;
         live.end();
-        seen.clear();
+        seen.reuse();
         staged_memo.invalidate();
         transient_tables.invalidate();
         root_uav_slots.reuse();
@@ -7378,14 +7677,14 @@ impl State {
         memo.clear();
         *input_vertex = None;
         *input_index = None;
-        input_copies.clear();
-        carried_inputs.clear();
+        input_copies.reuse();
+        carried_inputs.reuse();
         *rect_indirect_cache = None;
         *clamp_run = None;
         *fed_held = (0, 0);
         *kept_list = 0;
-        kept_ptrs.clear();
-        noted_pipelines.clear();
+        kept_ptrs.reuse();
+        noted_pipelines.reuse();
         kept_unk.reuse();
         *cbv_cache_key = Default::default();
         *cbv_epoch = 0;
@@ -7411,7 +7710,11 @@ impl State {
         promoted_stage_cache.invalidate();
         *heap_pass_owed = 0;
         *heap_pass_heap = 0;
-        heap_use_notes.clear();
+        if heap_use_notes.spilled() {
+            *heap_use_notes = Default::default();
+        } else {
+            heap_use_notes.clear();
+        }
         *indirect_args_pin = None;
         *indirect_count_pin = None;
     }
@@ -10291,50 +10594,89 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
+        let copy_count = picks.spans.len();
+        #[cfg(feature = "diagnostics")]
         let spans = picks.published_spans();
+        #[cfg(not(feature = "diagnostics"))]
+        let (held_batch, refresh_spans, open_objects) = {
+            let (held, refresh) = picks.published_parts();
+            let open = if !picks.uploaded_counts.is_empty() {
+                crate::bufobj::open_locks_matching(|ptr| picks.uploaded_counts.contains_key(&ptr))
+            } else {
+                Vec::new()
+            };
+            (held, refresh, open)
+        };
+        let log_bytes = {
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            // The first pass and every growth of the set by half.
+            let seen = LOGGED.load(Ordering::Relaxed);
+            if u64::from(views) > seen + seen / 2 {
+                LOGGED.store(u64::from(views), Ordering::Relaxed);
+                Some(picks.spans.values().map(|s| s.max_to - s.min_from).sum::<u64>())
+            } else {
+                None
+            }
+        };
         drop(kept);
         // The pass itself is gated to once per frame above, so every copy's
         // span is already refreshed at most once a frame (including unwatched
         // memory, which must be refreshed every frame so streamed geometry is
         // never drawn from stale buffers).
-        let needs_owned_use = |shadow: &crate::shadow::Shadow| {
-            cfg!(feature = "diagnostics") || shadow.fed() || shadow.has_uploaded()
-        };
-        let notes = &mut self.heap_use_notes;
-        notes.clear();
-        list.defer_refresh_batch(|batch| {
-            for (i, (shadow, from, to)) in spans.iter().enumerate() {
-                if shadow.only_held() {
-                    batch.hold_plain(shadow);
-                    if needs_owned_use(shadow) {
-                        notes.push(i);
+        #[cfg(feature = "diagnostics")]
+        {
+            let needs_owned_use = |shadow: &crate::shadow::Shadow| {
+                cfg!(feature = "diagnostics") || shadow.fed() || shadow.has_uploaded()
+            };
+            let notes = &mut self.heap_use_notes;
+            notes.clear();
+            list.defer_refresh_batch(|batch| {
+                for (i, (shadow, from, to)) in spans.iter().enumerate() {
+                    if shadow.only_held() {
+                        batch.hold_plain(shadow);
+                        if needs_owned_use(shadow) {
+                            notes.push(i);
+                        }
+                    } else {
+                        let len = to - from;
+                        batch.refresh(shadow, *from, len, Ask::sized(Who::HeapViews, len));
                     }
-                } else {
-                    let len = to - from;
-                    batch.refresh(shadow, *from, len, Ask::sized(Who::HeapViews, len));
                 }
+            });
+            // Open-lock and fed reads may take the list lock themselves.
+            for i in notes.drain(..) {
+                let (shadow, from, to) = &spans[i];
+                shadow.note_owned_use(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
             }
-        });
-        // Open-lock and fed reads may take the list lock themselves.
-        for i in notes.drain(..) {
-            let (shadow, from, to) = &spans[i];
-            shadow.note_owned_use(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            if !held_batch.is_empty() || !refresh_spans.is_empty() || !open_objects.is_empty() {
+                list.defer_refresh_batch(|batch| {
+                    batch.hold_batch(held_batch);
+                    if !refresh_spans.is_empty() {
+                        batch.reserve_refreshes(refresh_spans.len());
+                        for (shadow, from, to) in refresh_spans.iter() {
+                            let len = to - from;
+                            batch.refresh(shadow, *from, len, Ask::sized(Who::HeapViews, len));
+                        }
+                    }
+                    for object in open_objects {
+                        batch.note_open_use(object);
+                    }
+                });
+            }
         }
         pass.finish();
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
-        HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        HEAP_PASS_VIEWS[1].fetch_add(copy_count as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        static LOGGED: AtomicU64 = AtomicU64::new(0);
-        // The first pass and every growth of the set by half.
-        let seen = LOGGED.load(Ordering::Relaxed);
-        if u64::from(views) > seen + seen / 2 {
-            LOGGED.store(u64::from(views), Ordering::Relaxed);
-            let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
+        if let Some(bytes) = log_bytes {
             tracing::debug!(
                 slots = slots.len(),
                 views,
-                copies = spans.len(),
+                copies = copy_count,
                 mb = bytes >> 20,
                 ms = started.elapsed().as_millis(),
                 "buffer views picked by index: those of the heap made ready"
@@ -21784,6 +22126,166 @@ mod picks_tests {
         assert_eq!(*reader[0].0, 1);
         drop(reader);
         assert_eq!(weak.strong_count(), 0, "the invalidated cache still owns the removed copy");
+    }
+
+    struct ClassifiedCopy {
+        id: u32,
+        only_held: bool,
+        uploaded: Option<Arc<crate::bufobj::Object>>,
+    }
+
+    impl super::SpanClass for ClassifiedCopy {
+        fn is_only_held(&self) -> bool {
+            self.only_held
+        }
+        fn uploaded_object(&self) -> Option<&Arc<crate::bufobj::Object>> {
+            self.uploaded.as_ref()
+        }
+    }
+
+    #[test]
+    fn published_parts_partition_held_shards_refresh_spans_and_open_locks() {
+        let obj1 = crate::bufobj::Object::new(0x10_000, 4096, 0, 0, crate::bufobj::Heap::WcHeap, false, false);
+        let obj2 = crate::bufobj::Object::new(0x20_000, 4096, 0, 0, crate::bufobj::Heap::Coherent, false, false);
+        let h_plain = Arc::new(ClassifiedCopy { id: 1, only_held: true, uploaded: None });
+        let h_up1 = Arc::new(ClassifiedCopy { id: 2, only_held: true, uploaded: Some(obj1.clone()) });
+        let h_up2 = Arc::new(ClassifiedCopy { id: 3, only_held: true, uploaded: Some(obj2.clone()) });
+        let r_copy = Arc::new(ClassifiedCopy { id: 4, only_held: false, uploaded: None });
+
+        let mut picks = Picks::<ClassifiedCopy>::default();
+        picks.update(0, Some(Picked { copy: Some((h_plain.clone(), 0, 64)), watch: (0, 64), entry: None }));
+        picks.update(1, Some(Picked { copy: Some((h_up1.clone(), 0, 128)), watch: (0, 128), entry: None }));
+        picks.update(2, Some(Picked { copy: Some((r_copy.clone(), 100, 200)), watch: (100, 200), entry: None }));
+
+        let (held1, ref1) = picks.published_parts();
+        let mut held_ids: Vec<u32> = held1.iter().flat_map(|s| s.iter()).map(|c| c.id).collect();
+        held_ids.sort_unstable();
+        assert_eq!(held_ids, [1, 2]);
+        assert_eq!(ref1.len(), 1);
+        assert_eq!((ref1[0].0.id, ref1[0].1, ref1[0].2), (4, 100, 200));
+
+        // Range-only change on an only_held copy must NOT invalidate held or refresh caches.
+        picks.update(0, Some(Picked { copy: Some((h_plain.clone(), 0, 512)), watch: (0, 512), entry: None }));
+        let (held2, ref2) = picks.published_parts();
+        assert!(Arc::ptr_eq(&held1, &held2));
+        assert!(Arc::ptr_eq(&ref1, &ref2));
+
+        // Range change on a refreshable copy invalidates ONLY refresh, not held.
+        picks.update(2, Some(Picked { copy: Some((r_copy.clone(), 50, 300)), watch: (50, 300), entry: None }));
+        let (held3, ref3) = picks.published_parts();
+        assert!(Arc::ptr_eq(&held1, &held3));
+        assert!(!Arc::ptr_eq(&ref1, &ref3));
+        assert_eq!((ref3[0].0.id, ref3[0].1, ref3[0].2), (4, 50, 300));
+
+        // Adding another only_held uploaded copy invalidates held (not refresh) and updates uploaded_counts.
+        picks.update(3, Some(Picked { copy: Some((h_up2.clone(), 0, 64)), watch: (0, 64), entry: None }));
+        let (held4, ref4) = picks.published_parts();
+        assert!(!Arc::ptr_eq(&held3, &held4));
+        assert!(Arc::ptr_eq(&ref3, &ref4));
+        let mut held_ids: Vec<u32> = held4.iter().flat_map(|s| s.iter()).map(|c| c.id).collect();
+        held_ids.sort_unstable();
+        assert_eq!(held_ids, [1, 2, 3]);
+
+        // Open write lock matching sees only active uploaded objects present in Picks.
+        crate::bufobj::lock_opened(&obj1);
+        let matched = crate::bufobj::open_locks_matching(|ptr| picks.uploaded_counts.contains_key(&ptr));
+        assert_eq!(matched.len(), 1);
+        assert!(Arc::ptr_eq(&matched[0], &obj1));
+        assert!(crate::bufobj::lock_closing(&obj1));
+        assert!(crate::bufobj::open_locks_matching(|ptr| picks.uploaded_counts.contains_key(&ptr)).is_empty());
+
+        // Removing an only_held copy releases Picks's strong reference while preserving old snapshots.
+        let weak_plain = Arc::downgrade(&h_plain);
+        drop((h_plain, held1, held2, held3));
+        picks.update(0, None);
+        let (held5, _) = picks.published_parts();
+        assert!(weak_plain.strong_count() > 0, "held4 still references the old shard");
+        drop(held4);
+        assert_eq!(weak_plain.strong_count(), 0, "removed only_held copy must not leak in Picks shards");
+        let mut held_ids: Vec<u32> = held5.iter().flat_map(|s| s.iter()).map(|c| c.id).collect();
+        held_ids.sort_unstable();
+        assert_eq!(held_ids, [2, 3]);
+    }
+
+    #[test]
+    fn published_parts_match_full_recomputation_across_mixed_churn() {
+        let obj1 = crate::bufobj::Object::new(0x60_000, 1024, 0, 0, crate::bufobj::Heap::WcHeap, false, false);
+        let obj2 = crate::bufobj::Object::new(0x70_000, 1024, 0, 0, crate::bufobj::Heap::Coherent, false, false);
+        let copies: Vec<Arc<ClassifiedCopy>> = (0..12u32)
+            .map(|id| {
+                let only_held = id % 3 != 0;
+                let uploaded = match id {
+                    1 | 4 => Some(obj1.clone()),
+                    7 => Some(obj2.clone()),
+                    _ => None,
+                };
+                Arc::new(ClassifiedCopy { id, only_held, uploaded })
+            })
+            .collect();
+        let mut picks = Picks::<ClassifiedCopy>::default();
+        let mut state: u64 = 0xfeed_face_cafe_beef;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state >> 32
+        };
+        for _ in 0..1_500 {
+            let slot = (next() % 48) as u32;
+            let op = next() % 5;
+            let now = if op == 0 {
+                None
+            } else if op == 1 {
+                Some(Picked { copy: None, watch: (0x1000, 0x2000), entry: Some(slot % 12) })
+            } else {
+                let c = &copies[(next() % copies.len() as u64) as usize];
+                let from = (next() % 16) * 64;
+                let len = ((next() % 8) + 1) * 64;
+                Some(Picked {
+                    copy: Some((c.clone(), from, from + len)),
+                    watch: (from, from + len),
+                    entry: (next() % 2 == 0).then_some(slot % 12),
+                })
+            };
+            picks.update(slot, now);
+
+            let (held, refresh) = picks.published_parts();
+            let mut got_held: Vec<u32> = held.iter().flat_map(|s| s.iter()).map(|c| c.id).collect();
+            got_held.sort_unstable();
+            let mut got_refresh: Vec<(u32, u64, u64)> =
+                refresh.iter().map(|(c, f, t)| (c.id, *f, *t)).collect();
+            got_refresh.sort_unstable();
+
+            let mut exp_held = std::collections::BTreeSet::new();
+            let mut exp_refresh: std::collections::BTreeMap<u32, (u64, u64)> = Default::default();
+            let mut exp_uploaded: std::collections::BTreeMap<usize, std::collections::BTreeSet<u32>> =
+                Default::default();
+            for p in picks.slots.values() {
+                if let Some((c, f, t)) = &p.copy {
+                    if c.only_held {
+                        exp_held.insert(c.id);
+                        if let Some(o) = &c.uploaded {
+                            exp_uploaded.entry(Arc::as_ptr(o) as usize).or_default().insert(c.id);
+                        }
+                    } else {
+                        exp_refresh
+                            .entry(c.id)
+                            .and_modify(|(mf, mt)| {
+                                *mf = (*mf).min(*f);
+                                *mt = (*mt).max(*t);
+                            })
+                            .or_insert((*f, *t));
+                    }
+                }
+            }
+            assert_eq!(got_held, exp_held.into_iter().collect::<Vec<_>>());
+            assert_eq!(
+                got_refresh,
+                exp_refresh.into_iter().map(|(id, (f, t))| (id, f, t)).collect::<Vec<_>>()
+            );
+            assert_eq!(picks.uploaded_counts.len(), exp_uploaded.len());
+            for (obj_ptr, ids) in exp_uploaded {
+                assert_eq!(picks.uploaded_counts.get(&obj_ptr).copied(), Some(ids.len() as u32));
+            }
+        }
     }
 }
 

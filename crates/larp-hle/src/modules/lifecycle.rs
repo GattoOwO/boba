@@ -193,6 +193,14 @@ extern "system" fn window_proc(
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
+    // The user signs out or shuts Windows down with the title open: the same
+    // ending, and the message is held until it is done (ported from VIctory
+    // Bogdy PR #661 by `@Habluer`, GPL-3.0-or-later).
+    if let Some(answer) =
+        larp_gpu::session_end(hwnd, message, wparam, || end_title("Windows session ending", Box::new(|| {})))
+    {
+        return answer;
+    }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
     // loop on the thread that owns the window, which is the title's. The
     // title then stops (no frames, no input) until a key ends the loop, and
@@ -284,7 +292,7 @@ const RELAUNCHED_FROM: &str = "LARP_RELAUNCHED_FROM";
 /// Starts `larp` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
-    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.
     let duplicated = unsafe {
@@ -306,6 +314,10 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
         }
         command.spawn()
     });
+    if duplicated {
+        // SAFETY: the child already inherited its own copy (or spawn failed).
+        unsafe { CloseHandle(me) };
+    }
     match spawned {
         Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
         Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
@@ -578,5 +590,165 @@ mod close_tests {
             assert_eq!(log.matches("entered suspend").count(), 1, "{mode}: {log}");
             assert_eq!(log.contains("returned from suspend"), mode == "quick", "{mode}: {log}");
         }
+    }
+}
+
+/// Session messages through the hooked procedure of a real window (ported from
+/// VIctory Bogdy PR #661 by `@Habluer`, GPL-3.0-or-later). The ending
+/// terminates the process, so each case is a child of its own, whose window is
+/// on a desktop of its own: nothing shows on the user's.
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    const CHILD: &str = "LARP_TEST_SESSION_END";
+    /// Exit code of a child whose window answered while the title still ran.
+    const LIVES: i32 = 41;
+    static WINDOW: AtomicUsize = AtomicUsize::new(0);
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn CreateDesktopW(
+            name: PCWSTR,
+            device: *const u16,
+            mode: *const c_void,
+            flags: u32,
+            access: u32,
+            security: *const c_void,
+        ) -> *mut c_void;
+        fn SetThreadDesktop(desktop: *mut c_void) -> i32;
+    }
+
+    /// As titles do: the suspend is handed to the window's thread.
+    extern "system" fn suspend(_: u8, _: *mut c_void) {
+        eprintln!("entered suspend");
+        // SAFETY: a message without pointers to the test's own window.
+        unsafe { wm::SendMessageW(WINDOW.load(Ordering::SeqCst) as HWND, wm::WM_NULL, 0, 0) };
+        super::super::xgamesave::accept_slow_commit(Duration::from_millis(700), || {
+            eprintln!("save landed")
+        });
+        eprintln!("returned from suspend");
+    }
+
+    /// The child: its window thread gets the messages of `mode`.
+    fn child(mode: &str) -> ! {
+        // SAFETY: a new desktop for this thread, which has no window yet, and
+        // a window on it; the messages carry no pointers.
+        unsafe {
+            const GENERIC_ALL: u32 = 0x1000_0000;
+            let name: Vec<u16> = format!("boba-test-{}\0", std::process::id())
+                .encode_utf16()
+                .collect();
+            let desktop = CreateDesktopW(
+                name.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                GENERIC_ALL,
+                std::ptr::null(),
+            );
+            assert!(
+                !desktop.is_null() && SetThreadDesktop(desktop) != 0,
+                "no desktop for the test"
+            );
+            let window = |style| {
+                CreateWindowExW(
+                    0,
+                    w!("STATIC"),
+                    w!("test"),
+                    style,
+                    0,
+                    0,
+                    64,
+                    64,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            };
+            let hwnd = window(wm::WS_POPUP | wm::WS_VISIBLE);
+            assert!(!hwnd.is_null());
+            WINDOW.store(hwnd as usize, Ordering::SeqCst);
+            let mut id = 0;
+            RegisterAppStateChangeNotification(Some(suspend), std::ptr::null_mut(), &mut id);
+            assert_eq!(wm::SendMessageW(hwnd, wm::WM_QUERYENDSESSION, 0, 0), 1);
+            match mode {
+                "canceled" => assert_eq!(wm::SendMessageW(hwnd, wm::WM_ENDSESSION, 0, 0), 0),
+                "other window" => {
+                    let hidden = window(wm::WS_POPUP);
+                    wm::SendMessageW(hidden, wm::WM_ENDSESSION, 1, 0);
+                }
+                "closing already" => {
+                    wm::SendMessageW(hwnd, wm::WM_CLOSE, 0, 0);
+                    wm::SendMessageW(hwnd, wm::WM_ENDSESSION, 1, 0);
+                }
+                _ => {
+                    wm::SendMessageW(hwnd, wm::WM_ENDSESSION, 1, 0);
+                }
+            }
+            // What Windows does once the message is answered.
+            eprintln!("answered");
+            TerminateProcess(GetCurrentProcess(), LIVES as u32);
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn the_session_ends_only_after_the_saves() {
+        let test = concat!(module_path!(), "::the_session_ends_only_after_the_saves")
+            .split_once("::")
+            .unwrap()
+            .1;
+        if std::env::args().any(|arg| arg == test)
+            && let Ok(mode) = std::env::var(CHILD)
+        {
+            // The harness's thread may own windows already; a new one does not.
+            let _ = std::thread::spawn(move || child(&mode)).join();
+            std::process::exit(99);
+        }
+        let mut failed = Vec::new();
+        for (mode, ends) in [
+            ("ending", true),
+            ("closing already", true),
+            ("canceled", false),
+            ("other window", false),
+        ] {
+            let start = Instant::now();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, mode)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            while child.try_wait().unwrap().is_none() {
+                if start.elapsed() > Duration::from_secs(20) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("{mode}: hung");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let result = child.wait_with_output().unwrap();
+            let log = String::from_utf8_lossy(&result.stderr);
+            let count = |line: &str| log.matches(line).count();
+            let right = if ends {
+                // Suspended once, on time, the save landed, and only then the end.
+                result.status.code() == Some(0)
+                    && count("entered suspend") == 1
+                    && count("returned from suspend") == 1
+                    && count("save landed") == 1
+                    && count("answered") == 0
+            } else {
+                result.status.code() == Some(LIVES) && count("entered suspend") == 0
+            };
+            if !right {
+                failed.push(format!("{mode}: {:?}\n{log}", result.status));
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 }

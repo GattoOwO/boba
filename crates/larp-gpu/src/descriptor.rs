@@ -1227,11 +1227,18 @@ impl Views {
 
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn entry(&mut self, view: View) -> [u32; 2] {
-        self.entry_kept(view, ownerless_cap())
+        self.entry_with_retired(view, ownerless_cap()).0
     }
 
+    #[cfg(test)]
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
+        self.entry_with_retired(view, cap).0
+    }
+
+    fn entry_with_retired(&mut self, view: View, cap: usize) -> ([u32; 2], Option<(u32, u32)>) {
+        let mut retired = None;
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
@@ -1256,19 +1263,19 @@ impl Views {
                     if self.ownerless.len() > cap
                         && let Some((old, generation)) = self.ownerless.pop_front()
                     {
-                        self.free_ownerless(old, generation);
+                        retired = self.free_ownerless(old, generation);
                     }
                 }
                 i
             }
         };
-        [i, self.list[i as usize].1]
+        ([i, self.list[i as usize].1], retired)
     }
 
-    fn free_ownerless(&mut self, i: u32, generation: u32) {
+    fn free_ownerless(&mut self, i: u32, generation: u32) -> Option<(u32, u32)> {
         let (view, current) = &self.list[i as usize];
         if *current != generation || self.index.get(view) != Some(&i) {
-            return;
+            return None;
         }
         self.revoke(i, generation);
         self.index.remove(view);
@@ -1279,7 +1286,7 @@ impl Views {
             ended.pop_front();
         }
         ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
-        stage::forgot(i, generation);
+        stage::forgot(i, generation).then_some((i, generation))
     }
 }
 
@@ -1300,7 +1307,11 @@ fn words_for(mut view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    let (words, retired) = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry_with_retired(view, ownerless_cap());
+    if let Some(slot) = retired {
+        stage::retire_released(&[slot]);
+    }
+    words
 }
 
 /// The view descriptor is already normalized. Only the record uses the
@@ -1336,7 +1347,14 @@ fn words_for_placed_normalized(view: &View) -> [u32; 2] {
             return placed_words(n, address);
         }
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(canonical())
+    let (words, retired) = VIEWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry_with_retired(canonical(), ownerless_cap());
+    if let Some(slot) = retired {
+        stage::retire_released(&[slot]);
+    }
+    words
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them

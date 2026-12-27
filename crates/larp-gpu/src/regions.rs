@@ -1103,13 +1103,20 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
 /// The taken buffer at `start` is no longer the GPU's (its release, or a
 /// creation that failed). False if none was taken there.
 pub(crate) fn untake(start: usize) -> bool {
+    untake_range(start).is_some()
+}
+
+/// Removes a taken buffer starting at `start` and returns its exclusive end
+/// address so dependent subsystems (such as RT post-build slot tables) can
+/// evict entries within `[start, end)`.
+pub(crate) fn untake_range(start: usize) -> Option<usize> {
     let mut owned = OWNED.write();
-    let Some(end) = owned.remove_taken(start) else { return false };
+    let end = owned.remove_taken(start)?;
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).remove(&start);
     TAKEN_NOW[0].fetch_sub(1, Relaxed);
     TAKEN_NOW[1].fetch_sub((end - start) as u64, Relaxed);
     OWNED.fast.publish(&owned);
-    true
+    Some(end)
 }
 
 /// Taken buffers now and their bytes.

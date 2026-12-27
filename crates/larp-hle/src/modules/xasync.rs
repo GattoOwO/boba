@@ -386,17 +386,45 @@ impl Port {
     }
 }
 
-/// The thread pool behind thread-pool ports: idle workers are reused, and a
-/// new one starts whenever more tasks wait than workers idle, so a callback
-/// that blocks on another never starves it. Workers stay for reuse.
+/// Minimum warm worker threads retained by [`Pool`] even while idle.
+const MIN_IDLE_WORKERS: usize = 4;
+/// Hard ceiling on concurrent OS threads spawned by [`Pool`] during task bursts.
+const MAX_WORKERS: usize = 32;
+/// How long surplus idle workers above [`MIN_IDLE_WORKERS`] stay alive before exiting.
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct PoolState {
+    queue: VecDeque<ScheduledTask>,
+    /// Workers currently parked in `ready.wait` / `ready.wait_timeout`.
+    idle: usize,
+    /// Workers spawned but not yet inside `Pool::work`.
+    spawning: usize,
+    /// Total live + spawning worker threads.
+    workers: usize,
+}
+
+impl PoolState {
+    const fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            idle: 0,
+            spawning: 0,
+            workers: 0,
+        }
+    }
+}
+
+/// The thread pool behind thread-pool ports: idle workers are reused, a new
+/// one starts up to [`MAX_WORKERS`] whenever queued work exceeds idle and
+/// spawning workers so blocking callbacks never starve, and surplus idle
+/// workers above [`MIN_IDLE_WORKERS`] exit after [`WORKER_IDLE_TIMEOUT`].
 struct Pool {
-    /// Queued tasks and the number of idle workers.
-    state: Mutex<(VecDeque<ScheduledTask>, usize)>,
+    state: Mutex<PoolState>,
     ready: Condvar,
 }
 
 static POOL: Pool = Pool {
-    state: Mutex::new((VecDeque::new(), 0)),
+    state: Mutex::new(PoolState::new()),
     ready: Condvar::new(),
 };
 
@@ -406,38 +434,63 @@ impl Pool {
         if task.is_canceled() {
             return Err(task);
         }
-        if state.0.len() >= state.1 {
-            // Refuse before enqueueing on launch failure. A completion can
-            // still use complete_call's inline fallback.
+        let need_spawn = state.queue.len() >= state.idle + state.spawning && state.workers < MAX_WORKERS;
+        if need_spawn {
+            state.workers += 1;
+            state.spawning += 1;
+            // Refuse before enqueueing if no worker exists and spawning fails.
             let worker = std::thread::Builder::new().spawn(move || {
                 larp_tracy::thread_name("xasync: worker");
                 super::placement::title_thread();
                 self.work()
             });
             if worker.is_err() {
-                return Err(task);
+                state.workers -= 1;
+                state.spawning -= 1;
+                if state.workers == 0 {
+                    return Err(task);
+                }
+                self.ready.notify_one();
             }
         } else {
             self.ready.notify_one();
         }
-        state.0.push_back(task);
+        state.queue.push_back(task);
         Ok(())
     }
 
     fn drain_for(&self, accounting: &Arc<QueueAccounting>) -> Vec<ScheduledTask> {
         let mut state = lock(&self.state);
-        drain_queue_tasks(&mut state.0, accounting)
+        drain_queue_tasks(&mut state.queue, accounting)
     }
 
     fn work(&self) {
+        self.work_with_limits(MIN_IDLE_WORKERS, WORKER_IDLE_TIMEOUT);
+    }
+
+    fn work_with_limits(&self, min_idle: usize, idle_timeout: Duration) {
         let mut state = lock(&self.state);
+        state.spawning = state.spawning.saturating_sub(1);
         loop {
-            while state.0.is_empty() {
-                state.1 += 1;
-                state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
-                state.1 -= 1;
+            while state.queue.is_empty() {
+                state.idle += 1;
+                if state.workers > min_idle {
+                    let (next, waited) = self
+                        .ready
+                        .wait_timeout(state, idle_timeout)
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = next;
+                    state.idle -= 1;
+                    if waited.timed_out() && state.queue.is_empty() && state.workers > min_idle {
+                        state.workers -= 1;
+                        return;
+                    }
+                } else {
+                    state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                    state.idle -= 1;
+                }
             }
-            let task = state.0.pop_front();
+            let task = state.queue.pop_front();
             drop(state);
             if let Some(task) = task {
                 let canceled = task.is_canceled();
@@ -2319,5 +2372,37 @@ mod tests {
 
         XTaskQueueCloseHandle(manual_comp);
         XTaskQueueCloseHandle(composite);
+    }
+
+    #[test]
+    fn pool_surplus_workers_exit_after_idle_timeout_while_keeping_min_idle() {
+        let pool = Box::leak(Box::new(Pool {
+            state: Mutex::new(PoolState::new()),
+            ready: Condvar::new(),
+        }));
+        let mut handles = Vec::new();
+        {
+            let mut st = lock(&pool.state);
+            st.workers = 3;
+            st.spawning = 3;
+        }
+        for _ in 0..3 {
+            let p: &'static Pool = pool;
+            handles.push(std::thread::spawn(move || {
+                p.work_with_limits(1, Duration::from_millis(40));
+            }));
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            let st = lock(&pool.state);
+            if st.workers == 1 && st.idle == 1 {
+                break;
+            }
+            drop(st);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let st = lock(&pool.state);
+        assert_eq!(st.workers, 1, "surplus workers above min_idle must exit after idle timeout");
+        assert_eq!(st.idle, 1);
     }
 }

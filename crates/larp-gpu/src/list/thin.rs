@@ -2443,6 +2443,25 @@ const BACKS_PRISTINE_MOST: usize = 160;
 /// `[0]` direct, `[1]` compute (`kind == 2`).
 static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
 
+/// Under host RAM pressure, trims surplus pristine back-list shells down to
+/// [`BACKS_MOST`] per queue and frees them outside the pool mutex.
+pub(super) fn trim_low_ram() {
+    for pool in &BACKS {
+        let dropped: Vec<usize> = {
+            let mut backs = held(pool);
+            if backs.len() > BACKS_MOST {
+                backs.drain(BACKS_MOST..).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        for addr in dropped {
+            // SAFETY: `BACKS` owns every retired shell uniquely (`Box::into_raw`).
+            unsafe { drop(Box::from_raw(addr as *mut List)) };
+        }
+    }
+}
+
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
 pub(crate) struct Recording {

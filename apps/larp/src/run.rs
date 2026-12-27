@@ -427,7 +427,7 @@ pub fn run(
     crate::occlusion::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::tupdate_hle(&hash, image.base());
     // SAFETY: mapped retail image before any title thread starts.
-    unsafe { crate::pengvin_opt::install(&hash, image.base()) };
+    unsafe { crate::pengvin_opt::install(&hash, image.base(), image.info().size_of_image as usize) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

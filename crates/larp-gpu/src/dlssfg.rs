@@ -449,6 +449,21 @@ pub(crate) fn generator_effective() -> bool {
     running().is_some() || (wanted().1 != 0 && crate::dlss::on())
 }
 
+/// Configured generated frames per real frame when a frame generator is
+/// requested and eligible on this adapter, already known before the first
+/// present (for example when [`crate::pager`] scales streaming categories on
+/// `< 10 GiB` cards).
+pub(crate) fn requested_generated_each() -> u32 {
+    if crate::xefg::on() {
+        return crate::xefg::reserved_generated_each()
+            .max(asked_xess_multiplier().saturating_sub(1));
+    }
+    if crate::dlss::on() {
+        return wanted().1;
+    }
+    0
+}
+
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }

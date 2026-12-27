@@ -480,10 +480,13 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     }
     if attributes & ALLOC_32BIT != 0 {
         // Serialize release and removal with registration of a reused address.
-        physical().release_reservation(address as usize, || {
+        let released_len = physical().release_reservation(address as usize, || {
             // SAFETY: the 32-bit path allocates a whole virtual reservation.
             unsafe { VirtualFree(address, 0, MEM_RELEASE) != 0 }
         });
+        if let Some(len) = released_len {
+            larp_gpu::title_memory_remapped(address as usize, len);
+        }
         return;
     }
     // A plausible but altered header could select the wrong base. Only
@@ -761,10 +764,15 @@ impl Physical {
         self.reservations.insert(base, size);
     }
 
-    fn release_reservation(&mut self, base: usize, release: impl FnOnce() -> bool) {
+    fn release_reservation(&mut self, base: usize, release: impl FnOnce() -> bool) -> Option<usize> {
         if release() {
-            self.reservations.remove(&base);
+            let size = self.reservations.remove(&base);
+            if let Some(len) = size {
+                forget_overlaps(&mut self.placeholders.0, base, len);
+            }
+            return size;
         }
+        None
     }
 
     /// Where `page` lives. A page gets its place in its section the first

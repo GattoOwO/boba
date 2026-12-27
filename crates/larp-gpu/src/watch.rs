@@ -3291,6 +3291,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     #[cfg(feature = "diagnostics")]
     let _counted = crate::vmcalls::remapped(len);
     unguarded(at, len);
+    clear_decommitted_journal(at, len);
 }
 
 /// The runtime takes the view over title memory `[at, at + len)` away and

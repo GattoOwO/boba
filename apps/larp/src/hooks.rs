@@ -598,6 +598,9 @@ fn backbuffer_budget(
     larp_hle::settings::on_output(move |w, h| {
         let valid_output = w != 0 && h != 0;
         let ((w, h), ui) = backbuffer_target((w, h), target, larp_ultrawide::settle);
+        if valid_output {
+            larp_gpu::pager::set_output_size(Some((w, h)));
+        }
         crate::evidence::startup_output(w, h);
         let ready = match early {
             Some((size, patched)) => patched && size == (w, h),

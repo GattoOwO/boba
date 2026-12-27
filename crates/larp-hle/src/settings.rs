@@ -582,7 +582,8 @@ fn ours(def: &Setting, value: Option<f64>) {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
         }
-        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
+        Target::OutputSize { .. } => larp_gpu::pager::set_output_size(value.map(size_of)),
+        Target::Field { .. } | Target::DrawScale => {}
     }
 }
 

@@ -65,7 +65,7 @@ const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 /// Let buffers made every frame keep reusing the spare under pressure.
-const SPARE_IDLE_MS: u64 = 5_000;
+const SPARE_IDLE_MS: u64 = 3_000;
 /// VGLALALA's vodka-rdna 9cd83d07: one sweep interval past the budget.
 const OVER_BUDGET_IDLE_MS: u64 = 1_000;
 
@@ -945,11 +945,29 @@ fn release(kind: Kind, released: Option<Heap>) {
     }
 }
 
+/// Empty card-heap dwell once VRAM crosses `target()` (LMB #822): 1 s on tight
+/// cards and over-budget cards, 3 s on larger cards over target, or overridden
+/// via `LARP_CARD_HEAP_HOLD_S`.
+fn card_spare_idle_ms_override() -> Option<u64> {
+    static HOLD: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *HOLD.get_or_init(|| {
+        std::env::var("LARP_CARD_HEAP_HOLD_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|secs| secs.saturating_mul(1_000))
+    })
+}
+
 fn card_spare_idle_ms(f: crate::cardmem::Figures, tight: bool) -> Option<u64> {
+    card_spare_idle_ms_with(f, tight, card_spare_idle_ms_override())
+}
+
+fn card_spare_idle_ms_with(f: crate::cardmem::Figures, tight: bool, explicit: Option<u64>) -> Option<u64> {
     if f.over_budget() {
-        Some(OVER_BUDGET_IDLE_MS)
-    } else if tight && f.budget != 0 && f.used >= f.target() {
-        Some(SPARE_IDLE_MS)
+        Some(explicit.unwrap_or(OVER_BUDGET_IDLE_MS))
+    } else if f.budget != 0 && f.used >= f.target() {
+        let default_ms = if tight { OVER_BUDGET_IDLE_MS } else { SPARE_IDLE_MS };
+        Some(explicit.unwrap_or(default_ms))
     } else {
         None
     }
@@ -1225,17 +1243,32 @@ mod tests {
     }
 
     #[test]
-    fn only_over_budget_cards_use_the_short_spare_timeout() {
+    fn over_target_cards_shorten_empty_spare_timeout_and_honor_override() {
         use crate::cardmem::Figures;
-        for (budget, tight) in [(7_u64 << 30, true), (16 << 30, false)] {
+        for (budget, tight, expected_over_target) in [
+            (7_u64 << 30, true, OVER_BUDGET_IDLE_MS),
+            (16 << 30, false, 3_000),
+        ] {
             let f = Figures { budget, system: budget, used: 0 };
-            let normal = tight.then_some(SPARE_IDLE_MS);
-            assert_eq!(card_spare_idle_ms(Figures { used: f.target() - 1, ..f }, tight), None);
-            assert_eq!(card_spare_idle_ms(Figures { used: f.target(), ..f }, tight), normal);
-            assert_eq!(card_spare_idle_ms(Figures { used: budget, ..f }, tight), normal);
-            assert_eq!(card_spare_idle_ms(Figures { used: budget + 1, ..f }, tight), Some(OVER_BUDGET_IDLE_MS));
+            assert_eq!(card_spare_idle_ms_with(Figures { used: f.target() - 1, ..f }, tight, None), None);
+            assert_eq!(
+                card_spare_idle_ms_with(Figures { used: f.target(), ..f }, tight, None),
+                Some(expected_over_target),
+            );
+            assert_eq!(
+                card_spare_idle_ms_with(Figures { used: budget, ..f }, tight, None),
+                Some(expected_over_target),
+            );
+            assert_eq!(
+                card_spare_idle_ms_with(Figures { used: budget + 1, ..f }, tight, None),
+                Some(OVER_BUDGET_IDLE_MS),
+            );
+            assert_eq!(
+                card_spare_idle_ms_with(Figures { used: f.target(), ..f }, tight, Some(5_000)),
+                Some(5_000),
+            );
         }
-        assert_eq!(card_spare_idle_ms(Figures { budget: 0, system: 0, used: 1 }, true), None);
+        assert_eq!(card_spare_idle_ms_with(Figures { budget: 0, system: 0, used: 1 }, true, None), None);
     }
 
     #[test]

@@ -487,6 +487,51 @@ fn keep_spare_state(state: Box<crate::draw::State>) {
     }
 }
 
+/// Under host RAM pressure, sheds surplus idle host lists, spare draw states,
+/// and pristine thin-list shells outside the pool locks.
+pub(crate) fn trim_low_ram() {
+    const LOW_RAM_IDLE_PER_POOL: usize = 64;
+    const LOW_RAM_SPARE_STATES: usize = 32;
+
+    let dropped_states: Vec<Box<crate::draw::State>> = {
+        let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.len() > LOW_RAM_SPARE_STATES {
+            spare.drain(LOW_RAM_SPARE_STATES..).collect()
+        } else {
+            Vec::new()
+        }
+    };
+    drop(dropped_states);
+
+    let dropped_lists: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for pool in 0..2 {
+            if idle.lists[pool].len() > LOW_RAM_IDLE_PER_POOL {
+                let drained: Vec<Idle> = idle.lists[pool].drain(LOW_RAM_IDLE_PER_POOL..).collect();
+                for entry in &drained {
+                    idle.scratch = idle.scratch.saturating_sub(entry.1);
+                    if entry.2 != 0 {
+                        idle.indirect[pool] = idle.indirect[pool].saturating_sub(entry.2);
+                    }
+                }
+                IDLE_INDIRECT_BYTES[pool].store(
+                    idle.indirect[pool],
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                out.extend(drained);
+            }
+        }
+        if idle.lists[0].len() + idle.lists[1].len() < IDLE_MOST.0 {
+            IDLE_FULL.store(false, std::sync::atomic::Ordering::Release);
+        }
+        out
+    };
+    drop(dropped_lists);
+
+    thin::trim_low_ram();
+}
+
 /// A host list that has run and was given back ([`IDLE`]), if one of the
 /// type asked for (`compute`, as `HostList::compute`) is kept.
 fn idle_list(compute: bool) -> Option<Box<crate::host::HostList>> {

@@ -1,13 +1,14 @@
-//! Selective ports of OS-agnostic CPU, audio, visibility, and contention
-//! optimizations from **PengVIn** (`rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`,
-//! commit `d3d6687c`, v0.3.2, GPL-3.0-or-later, by joshdude and contributors).
+//! Selective ports of OS-agnostic CPU, audio, visibility, contention, and
+//! retail crash-guard fixes from **PengVIn** (`rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`,
+//! v0.3.2 `d3d6687c` and v0.3.3 `7bf05fe2`, GPL-3.0-or-later, by joshdude and
+//! contributors).
 //!
 //! PengVIn's Linux/Mesa RADV driver patches and 1:1 GPU-VA unified memory
 //! (`um.rs`) cannot run on closed-source Windows D3D12 drivers, but its pure
-//! Rust + AVX2/FMA/POPCNT `extern "win64"` title-function recompilations
-//! target the exact same retail `1.0.2.1` executable and compose cleanly with
-//! BOBA's existing hooks without touching shaders or invalidating the warm
-//! shader cache.
+//! Rust + AVX2/FMA/POPCNT `extern "win64"` title-function recompilations and
+//! retail `1.0.2.1` crash guards target the exact same executable and compose
+//! cleanly with BOBA's existing hooks without touching shaders or invalidating
+//! the warm shader cache.
 //!
 //! Each subsystem defaults **ON** on verified retail images and can be
 //! disabled independently without affecting shader-cache identity:
@@ -22,10 +23,16 @@
 //! - `LARP_PENGVIN_CONTENTION=0`: disable thread-local atomic-contention
 //!   reducers (`instance_indices` 16-index block cache and `coronas`
 //!   16-corona batching).
+//! - `LARP_PENGVIN_ASYNC_POOL=0`: disable the retail `1.0.2.1` async job pool
+//!   (`+0x764_A8F0`) overflow fallback preventing `int3` traps under AI bursts.
+//! - `LARP_PENGVIN_SKELETON_GUARD=0`: disable the retail `1.0.2.1` attachment
+//!   break-transfer `crSkeleton::GetBoneData` null/bounds crash guards.
 
+mod async_job_pool;
 mod contention;
 mod mixer;
 mod native_jobs;
+mod skeleton_bone_lookup;
 mod visibility;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -156,12 +163,13 @@ pub(self) unsafe fn call_sites_group(
 }
 
 /// Installs PengVIn's portable CPU/audio/visibility/contention optimizations
-/// on the verified retail image before any title thread starts.
+/// and retail `1.0.2.1` crash guards on the verified retail image before any
+/// title thread starts.
 ///
 /// # Safety
-/// `base` must be the mapped retail executable identified by `blake3_hex`,
-/// with no title threads running yet.
-pub unsafe fn install(blake3_hex: &str, base: usize) {
+/// `base..base + size` must be the mapped retail executable identified by
+/// `blake3_hex`, with no title threads running yet.
+pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
     if !RETAIL_BLAKE3.eq_ignore_ascii_case(blake3_hex) {
         return;
     }
@@ -193,5 +201,19 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         unsafe { contention::install(base) };
     } else {
         tracing::info!("pengvin_opt: contention off (LARP_PENGVIN_CONTENTION=0)");
+    }
+
+    if env_default_on("LARP_PENGVIN_ASYNC_POOL") {
+        // SAFETY: verified retail image bounds `base..base + size`, idle before title start.
+        unsafe { async_job_pool::install(base, size) };
+    } else {
+        tracing::info!("pengvin_opt: async_job_pool off (LARP_PENGVIN_ASYNC_POOL=0)");
+    }
+
+    if env_default_on("LARP_PENGVIN_SKELETON_GUARD") {
+        // SAFETY: verified retail image bounds `base..base + size`, idle before title start.
+        let _ = unsafe { skeleton_bone_lookup::install(base, size) };
+    } else {
+        tracing::info!("pengvin_opt: skeleton_bone_lookup off (LARP_PENGVIN_SKELETON_GUARD=0)");
     }
 }

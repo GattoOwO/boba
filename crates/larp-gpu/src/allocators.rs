@@ -142,8 +142,10 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 
 /// The allocators of one device.
 struct Home {
-    /// Reset, with no list recorded from them, by kind.
-    free: Mutex<[Vec<Arc<Pooled>>; 3]>,
+    /// Reset, with no list recorded from them, by kind (FIFO so cold
+    /// peak-inflated allocators rotate through and reach retirement instead
+    /// of pinning driver memory forever at the bottom of a LIFO stack; LMB #823).
+    free: Mutex<[std::collections::VecDeque<Arc<Pooled>>; 3]>,
     /// The carriers' for the frame. Never held over an allocator's making or
     /// reset. A [`State`] may be locked under it, never the other way round.
     carriers: Mutex<Taken>,
@@ -151,10 +153,13 @@ struct Home {
 
 impl Home {
     const fn new() -> Self {
-        Home { free: Mutex::new([const { Vec::new() }; 3]), carriers: Mutex::new(Taken::at(0)) }
+        Home {
+            free: Mutex::new([const { std::collections::VecDeque::new() }; 3]),
+            carriers: Mutex::new(Taken::at(0)),
+        }
     }
 
-    fn free(&self) -> MutexGuard<'_, [Vec<Arc<Pooled>>; 3]> {
+    fn free(&self) -> MutexGuard<'_, [std::collections::VecDeque<Arc<Pooled>>; 3]> {
         self.free.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -230,7 +235,7 @@ fn free(pooled: Arc<Pooled>) {
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
     let home = pooled.home;
-    home.free()[kind].push(pooled);
+    home.free()[kind].push_back(pooled);
 }
 
 /// The allocators of a thread, or of the carriers, for the frame, by kind.
@@ -901,7 +906,7 @@ fn take_from(
     taken: bool,
     make: impl FnOnce() -> windows::core::Result<ID3D12CommandAllocator>,
 ) -> windows::core::Result<Arc<Pooled>> {
-    let kept = home.free()[kind].pop();
+    let kept = home.free()[kind].pop_front();
     let pooled = match kept {
         Some(p) => p,
         None => {
@@ -1257,7 +1262,7 @@ pub(crate) fn sent_untouched() {
 /// made).
 pub(crate) fn log(frames: f64) {
     let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
-    let free = HOME.free().iter().map(Vec::len).sum::<usize>();
+    let free = HOME.free().iter().map(std::collections::VecDeque::len).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
         "; host lists sent that hold no work (no draw, dispatch, copy, clear, texture state or bottom-of-pipe write) {:.1}",

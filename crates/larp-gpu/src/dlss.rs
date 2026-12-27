@@ -470,6 +470,11 @@ pub fn resetting() {
         // Only a DLSS dispatch would let them go, and none comes now.
         crate::rr::release_guides();
     }
+    if upscaler_of(was) != upscaler_of(asked) {
+        // Switching away from DLSS or FSR+NIS leaves the cached sharpening
+        // scratch texture unused even when sharpening strength stays > 0.
+        crate::sharpen::schedule_trim();
+    }
     if was != asked {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
@@ -1358,6 +1363,7 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         crate::rr::hit::release();
         crate::rrraw::clear();
     }
+    crate::sharpen::schedule_trim();
     drop(ctx);
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };

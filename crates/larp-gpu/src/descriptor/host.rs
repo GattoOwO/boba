@@ -776,6 +776,19 @@ pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
 /// computed sampler index to.
 const SAMPLERS: u32 = 2048;
 
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        let mut ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        let step = u64::from(self.step);
+        if let Some(pos) = ranges
+            .iter()
+            .position(|&(start, _, s, sampler)| start == self.gpu && s == step && sampler == self.sampler)
+        {
+            ranges.swap_remove(pos);
+        }
+    }
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;

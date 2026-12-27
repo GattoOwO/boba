@@ -1245,6 +1245,9 @@ fn disjoint_copy(source: u64, source_size: u64, dest: u64, dest_size: u64) -> bo
 struct PostBuild {
     resource: ID3D12Resource,
     data: *mut u8,
+    /// Queue fence of the build submission that wrote this buffer; once
+    /// complete, `SLOTS` can read the 8-byte answer and drop `Arc<PostBuild>`.
+    fence: OnceLock<crate::host::QueueFence>,
 }
 
 // SAFETY: D3D12 objects are free-threaded. Each mapped qword has a single writer:
@@ -2094,10 +2097,71 @@ fn change_uncompacted(old: Option<&Generation>, new: Option<&Generation>) {
     }
 }
 
+/// Answer stored in [`SLOTS`] for one title post-build staging address: either
+/// a live [`PostBuild`] buffer still in flight, or its completed 8-byte size
+/// compacted once the build's GPU fence has passed so the D3D12 buffer can be
+/// released back to its heap.
+#[derive(Clone)]
+enum SlotAnswer {
+    Pending { post: Arc<PostBuild>, at: usize },
+    Ready(u64),
+}
+
+impl SlotAnswer {
+    /// If this entry's GPU write has completed, reads the 8-byte compacted
+    /// size and returns `Some(value)` so the caller can drop `Arc<PostBuild>`.
+    fn try_finish(&self) -> Option<u64> {
+        let Self::Pending { post, at } = self else { return None };
+        if !post.fence.get().is_some_and(|f| f.is_complete()) {
+            return None;
+        }
+        // SAFETY: `post` keeps the mapped READBACK/SHARED buffer alive and its
+        // build submission fence has already completed on the GPU.
+        Some(unsafe { (*at as *const u64).read_unaligned() })
+    }
+}
+
 /// The last answer of each post-build slot of the title's staging buffer (its
-/// address): the layer buffer holding the compacted size and where in its mapping. The title
-/// numbers the slots from 0 in every build call, so at most its per-call limit of them exist.
-static SLOTS: Mutex<BTreeMap<u64, (Arc<PostBuild>, usize)>> = Mutex::new(BTreeMap::new());
+/// address): the layer buffer holding the compacted size and where in its mapping,
+/// compacted to a plain `u64` once the build submission finishes.
+static SLOTS: Mutex<BTreeMap<u64, SlotAnswer>> = Mutex::new(BTreeMap::new());
+
+/// Evicts any post-build slot entries lying inside a released write-combined
+/// buffer `[start, start + len)` so freed staging rings never pin stale
+/// [`PostBuild`] buffers or grow `SLOTS`/`OFF_SLOTS` unboundedly.
+pub(crate) fn post_build_released(start: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let end = start.saturating_add(len);
+    let evicted: Vec<SlotAnswer> = {
+        let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<u64> = slots.range(start..end).map(|(&k, _)| k).collect();
+        keys.into_iter().filter_map(|k| slots.remove(&k)).collect()
+    };
+    drop(evicted);
+    let mut off = OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let off_keys: Vec<u64> = off.range(start..end).copied().collect();
+    for k in off_keys {
+        off.remove(&k);
+    }
+}
+
+/// Replaces completed `Pending` entries in [`SLOTS`] with plain `Ready(u64)`
+/// values and drops the released `Arc<PostBuild>` buffers outside the lock.
+fn compact_completed_slots() {
+    let released: Vec<SlotAnswer> = {
+        let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dropped = Vec::new();
+        for entry in slots.values_mut() {
+            if let Some(value) = entry.try_finish() {
+                dropped.push(std::mem::replace(entry, SlotAnswer::Ready(value)));
+            }
+        }
+        dropped
+    };
+    drop(released);
+}
 
 /// The title copies `len` bytes from `from` to `to` on `l` (its `CopyBufferRegion`). True if
 /// `from` is a post-build slot the host answered ([`give_sizes`]): the title's copy of a
@@ -2114,11 +2178,28 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
         C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         return true;
     }
-    let Some((post, at)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&(from as u64)).cloned() else {
-        return false;
+    let (answer, released) = {
+        let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = slots.get_mut(&(from as u64)) else {
+            return false;
+        };
+        if let Some(value) = entry.try_finish() {
+            let old = std::mem::replace(entry, SlotAnswer::Ready(value));
+            (SlotAnswer::Ready(value), Some(old))
+        } else {
+            (entry.clone(), None)
+        }
     };
-    l.defer_write(to as *mut u8, crate::queue::Written::Mapped(at), 8);
-    l.hold(Box::new(post));
+    drop(released);
+    match answer {
+        SlotAnswer::Ready(value) => {
+            l.defer_write(to as *mut u8, crate::queue::Written::Value(value), 8);
+        }
+        SlotAnswer::Pending { post, at } => {
+            l.defer_write(to as *mut u8, crate::queue::Written::Mapped(at), 8);
+            l.hold(Box::new(post));
+        }
+    }
     C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -2580,6 +2661,7 @@ fn take_stale_tables<T>(
 /// Once per host sweep. Retire outside the cache lock. Recordings and
 /// standing top levels keep their own references to the resources they use.
 pub(crate) fn trim_live_tables() {
+    compact_completed_slots();
     if made().is_some() {
         trim_transients();
     }
@@ -7184,7 +7266,7 @@ fn post_build(qwords: u64, policy: &crate::vendor::HostPolicy) -> Option<PostBui
     crate::host::name(&resource, || "host ray tracing: compacted sizes".into());
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
-    Some(PostBuildOutput { mapped: Arc::new(PostBuild { resource, data }), staging })
+    Some(PostBuildOutput { mapped: Arc::new(PostBuild { resource, data, fence: OnceLock::new() }), staging })
 }
 
 /// After [`record_jobs`] transitions the query UAV to COPY_SOURCE, answer
@@ -7201,6 +7283,7 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<SizeSlot>)],
 ) {
     let mut copied = PostCopyBarriers::default();
+    let mut hooked_fence = false;
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -7225,9 +7308,19 @@ fn give_sizes(
             // the slot remembers its answer for the title's own copy of it into the entry's
             // readback buffer ([`size_copied`]), which is what its CPU reads.
             if crate::regions::owned(dest as usize, 8) {
+                if !hooked_fence {
+                    hooked_fence = true;
+                    let mapped = post.mapped.clone();
+                    l.after_signal(move |fence| {
+                        let _ = mapped.fence.set(fence);
+                    });
+                }
                 let from = post.mapped.data as usize + 8 * slot.index as usize;
                 l.defer_write(dest as *mut u8, crate::queue::Written::Mapped(from), 8);
-                let old = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(dest, (post.mapped.clone(), from));
+                let old = SLOTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(dest, SlotAnswer::Pending { post: post.mapped.clone(), at: from });
                 drop(old);
                 continue;
             }
@@ -9946,6 +10039,7 @@ mod prebuilt_tests {
             resource: old.resource.clone(),
             // Stand in for an immutable GPU result after the writer is gone.
             data: std::ptr::from_ref(&SIZE).cast_mut().cast(),
+            fence: OnceLock::new(),
         }), 0));
         s.lease = Some(old);
         s
@@ -9964,6 +10058,7 @@ mod prebuilt_tests {
                     mapped: Arc::new(PostBuild {
                         resource: warp_buffer_of(device, slots * 8)?,
                         data: std::ptr::from_ref(&RESULT).cast_mut().cast(),
+                        fence: OnceLock::new(),
                     }),
                     staging: None,
                 })
@@ -10802,6 +10897,7 @@ mod cpu_overhaul_tests {
         let mapped = Arc::new(super::PostBuild {
             resource: warp_buffer(&device).unwrap(),
             data: sizes.as_mut_ptr().cast(),
+            fence: std::sync::OnceLock::new(),
         });
         let mut output = super::PostBuildOutput { mapped: mapped.clone(), staging: None };
         assert_eq!(output.gpu().as_raw(), mapped.resource.as_raw());
@@ -10811,6 +10907,39 @@ mod cpu_overhaul_tests {
         // Structure and title slots must still refer to the mapped buffer after reset.
         drop(output);
         assert_eq!(Structure::qword(&(mapped, 1)), 512);
+    }
+
+    #[test]
+    fn post_build_released_evicts_only_slots_inside_released_range() {
+        let base = 0x7000_1234_0000u64;
+        let in_a = base + 8;
+        let in_b = base + 24;
+        let outside = base + 0x2000;
+        {
+            let mut slots = super::SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+            slots.insert(in_a, super::SlotAnswer::Ready(111));
+            slots.insert(in_b, super::SlotAnswer::Ready(222));
+            slots.insert(outside, super::SlotAnswer::Ready(333));
+        }
+        {
+            let mut off = super::OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+            off.insert(in_a);
+            off.insert(outside);
+        }
+
+        super::post_build_released(base, 0x1000);
+
+        {
+            let mut slots = super::SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!slots.contains_key(&in_a));
+            assert!(!slots.contains_key(&in_b));
+            assert!(matches!(slots.remove(&outside), Some(super::SlotAnswer::Ready(333))));
+        }
+        {
+            let mut off = super::OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!off.contains(&in_a));
+            assert!(off.remove(&outside));
+        }
     }
 
     #[test]
@@ -10841,7 +10970,7 @@ mod cpu_overhaul_tests {
             poison.Unmap(0, None);
             readback.Map(0, None, Some(&mut ptr)).unwrap();
             let output = PostBuildOutput {
-                mapped: Arc::new(PostBuild { resource: readback, data: ptr.cast() }),
+                mapped: Arc::new(PostBuild { resource: readback, data: ptr.cast(), fence: std::sync::OnceLock::new() }),
                 staging: Some(QueryStaging { buffer: staging, zeros: &zeros }),
             };
             let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;

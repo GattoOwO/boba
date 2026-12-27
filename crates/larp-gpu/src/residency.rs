@@ -97,6 +97,16 @@ pub(crate) fn heap_priority(device: &ID3D12Device, heap: &ID3D12Heap, active: bo
     priority(device, heap, name, heap_class(active), first);
 }
 
+/// Priority for the copy of the title's graphics heap (`FedHeap`, ~174 MiB read
+/// every frame; Darner #1180). Anything below `HIGH` is treated by VidMm as
+/// `NORMAL` and can be evicted when a new `HIGH` heap is created near budget.
+const TITLE_HEAP_COPY_PRIORITY: D3D12_RESIDENCY_PRIORITY = D3D12_RESIDENCY_PRIORITY_HIGH;
+
+pub(crate) fn title_heap_copy(device: &ID3D12Device, heap: &ID3D12Heap) {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    priority(device, heap, "FedHeap", TITLE_HEAP_COPY_PRIORITY, &FIRST);
+}
+
 fn prioritize_committed(budget: Option<u64>, sharing: impl FnOnce() -> bool) -> bool {
     budget.is_some_and(|b| b != 0) && !sharing()
 }
@@ -346,6 +356,7 @@ mod tests {
     fn retired_heaps_stop_outranking_live_data() {
         assert_eq!(heap_class(true), D3D12_RESIDENCY_PRIORITY_HIGH);
         assert_eq!(heap_class(false), D3D12_RESIDENCY_PRIORITY_NORMAL);
+        assert!(TITLE_HEAP_COPY_PRIORITY.0 as u32 >= D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32);
     }
 
     #[test]

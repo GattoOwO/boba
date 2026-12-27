@@ -44,9 +44,17 @@ const CONVOLUTION: u32 = 1;
 const STEREO_OPTIONS: u32 = 2 | 8;
 const NOT_FOR_CONVOLUTION: u32 = 4;
 
+/// Active stream count and whether `XDspDisconnect` has been called while
+/// streams were still live, so the last `XDspDeactivate` frees the connection.
+#[derive(Default)]
+struct DspState {
+    active: u32,
+    disconnected: bool,
+}
+
 pub struct Dsp {
     max_streams: u32,
-    active: Mutex<u32>,
+    state: Mutex<DspState>,
 }
 
 /// What activation describes.
@@ -861,7 +869,7 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
     );
     let dsp = Box::new(Dsp {
         max_streams,
-        active: Mutex::new(0),
+        state: Mutex::new(DspState::default()),
     });
     // SAFETY: checked non-null.
     unsafe { out.write(Box::into_raw(dsp)) };
@@ -873,12 +881,23 @@ pub extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT {
         return E_INVALIDARG;
     }
     // SAFETY: made by `XDspConnectWithMaximumStreamLimit`; disconnected once.
-    let active = *unsafe { &*dsp }.active.lock().unwrap_or_else(|e| e.into_inner());
-    if active != 0 {
-        tracing::warn!(active, "audio DSP: disconnected with streams still active; keeping connection alive for them");
-        return S_OK;
+    let free_now = {
+        let mut state = unsafe { &*dsp }.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.disconnected = true;
+        if state.active != 0 {
+            tracing::warn!(
+                active = state.active,
+                "audio DSP: disconnected with streams still active; deferring free until last stream deactivates"
+            );
+            false
+        } else {
+            true
+        }
+    };
+    if free_now {
+        // SAFETY: zero active streams and disconnected; no other owner exists.
+        drop(unsafe { Box::from_raw(dsp) });
     }
-    drop(unsafe { Box::from_raw(dsp) });
     S_OK
 }
 
@@ -922,11 +941,11 @@ pub extern "system" fn XDspActivate(
     {
         // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
         let dsp = unsafe { &*dsp };
-        let mut active = dsp.active.lock().unwrap_or_else(|e| e.into_inner());
-        if *active >= dsp.max_streams {
+        let mut state = dsp.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.disconnected || state.active >= dsp.max_streams {
             return E_OUTOFMEMORY;
         }
-        *active += 1;
+        state.active += 1;
     }
     let conv = if kind == CONVOLUTION && channels == 1 && frames == conv::BLOCK as u32 {
         let (ir, ir_floats) = (desc.ir, desc.ir_floats);
@@ -972,9 +991,17 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     unsafe { &(*stream).blocks }.drain();
     // SAFETY: made by `XDspActivate`; deactivated once.
     let stream = unsafe { Box::from_raw(stream) };
-    // SAFETY: the connection outlives its streams.
-    let dsp = unsafe { &*stream.dsp };
-    *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+    // SAFETY: the connection outlives its streams until `disconnected && active == 0`.
+    let free_dsp = {
+        let dsp = unsafe { &*stream.dsp };
+        let mut state = dsp.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active = state.active.saturating_sub(1);
+        state.disconnected && state.active == 0
+    };
+    if free_dsp {
+        // SAFETY: disconnected and the last active stream just finished.
+        drop(unsafe { Box::from_raw(stream.dsp) });
+    }
     S_OK
 }
 
@@ -1136,10 +1163,46 @@ fn full_stream_parks_until_one_completion_and_drains_after_the_last() {
 
 #[cfg(test)]
 #[test]
+fn disconnect_before_deactivate_frees_connection_when_last_stream_ends() {
+    let mut dsp = std::ptr::null_mut();
+    let mut backing = 0u8;
+    assert_eq!(
+        XDspConnectWithMaximumStreamLimit(
+            std::ptr::from_mut(&mut backing).cast(),
+            0x1_0000,
+            1,
+            2,
+            2,
+            &mut dsp
+        ),
+        S_OK
+    );
+    assert!(!dsp.is_null());
+    let desc = StreamDesc {
+        kind: CONVOLUTION,
+        options: 0,
+        frames: conv::BLOCK as u32,
+        channels: 1,
+        ir_floats: 0,
+        ir: std::ptr::null(),
+    };
+    let mut status = std::ptr::null();
+    let mut stream = std::ptr::null_mut();
+    assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+    // Disconnecting while a stream is active defers freeing `dsp` and rejects new streams.
+    assert_eq!(XDspDisconnect(dsp), S_OK);
+    let mut rejected = std::ptr::null_mut();
+    assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut rejected), E_OUTOFMEMORY);
+    // Deactivating the last active stream frees both `stream` and `dsp`.
+    assert_eq!(XDspDeactivate(stream), S_OK);
+}
+
+#[cfg(test)]
+#[test]
 fn in_place_convolution_silences_only_invalid_samples_across_blocks() {
     let mut dsp = Dsp {
         max_streams: 1,
-        active: Mutex::new(0),
+        state: Mutex::new(DspState::default()),
     };
     let mut ir = vec![0.0; 4 * conv::BLOCK];
     ir[0] = 0.75;

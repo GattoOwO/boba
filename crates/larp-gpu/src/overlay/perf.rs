@@ -252,6 +252,138 @@ fn thread_sample_matches_the_process_id_and_stays_within_its_record() {
     assert!(process_threads(&buf, 43).is_empty());
 }
 
+/// Applies a PDH `% Processor Utility` reading to the raw `GetSystemTimes`
+/// `(raw_own, raw_pc)` percentages (Tequila #85 by @Ememas07). Falls back to
+/// `(raw_own, raw_pc)` when PDH is unavailable or non-finite, clamps `pc` to
+/// `0.0..=100.0`, and scales `own` by the same utility ratio when `raw_pc > 1.0`.
+fn apply_cpu_utility(raw_own: f32, raw_pc: f32, pdh_utility: Option<f32>) -> (f32, f32) {
+    let Some(util) = pdh_utility.filter(|v| v.is_finite()) else {
+        return (raw_own.clamp(0.0, 100.0), raw_pc.clamp(0.0, 100.0));
+    };
+    let pc = util.clamp(0.0, 100.0);
+    let own = if raw_pc > 1.0 {
+        (raw_own * (pc / raw_pc)).clamp(0.0, pc)
+    } else {
+        raw_own.clamp(0.0, pc)
+    };
+    (own, pc)
+}
+
+#[cfg(test)]
+#[test]
+fn apply_cpu_utility_scales_and_clamps_correctly() {
+    assert_eq!(apply_cpu_utility(20.0, 40.0, None), (20.0, 40.0));
+    assert_eq!(apply_cpu_utility(20.0, 40.0, Some(f32::NAN)), (20.0, 40.0));
+    assert_eq!(apply_cpu_utility(20.0, 40.0, Some(50.0)), (25.0, 50.0));
+    assert_eq!(apply_cpu_utility(40.0, 50.0, Some(125.0)), (80.0, 100.0));
+    assert_eq!(apply_cpu_utility(10.0, 20.0, Some(-5.0)), (0.0, 0.0));
+    assert_eq!(apply_cpu_utility(0.4, 0.5, Some(0.8)), (0.4, 0.8));
+    assert_eq!(apply_cpu_utility(0.8, 0.5, Some(0.2)), (0.2, 0.2));
+}
+
+#[cfg(windows)]
+mod pdh {
+    use std::ffi::c_void;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+    const PDH_CSTATUS_VALID_DATA: u32 = 0x0000_0000;
+    const PDH_CSTATUS_NEW_DATA: u32 = 0x0000_0001;
+
+    #[repr(C)]
+    struct PdhFmtCounterValueDouble {
+        c_status: u32,
+        double_value: f64,
+    }
+
+    type PdhOpenQueryW = unsafe extern "system" fn(*const u16, usize, *mut *mut c_void) -> i32;
+    type PdhAddEnglishCounterW = unsafe extern "system" fn(*mut c_void, *const u16, usize, *mut *mut c_void) -> i32;
+    type PdhCollectQueryData = unsafe extern "system" fn(*mut c_void) -> i32;
+    type PdhGetFormattedCounterValue =
+        unsafe extern "system" fn(*mut c_void, u32, *mut u32, *mut PdhFmtCounterValueDouble) -> i32;
+    type PdhCloseQuery = unsafe extern "system" fn(*mut c_void) -> i32;
+
+    pub(super) struct PdhUtility {
+        query: *mut c_void,
+        counter: *mut c_void,
+        collect: PdhCollectQueryData,
+        get_value: PdhGetFormattedCounterValue,
+        close: PdhCloseQuery,
+    }
+
+    // SAFETY: only accessed behind the `PDH` mutex inside `cpu_percent()`.
+    unsafe impl Send for PdhUtility {}
+
+    impl Drop for PdhUtility {
+        fn drop(&mut self) {
+            if !self.query.is_null() {
+                // SAFETY: `self.query` was created by `PdhOpenQueryW` and has not been closed.
+                unsafe { (self.close)(self.query) };
+            }
+        }
+    }
+
+    impl PdhUtility {
+        pub(super) fn open() -> Option<Self> {
+            fn wide(s: &str) -> Vec<u16> {
+                s.encode_utf16().chain(std::iter::once(0)).collect()
+            }
+            let dll = wide("pdh.dll");
+            let path = wide(r"\Processor Information(_Total)\% Processor Utility");
+            // SAFETY: dynamic lookup of standard PDH entry points in `pdh.dll`.
+            unsafe {
+                let module = LoadLibraryW(dll.as_ptr());
+                if module.is_null() {
+                    return None;
+                }
+                let open_query: PdhOpenQueryW = std::mem::transmute(GetProcAddress(module, b"PdhOpenQueryW\0".as_ptr())?);
+                let add_counter: PdhAddEnglishCounterW =
+                    std::mem::transmute(GetProcAddress(module, b"PdhAddEnglishCounterW\0".as_ptr())?);
+                let collect: PdhCollectQueryData =
+                    std::mem::transmute(GetProcAddress(module, b"PdhCollectQueryData\0".as_ptr())?);
+                let get_value: PdhGetFormattedCounterValue =
+                    std::mem::transmute(GetProcAddress(module, b"PdhGetFormattedCounterValue\0".as_ptr())?);
+                let close: PdhCloseQuery =
+                    std::mem::transmute(GetProcAddress(module, b"PdhCloseQuery\0".as_ptr())?);
+
+                let mut query: *mut c_void = std::ptr::null_mut();
+                if open_query(std::ptr::null(), 0, &mut query) != 0 || query.is_null() {
+                    return None;
+                }
+                let mut counter: *mut c_void = std::ptr::null_mut();
+                if add_counter(query, path.as_ptr(), 0, &mut counter) != 0 || counter.is_null() {
+                    close(query);
+                    return None;
+                }
+                if collect(query) != 0 {
+                    close(query);
+                    return None;
+                }
+                Some(Self { query, counter, collect, get_value, close })
+            }
+        }
+
+        pub(super) fn sample(&mut self) -> Option<f32> {
+            // SAFETY: valid query and counter handles owned by `self`.
+            unsafe {
+                if (self.collect)(self.query) != 0 {
+                    return None;
+                }
+                let mut val = PdhFmtCounterValueDouble { c_status: 0, double_value: 0.0 };
+                if (self.get_value)(self.counter, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut val) != 0 {
+                    return None;
+                }
+                if !matches!(val.c_status, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA)
+                    || !val.double_value.is_finite()
+                {
+                    return None;
+                }
+                Some((val.double_value as f32).clamp(0.0, 100.0))
+            }
+        }
+    }
+}
+
 /// CPU use over the last second or more: this process's and the whole PC's,
 /// in percent of all the PC's logical processors, and the busiest thread of
 /// this process, in percent of one processor (near 100% that thread is what
@@ -272,6 +404,8 @@ fn cpu_percent() -> Option<Cpu> {
     /// The last reading, the figures of the last full second, and each
     /// thread's kernel + user time at the last reading.
     static LAST: Mutex<(Option<Reading>, Option<Cpu>, Vec<(u32, u64)>)> = Mutex::new((None, None, Vec::new()));
+    #[cfg(windows)]
+    static PDH: Mutex<Option<Option<pdh::PdhUtility>>> = Mutex::new(None);
 
     /// Each thread of this process: its id and kernel + user time (100 ns units).
     /// Uses `NtQuerySystemInformation(SystemProcessInformation)` directly instead
@@ -358,27 +492,41 @@ fn cpu_percent() -> Option<Cpu> {
 
     let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = read()?;
+    #[cfg(windows)]
+    let sample_pdh = || {
+        let mut guard = PDH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get_or_insert_with(pdh::PdhUtility::open).as_mut().and_then(pdh::PdhUtility::sample)
+    };
+    #[cfg(not(windows))]
+    let sample_pdh = || None;
     match last.0 {
         Some(before) if now.at.duration_since(before.at).as_secs_f32() >= 1.0 => {
             let total = now.total.saturating_sub(before.total);
             let wall = now.at.duration_since(before.at).as_secs_f64() * 1e7;
             let threads = threads();
+            let pdh_utility = sample_pdh();
             if total > 0 {
                 let busy = total.saturating_sub(now.idle.saturating_sub(before.idle));
                 let process = now.process.saturating_sub(before.process);
                 let pct = |part: u64| (part as f64 * 100.0 / total as f64).clamp(0.0, 100.0) as f32;
+                let (own, pc) = apply_cpu_utility(pct(process), pct(busy), pdh_utility);
                 let busiest = threads
                     .iter()
                     .filter_map(|&(id, t)| last.2.iter().find(|p| p.0 == id).map(|p| t.saturating_sub(p.1)))
                     .max();
                 let one_core = busiest.map(|t| (t as f64 * 100.0 / wall).clamp(0.0, 100.0) as f32);
-                last.1 = Some(Cpu { own: pct(process), pc: pct(busy), busiest_thread: one_core });
+                last.1 = Some(Cpu { own, pc, busiest_thread: one_core });
             }
             last.0 = Some(now);
             last.2 = threads;
         }
         Some(_) => {}
         None => {
+            #[cfg(windows)]
+            {
+                let mut guard = PDH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.get_or_insert_with(pdh::PdhUtility::open);
+            }
             last.0 = Some(now);
             last.2 = threads();
         }

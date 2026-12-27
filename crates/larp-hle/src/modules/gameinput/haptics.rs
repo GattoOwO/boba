@@ -587,6 +587,12 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
             &mut old,
         ) == 0
         {
+            TRAMPOLINE.store(0, Ordering::Relaxed);
+            windows_sys::Win32::System::Memory::VirtualFree(
+                trampoline.cast(),
+                0,
+                windows_sys::Win32::System::Memory::MEM_RELEASE,
+            );
             #[cfg(feature = "diagnostics")]
             cadence::on_hook(Err("mixer output step not writable"));
             tracing::warn!("haptics: not hooked, the mixer's code would not become writable");
@@ -642,12 +648,21 @@ mod player {
     /// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`.
     const FLOAT_SUBTYPE: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
+    struct ComGuard;
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            // SAFETY: balanced with `CoInitializeEx` on this thread.
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+
     pub fn run() {
         // SAFETY: COM on this thread of ours.
         if let Err(e) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
             tracing::warn!(error = %e, "haptics: no COM; not played");
             return;
         }
+        let _com = ComGuard;
         let mut announced = false;
         while !STOPPING.load(Ordering::Acquire) {
             let before_probe = super::wake_seq();

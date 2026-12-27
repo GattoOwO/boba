@@ -707,10 +707,53 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     ASKED.store(budget.unwrap_or(0), Relaxed);
 }
 
+/// Output resolution reported by settings (`settings::load`), packed as
+/// `(width << 32) | height` (0 = unset / title default). Used by
+/// [`lower_categories`] on `< 10 GiB` cards to reserve extra VRAM headroom at
+/// high output resolutions (`>= 1440p` / `>= 4K`).
+static OUTPUT_SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// Records the configured output resolution for small-card streaming budget
+/// scaling (`None` clears back to unknown/default).
+pub fn set_output_size(size: Option<(u32, u32)>) {
+    let packed = size.map_or(0, |(w, h)| (u64::from(w) << 32) | u64::from(h));
+    OUTPUT_SIZE.store(packed, Relaxed);
+}
+
+fn configured_output_size() -> Option<(u32, u32)> {
+    let packed = OUTPUT_SIZE.load(Relaxed);
+    if packed == 0 {
+        return None;
+    }
+    Some(((packed >> 32) as u32, packed as u32))
+}
+
+/// Extra resident VRAM consumed by high output resolutions (swap-chain back
+/// buffers, render targets, HUD-less capture and FG surfaces) above a 1080p
+/// baseline on `< 10 GiB` cards.
+fn high_res_vram_overhead(output_size: Option<(u32, u32)>) -> u64 {
+    let Some((w, h)) = output_size else { return 0 };
+    let pixels = u64::from(w).saturating_mul(u64::from(h));
+    if pixels >= 3840 * 2160 {
+        512 << 20
+    } else if pixels >= 2560 * 1440 {
+        256 << 20
+    } else {
+        0
+    }
+}
+
+/// Floor applied when high-resolution or frame-generation pressure deducts from
+/// a `< 10 GiB` card's automatic category target, so essential streaming
+/// categories remain usable without starving.
+const SMALL_CARD_PRESSURE_FLOOR: u64 = 2048 << 20;
+
 /// The target for scaling streaming categories. Use the explicit target when
 /// present. For an adapter under 10 GiB, use half the lesser of dedicated
-/// memory and the process budget, rounded down to 64 KiB. Cap at 3600 MiB
-/// so scaling stays active below the Series S native pool of 3977 MiB.
+/// memory and the process budget, capped at 3600 MiB (below the Series S native
+/// pool of 3977 MiB), and deduct configured frame-generation burst headroom
+/// plus high-resolution (`>= 1440p` / `>= 4K`) resident surface overhead down
+/// to [`SMALL_CARD_PRESSURE_FLOOR`], rounded down to 64 KiB.
 ///
 /// `nvidia_wine` (a discrete NVIDIA card under Wine/Proton): keep one third
 /// on a card of any size, but at most [`NVIDIA_WINE_MOST`]. There the title's
@@ -718,7 +761,19 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// mapping (`intermapRegisterDmaMapping: Failed to insert new mapping node`,
 /// then the run dies, sometimes with the PC): on an RTX 3080 12 GB, driver
 /// 620.73, a budget of 5000 MB had three of five runs end so, 3000 MB none.
+#[cfg(test)]
 fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_wine: bool) -> u64 {
+    auto_category_target_for(asked, process_budget, physical, nvidia_wine, 0, None)
+}
+
+fn auto_category_target_for(
+    asked: u64,
+    process_budget: u64,
+    physical: u64,
+    nvidia_wine: bool,
+    fg_generated: u32,
+    output_size: Option<(u32, u32)>,
+) -> u64 {
     if asked != 0 {
         return asked;
     }
@@ -732,7 +787,14 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_w
     if physical >= (10 << 30) {
         return 0;
     }
-    (avail / 2).min(3600 << 20) & !0xFFFF
+    let base = (avail / 2).min(3600 << 20);
+    let extra = crate::cardmem::fg_headroom(fg_generated)
+        .saturating_add(high_res_vram_overhead(output_size));
+    if extra == 0 {
+        return base & !0xFFFF;
+    }
+    let floor = SMALL_CARD_PRESSURE_FLOOR.min(base);
+    base.saturating_sub(extra).max(floor) & !0xFFFF
 }
 
 /// [`auto_category_target`]'s most on a discrete NVIDIA card under Wine.
@@ -764,10 +826,14 @@ fn lower_categories() {
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
     // Apply PR #746 only to a discrete NVIDIA adapter under Wine.
     let nvidia_wine = physical != 0 && crate::vendor::policy().limit_pager_budget;
-    let asked = auto_category_target(requested, process, physical, nvidia_wine);
+    let fg_generated = crate::dlssfg::requested_generated_each();
+    let output_size = configured_output_size();
+    let asked = auto_category_target_for(requested, process, physical, nvidia_wine, fg_generated, output_size);
     if asked == 0 {
         return;
     }
+    let fg_mb = crate::cardmem::fg_headroom(fg_generated) >> 20;
+    let res_mb = high_res_vram_overhead(output_size) >> 20;
     let t = title();
     // SAFETY: init is paused and the title's native pool counter is live.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
@@ -792,6 +858,9 @@ fn lower_categories() {
     let Some(categories) = (unsafe { scale_categories(t, asked) }) else { return };
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
+        fg_generated,
+        fg_deduct_mb = fg_mb,
+        res_deduct_mb = res_mb,
         "streamed memory: the native total pool stays {} MB; category target {} MB ({}), category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
@@ -3134,6 +3203,59 @@ mod tests {
         assert_eq!(auto_category_target(0, 22 << 30, 24 << 30, true), 3000 * MIB);
         assert_eq!(auto_category_target(0, 7 << 30, 8 << 30, true), ((7 << 30) / 3) & !0xFFFF);
         assert_eq!(auto_category_target(0, 0, 0, true), 0);
+    }
+
+    #[test]
+    fn auto_category_target_reserves_fg_and_high_res_headroom_on_small_cards() {
+        const MIB: u64 = 1 << 20;
+        let card_8g = 7_899 * MIB;
+        let budget_8g = 6_837 * MIB;
+        let base_8g = (budget_8g / 2) & !0xFFFF;
+
+        // 1080p without FG is unchanged.
+        assert_eq!(
+            auto_category_target_for(0, budget_8g, card_8g, false, 0, Some((1920, 1080))),
+            base_8g
+        );
+        // 1440p without FG deducts 256 MiB.
+        assert_eq!(
+            auto_category_target_for(0, budget_8g, card_8g, false, 0, Some((2560, 1440))),
+            (base_8g - 256 * MIB) & !0xFFFF
+        );
+        // 1080p + 2x FG deducts 384 MiB.
+        assert_eq!(
+            auto_category_target_for(0, budget_8g, card_8g, false, 1, Some((1920, 1080))),
+            (base_8g - 384 * MIB) & !0xFFFF
+        );
+        // 1440p + 2x FG (RTX 5060 Laptop 8 GB) deducts 640 MiB -> ~2778 MiB.
+        assert_eq!(
+            auto_category_target_for(0, budget_8g, card_8g, false, 1, Some((2560, 1440))),
+            (base_8g - 640 * MIB) & !0xFFFF
+        );
+        // 4K + 4x FG deducts 512 + 512 = 1024 MiB, staying above the 2048 MiB floor.
+        assert_eq!(
+            auto_category_target_for(0, budget_8g, card_8g, false, 3, Some((3840, 2160))),
+            (base_8g - 1024 * MIB) & !0xFFFF
+        );
+        // 6 GB card with 1440p + 2x FG clamps at the 2048 MiB floor.
+        assert_eq!(
+            auto_category_target_for(0, 5_200 * MIB, 6 << 30, false, 1, Some((2560, 1440))),
+            2048 * MIB
+        );
+        // 4 GB card whose base is below 2048 MiB is never raised above its base.
+        assert_eq!(
+            auto_category_target_for(0, 3_400 * MIB, 4 << 30, false, 1, Some((2560, 1440))),
+            (1_700 * MIB) & !0xFFFF
+        );
+        // Explicit --stream-budget and >= 10 GiB cards remain unaffected.
+        assert_eq!(
+            auto_category_target_for(3_500 * MIB, budget_8g, card_8g, false, 1, Some((2560, 1440))),
+            3_500 * MIB
+        );
+        assert_eq!(
+            auto_category_target_for(0, 10 << 30, 12 << 30, false, 2, Some((3840, 2160))),
+            0
+        );
     }
 
     static TEST_SERIAL: Mutex<()> = Mutex::new(());

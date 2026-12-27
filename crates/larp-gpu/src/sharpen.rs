@@ -75,6 +75,9 @@ static TRIM_DISABLED: AtomicBool = AtomicBool::new(false);
 
 /// Which sharpening filter is selected (`Mode::Rcas` by default).
 static MODE: AtomicU32 = AtomicU32::new(Mode::Rcas as u32);
+/// Set when an upscaler or sharpening mode change may leave `PASS.copy`
+/// unused while `ASKED` stays non-zero (e.g. DLSS -> FSR RCAS / XeSS / Native).
+static TRIM_SCRATCH: AtomicBool = AtomicBool::new(false);
 
 /// Asks for a strength, 0 (off) to 1; taken at the next dispatch.
 pub fn ask(strength: f64) {
@@ -85,14 +88,28 @@ pub fn ask(strength: f64) {
     }
 }
 
+/// Schedules releasing the cached scratch texture on the next present even
+/// while sharpening strength stays non-zero (for example after switching away
+/// from DLSS or FSR+NIS). If external sharpening runs again, `Pass::copy`
+/// recreates the texture on demand.
+pub(crate) fn schedule_trim() {
+    TRIM_SCRATCH.store(true, Release);
+}
+
 /// Retire the cache owner on present, keeping driver work out of settings
 /// callbacks. Recorded lists hold their own references (@NebulaeTUT, PR #3741).
 pub(crate) fn trim_disabled() {
-    if TRIM_DISABLED.load(Relaxed)
-        && TRIM_DISABLED.swap(false, AcqRel)
-        && let Some(Some(pass)) = PASS.get()
-    {
-        drop(take_disabled_copy(&ASKED, &pass.copy));
+    let disabled = TRIM_DISABLED.load(Relaxed) && TRIM_DISABLED.swap(false, AcqRel);
+    let scheduled = TRIM_SCRATCH.load(Relaxed) && TRIM_SCRATCH.swap(false, AcqRel);
+    if !disabled && !scheduled {
+        return;
+    }
+    if let Some(Some(pass)) = PASS.get() {
+        if scheduled {
+            drop(take_scheduled_copy(&pass.copy));
+        } else if disabled {
+            drop(take_disabled_copy(&ASKED, &pass.copy));
+        }
     }
 }
 
@@ -100,6 +117,10 @@ fn take_disabled_copy<T>(asked: &AtomicU32, copy: &Mutex<Option<T>>) -> Option<T
     let mut copy = copy.lock().unwrap_or_else(|e| e.into_inner());
     // Sharpening may have been re-enabled while the request was pending.
     if asked.load(Acquire) == 0 { copy.take() } else { None }
+}
+
+fn take_scheduled_copy<T>(copy: &Mutex<Option<T>>) -> Option<T> {
+    copy.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 /// The strength asked for, 0 (off) to 1.
@@ -110,7 +131,10 @@ pub fn strength() -> f32 {
 /// Selects the sharpening filter used on upscaled output (`0` = RCAS, `1` = CAS, `2` = NIS);
 /// taken at the next dispatch.
 pub fn ask_mode(mode: u32) {
-    MODE.store(Mode::from_u32(mode) as u32, Relaxed);
+    let next = Mode::from_u32(mode) as u32;
+    if MODE.swap(next, AcqRel) != next {
+        schedule_trim();
+    }
 }
 
 /// The currently selected sharpening filter.
@@ -1238,6 +1262,24 @@ mod tests {
         assert!(take_disabled_copy(&asked, &cache).is_none());
         asked.store(0, Release);
         drop(take_disabled_copy(&asked, &cache));
+        assert!(cache.lock().unwrap().is_none());
+        assert!(weak.upgrade().is_some());
+        drop(recorded);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn scheduled_trim_drops_cached_scratch_even_while_strength_is_nonzero() {
+        use std::sync::Arc;
+
+        let recorded = Arc::new(1);
+        let weak = Arc::downgrade(&recorded);
+        let cache = Mutex::new(Some((recorded.clone(), Mode::Nis)));
+        schedule_trim();
+        assert!(TRIM_SCRATCH.load(Acquire));
+        trim_disabled();
+        assert!(!TRIM_SCRATCH.load(Relaxed));
+        drop(take_scheduled_copy(&cache));
         assert!(cache.lock().unwrap().is_none());
         assert!(weak.upgrade().is_some());
         drop(recorded);

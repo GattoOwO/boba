@@ -34,6 +34,8 @@ const LARGEST: u64 = 1 << 20;
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
+/// Tighter growth slack once card VRAM exceeds its target (LMB #822).
+const SLACK_OVER_TARGET: u64 = 16 << 20;
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -95,12 +97,25 @@ fn fit(next: u64, size: u64, capacity: u64) -> Option<(u64, u64)> {
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
 /// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64, capacity: u64) -> bool {
+fn may_grow_with(live: u64, kept: u64, size: u64, capacity: u64, slack: u64) -> bool {
     kept.saturating_add(capacity)
         <= live
             .saturating_add(size)
             .saturating_mul(2)
-            .saturating_add(SLACK)
+            .saturating_add(slack)
+}
+
+#[cfg(test)]
+fn may_grow(live: u64, kept: u64, size: u64, capacity: u64) -> bool {
+    may_grow_with(live, kept, size, capacity, SLACK)
+}
+
+fn over_target() -> bool {
+    crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used > f.target())
+}
+
+fn current_slack() -> u64 {
+    if over_target() { SLACK_OVER_TARGET } else { SLACK }
 }
 
 const CLASSES: usize = (LARGEST / ALIGN) as usize;
@@ -191,7 +206,7 @@ fn allocate<H: Clone>(
     let live = counts.live.load(Relaxed);
     let reserved = counts.reserved.load(Relaxed);
     let capacity = kind.capacity(bytes, reserved.saturating_sub(live));
-    let admitted = may_grow(live, reserved, bytes, capacity)
+    let admitted = may_grow_with(live, reserved, bytes, capacity, current_slack())
         && (kind == Kind::Shared || allow(capacity));
     let reservation = admitted.then(|| {
         counts.reserved.fetch_add(capacity, Relaxed);
@@ -303,7 +318,7 @@ struct ReuseSlabs<H> {
     over_budget: fn() -> bool,
 }
 
-static REUSE_SLABS: ReuseSlabs<ID3D12Heap> = ReuseSlabs::new(&COUNTS, tight_over_budget);
+static REUSE_SLABS: ReuseSlabs<ID3D12Heap> = ReuseSlabs::new(&COUNTS, drop_spare_on_empty);
 
 fn over_budget() -> bool {
     crate::cardmem::figures().is_some_and(|f| f.over_budget())
@@ -311,6 +326,12 @@ fn over_budget() -> bool {
 
 fn tight_over_budget() -> bool {
     crate::cardmem::tight_budget() && over_budget()
+}
+
+/// Drop the last empty spare slab immediately when past budget or over target
+/// (LMB #822) so VRAM headroom recovers without waiting for a full sweep.
+fn drop_spare_on_empty() -> bool {
+    tight_over_budget() || over_target()
 }
 
 fn reuse_capacity(tight: bool) -> u64 {
@@ -335,6 +356,18 @@ impl<H> ReuseSlabs<H> {
             gone.extend(pool.extract_if(.., |h| h.empty_since.is_some_and(&idle)));
         }
         gone
+    }
+
+    /// Non-blocking reclamation of all completely empty reuse heaps (LMB #822).
+    fn drain_empty(&self) -> (Vec<ReuseHeap<H>>, u64) {
+        let mut gone = Vec::new();
+        let Ok(mut pools) = self.pools.try_lock() else { return (gone, 0) };
+        for pool in pools.iter_mut() {
+            gone.extend(pool.extract_if(.., |h| h.live_bytes == 0));
+        }
+        drop(pools);
+        let reclaimed: u64 = gone.iter().map(|h| h.size).sum();
+        (gone, reclaimed)
     }
 }
 
@@ -363,8 +396,13 @@ impl<H: Clone> ReuseSlabs<H> {
         if let Some(hit) = place(&mut pools[pool as usize]) {
             return Some(hit);
         }
-        if !may_grow(counts.live.load(Relaxed), counts.reserved.load(Relaxed), bytes, capacity)
-            || !allow(capacity)
+        if !may_grow_with(
+            counts.live.load(Relaxed),
+            counts.reserved.load(Relaxed),
+            bytes,
+            capacity,
+            current_slack(),
+        ) || !allow(capacity)
         {
             return None;
         }
@@ -558,12 +596,27 @@ pub(crate) fn sweep() {
     if reuse_enabled() {
         // Only empty heaps cross threads. Slot returns stay synchronous,
         // and the Book stays with its heap through driver destruction.
-        let gone = REUSE_SLABS.sweep(|stamp| f.over_budget() || idle(stamp));
+        let gone = if f.over_budget() {
+            REUSE_SLABS.drain_empty().0
+        } else {
+            REUSE_SLABS.sweep(|stamp| idle(stamp))
+        };
         crate::host::release_each(gone, |h| h.size);
     } else {
         let gone = trim_idle(&SLABS, idle);
         crate::host::release_each(gone, |h| h.book.capacity);
     }
+}
+
+/// Immediately drains empty reuse slabs off-lock on memory pressure (LMB #822).
+#[allow(dead_code)]
+pub(crate) fn drain_empty() -> u64 {
+    if !enabled() || !reuse_enabled() {
+        return 0;
+    }
+    let (gone, reclaimed) = REUSE_SLABS.drain_empty();
+    crate::host::release_each(gone, |h| h.size);
+    reclaimed
 }
 
 /// Owned-copy slab placement defaults on (VGLALALA, vodka#1634).
@@ -989,6 +1042,30 @@ mod tests {
         let shared = Mutex::new(Slabs::new(counts()));
         let hit = allocate(&shared, ALIGN, Kind::Shared, |_| unreachable!(), Some).unwrap();
         assert_eq!(hit.0, HEAP);
+    }
+
+    #[test]
+    fn over_target_slack_tightens_and_drain_empty_reclaims_only_empty_heaps() {
+        assert!(may_grow(ALIGN, SLACK, 0, 2 * ALIGN));
+        assert!(!may_grow(ALIGN, SLACK, 0, 2 * ALIGN + 1));
+        assert!(may_grow_with(0, 0, ALIGN, SLACK_OVER_TARGET, SLACK_OVER_TARGET));
+        assert!(!may_grow_with(0, ALIGN, 0, SLACK_OVER_TARGET, SLACK_OVER_TARGET));
+
+        let slabs: &'static ReuseSlabs<usize> = Box::leak(Box::new(ReuseSlabs::new(counts(), || false)));
+        let live = slabs.allocate(PoolKind::Owned, ALIGN, 4 * ALIGN, true, |_| true, |_| Some(1)).unwrap();
+        let idle = slabs.allocate(PoolKind::Uploaded, ALIGN, 4 * ALIGN, true, |_| true, |_| Some(2)).unwrap();
+        drop(idle);
+        assert_eq!(slabs.counts.kept.load(Relaxed), 8 * ALIGN);
+        let (gone, bytes) = slabs.drain_empty();
+        assert_eq!(bytes, 4 * ALIGN);
+        drop(gone);
+        assert_eq!(slabs.counts.kept.load(Relaxed), 4 * ALIGN);
+        assert_eq!(slabs.drain_empty().1, 0);
+        drop(live);
+        let (gone, bytes) = slabs.drain_empty();
+        assert_eq!(bytes, 4 * ALIGN);
+        drop(gone);
+        assert_eq!(slabs.counts.reserved.load(Relaxed), 0);
     }
 
     #[test]

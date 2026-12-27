@@ -55,8 +55,8 @@
 //! difference is a write with no event.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, RwLock, Weak};
 
 /// Every creation seen in the two heaps and the misses named by them.
 #[cfg(feature = "diagnostics")]
@@ -511,10 +511,46 @@ pub(crate) fn destination(at: usize, len: usize) {
 /// count ([`opened`]).
 static OPENED: AtomicU64 = AtomicU64::new(0);
 
+/// Number of buffer objects currently tracked in [`OPEN_LOCKED`].
+static OPEN_NOW: AtomicUsize = AtomicUsize::new(0);
+
+/// Buffer objects currently holding at least one open write lock (`open > 0`),
+/// keyed by `Arc::as_ptr(object) as usize` (ported from VIctory Bogdy PR #654
+/// by `@EmoIce`, GPL-3.0-or-later). Leaf lock: never acquires another lock or
+/// drops a strong `Arc<Object>` while held.
+static OPEN_LOCKED: std::sync::Mutex<Option<crate::host::FastMap<usize, Weak<Object>>>> =
+    std::sync::Mutex::new(None);
+
+impl Drop for Object {
+    fn drop(&mut self) {
+        if *self.open.get_mut() > 0 {
+            let mut guard = OPEN_LOCKED.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .as_mut()
+                .and_then(|map| map.remove(&(std::ptr::from_ref(self) as usize)))
+                .is_some()
+            {
+                OPEN_NOW.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+}
+
 /// A write lock (any mode but read) was opened on `object` (`tex_lock`
 /// returned true).
-pub(crate) fn lock_opened(object: &Object) {
-    object.open.fetch_add(1, Relaxed);
+pub(crate) fn lock_opened(object: &Arc<Object>) {
+    let prev = object.open.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    if prev == 0 {
+        let mut guard = OPEN_LOCKED.lock().unwrap_or_else(|e| e.into_inner());
+        if object.open.load(std::sync::atomic::Ordering::Acquire) > 0
+            && guard
+                .get_or_insert_with(Default::default)
+                .insert(Arc::as_ptr(object) as usize, Arc::downgrade(object))
+                .is_none()
+        {
+            OPEN_NOW.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
     OPENED.fetch_add(1, std::sync::atomic::Ordering::Release);
     object.events.fetch_add(1, Relaxed);
     add(LOCKS, 1);
@@ -534,12 +570,54 @@ pub(crate) fn opened() -> u64 {
 /// A write lock on `object` closes (`tex_unlock` at entry): whether one
 /// was seen open.
 pub(crate) fn lock_closing(object: &Object) -> bool {
-    let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    let prev = object.open.fetch_update(
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+        |n| n.checked_sub(1),
+    );
+    let seen = prev.is_ok();
+    if prev == Ok(1) {
+        let mut guard = OPEN_LOCKED.lock().unwrap_or_else(|e| e.into_inner());
+        if object.open.load(std::sync::atomic::Ordering::Acquire) == 0
+            && guard
+                .as_mut()
+                .and_then(|map| map.remove(&(std::ptr::from_ref(object) as usize)))
+                .is_some()
+        {
+            OPEN_NOW.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
     object.events.fetch_add(1, Relaxed);
     if !seen {
         add(CLOSES_UNSEEN, 1);
     }
     seen
+}
+
+/// Returns every buffer object currently holding an open write lock whose
+/// `Arc::as_ptr` pointer satisfies `want`, in O(#open_locks) time.
+/// Drops `OPEN_LOCKED` before checking/retaining strong references so no
+/// `Object::drop` can ever run while `OPEN_LOCKED` is held.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(crate) fn open_locks_matching(mut want: impl FnMut(usize) -> bool) -> Vec<Arc<Object>> {
+    if OPEN_NOW.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    {
+        let guard = OPEN_LOCKED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = guard.as_ref() {
+            for (&ptr, weak) in map {
+                if want(ptr)
+                    && let Some(obj) = weak.upgrade()
+                {
+                    out.push(obj);
+                }
+            }
+        }
+    }
+    out.retain(|obj| obj.lock_open());
+    out
 }
 
 /// What a close of a write lock did with the object's bytes.
@@ -1101,4 +1179,73 @@ pub(crate) fn report(frames: f64) {
         ever[CHANGED],
         ever[UNREADABLE],
     );
+}
+
+#[cfg(test)]
+mod open_lock_tests {
+    use super::*;
+
+    #[test]
+    fn open_locks_matching_tracks_nested_locks_unseen_closes_and_drop() {
+        let a = Object::new(0x1000, 256, 0, 0, Heap::WcHeap, false, false);
+        let b = Object::new(0x2000, 256, 0, 0, Heap::Coherent, false, false);
+        let a_ptr = Arc::as_ptr(&a) as usize;
+        let b_ptr = Arc::as_ptr(&b) as usize;
+        let ours = |p: usize| p == a_ptr || p == b_ptr;
+
+        assert!(open_locks_matching(ours).is_empty());
+        assert!(!lock_closing(&a));
+
+        lock_opened(&a);
+        lock_opened(&a);
+        lock_opened(&b);
+        let mut got: Vec<usize> = open_locks_matching(ours)
+            .iter()
+            .map(|o| Arc::as_ptr(o) as usize)
+            .collect();
+        got.sort_unstable();
+        let mut expected = vec![a_ptr, b_ptr];
+        expected.sort_unstable();
+        assert_eq!(got, expected);
+
+        assert!(lock_closing(&a));
+        assert!(a.lock_open());
+        assert_eq!(open_locks_matching(|p| p == a_ptr).len(), 1);
+
+        assert!(lock_closing(&a));
+        assert!(!a.lock_open());
+        assert!(open_locks_matching(|p| p == a_ptr).is_empty());
+        assert_eq!(open_locks_matching(|p| p == b_ptr).len(), 1);
+
+        // Dropping an object while still write-locked removes its entry cleanly.
+        drop(b);
+        assert!(open_locks_matching(|p| p == b_ptr).is_empty());
+    }
+
+    #[test]
+    fn open_locks_concurrent_open_close_leaves_no_stale_or_missing_entry() {
+        let obj = Object::new(0x3000, 512, 0, 0, Heap::WcHeap, false, false);
+        let ptr = Arc::as_ptr(&obj) as usize;
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let obj = obj.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..2_000 {
+                        lock_opened(&obj);
+                        assert!(obj.lock_open());
+                        assert!(lock_closing(&obj));
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(!obj.lock_open());
+        assert!(open_locks_matching(|p| p == ptr).is_empty());
+        lock_opened(&obj);
+        assert_eq!(open_locks_matching(|p| p == ptr).len(), 1);
+        assert!(lock_closing(&obj));
+        assert!(open_locks_matching(|p| p == ptr).is_empty());
+    }
 }

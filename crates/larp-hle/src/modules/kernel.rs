@@ -252,6 +252,31 @@ pub extern "C" fn exit(code: i32) -> ! {
     host::exit(code)
 }
 
+/// Whether the console's default handler ends the process on `event`, so the
+/// saves and pipelines are kept first (ported from VIctory Bogdy PR #661 by
+/// `@Habluer`, GPL-3.0-or-later). Windows sends logoff/shutdown only to a
+/// process without user32; with a window, sign-out and shutdown arrive as
+/// window messages (`larp_gpu::session_end`).
+fn console_event_can_end_the_run(event: u32) -> bool {
+    use windows_sys::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+    };
+    matches!(
+        event,
+        CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+    )
+}
+
+#[test]
+fn every_console_event_that_ends_the_run_keeps_the_saves() {
+    for event in [0, 1, 2, 5, 6] {
+        assert!(console_event_can_end_the_run(event), "event {event}");
+    }
+    for event in [3, 4, 7, u32::MAX] {
+        assert!(!console_event_can_end_the_run(event), "event {event}");
+    }
+}
+
 /// Saves compiled pipelines if the Windows console's default handler exits.
 pub fn save_pipelines_on_console_close() {
     #[link(name = "kernel32")]
@@ -260,8 +285,7 @@ pub fn save_pipelines_on_console_close() {
     }
 
     extern "system" fn on_console_event(event: u32) -> i32 {
-        // CTRL_C_EVENT, CTRL_BREAK_EVENT, or CTRL_CLOSE_EVENT.
-        if event <= 2 {
+        if console_event_can_end_the_run(event) {
             super::xgamesave::flush_on_console_event();
             larp_gpu::pipeline::save_pipeline_cache();
         }
