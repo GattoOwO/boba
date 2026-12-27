@@ -1,5 +1,24 @@
 # Changelog
 
+## BOBA 1.1.0 - Title-CPU engines, O(n) draw-list radix sort & D3D12 SoA root tracking
+
+**Upgrading from BOBA 1.0.2–1.0.9.** Zero shader rebuild: `shader-key` (`50b0c247e2849ec4`, 25,904 programs) and `BOBA_PIPELINE_ABI_HASH` are unchanged, so both your shader cache and `warm-manifest-v2` carry over untouched. Users on `v1.0.3+` receive the 1-click **Update & Restart** banner automatically in `boba-launcher.exe`.
+
+- **Title-CPU Simulation Engine (`pengvin_opt/simulation.rs`, `LARP_PENGVIN_SIMULATION`, ported from PengVIn `0.3.3` `868b0c82`)**:
+  - **128-slot per-thread AVX+FMA transform cache**: caches skeleton/hierarchy transforms across 12 hot call sites (`+0x4DA_5AE0`) with fast translation-only AVX+FMA recompute, MXCSR mode check, and adaptive thrash bypass.
+  - **Adaptive RDTSC object-update batching & dynamic work-stealing**: claims adaptive `1..8` batches with actor prefetching (`+0x267_7814`, `+0x267_7864`), dynamically steals simulation ranges (`+0x21C_3A9A`), prefetches simulation node links (`+0x111_03D`) and streaming requests (`+0x9D_943F`), and replaces the 2-bit rank `qsort` (`+0x55A_B34D`) with a thread-local allocation-free O(n) 4-bucket counting sort.
+- **O(n) Draw-List Radix Sort, Hash Join & Fast Light Clear (`pengvin_opt/draw_order.rs`, `LARP_PENGVIN_DRAW_ORDER`, ported from PengVIn `0.3.3` `868b0c82`)**:
+  - Replaces the title's O(n log n) draw-list sort (`+0x50A_1113`, `+0x50A_113F`) with a **4-pass 11-bit LSD radix sort** and exact tie-breaking fallback.
+  - Replaces duplicate draw-handler merging (`+0x50A_111B`) with an O(n) open-addressed hash table + 12-ahead `_mm_prefetch`.
+  - Replaces chosen-lights clear (`+0x3D7_5FC4` → `+0x555_70C0`) with radix descending sort + 8-ahead prefetched skipping of already-unlit light slots.
+- **Word-Batched Visibility Cell Claims (`pengvin_opt/claims.rs`, `LARP_PENGVIN_CLAIMS`, ported from PengVIn `0.3.3` `868b0c82`)**: claims 32-bit visibility-cell words in one `fetch_or` instead of per-cell atomic CAS (`+0x3A0_E779`), batching moved/visible entities locally and merging once under lock (installed before `spin_fixes` so `0x4B40..0x4C06` verifies pristine bytes).
+- **Lock-Free `g_frameheap` Slices Fix, Chores, CCD & Retail Crash Guards (`heap_events.rs`, `spin_fixes.rs`, `pose_locks.rs`, `chores.rs`, `ccd_pair_lookup.rs`, `entity_lookup.rs`, `entity_components.rs`)**:
+  - Wires `heap_events::flipping()` → `pengvin_opt::on_frameheap_flip()` so `spin_fixes`'s per-thread 8 KiB lock-free `g_frameheap` bump slices now activate cleanly without colliding on `+0x267_84B0`, and adds per-function `(func, rva)` mismatch logging in `pose_locks.rs`.
+  - Ports PengVIn `0.3.3` pending-update / heap-compaction prefetching & track-corner skip (`LARP_PENGVIN_CHORES`), physics CCD flag early-out & concurrent pair-list crash guards (`LARP_PENGVIN_CCD_LOOKUP`), zero-hot-path-overhead draw-list Swiss-table probe termination guard (`LARP_PENGVIN_ENTITY_LOOKUP`), and missing-component / opacity null guards (`LARP_PENGVIN_ENTITY_COMPONENTS`).
+- **D3D12 Recording & DirectStorage Hot-Path Wins**:
+  - **SoA `Sent` root-argument tracker (`draw.rs`, adapted from VIctory Bogdy `#687` by `EmoIce`)**: splits padded 16-byte AoS slots into cache-dense `kinds: [[Option<Arg>; 64]; 2]` (64 B = 1 L1 cache line per bind point) and `values: [[u64; 64]; 2]` (`-44%` L1d footprint per recording thread).
+  - **DirectStorage `zlib_uninit` zero-fill skip (`dstorage/scratch.rs`, `dstorage.rs`, ported from Tequila `#65` by `Ememas07`)**: eliminates redundant zero-filling of intermediate inflate buffers during asset streaming.
+
 ## BOBA 1.0.9 - CPU frame-recording, spin-contention & AVX2+FMA audio DSP optimizations
 
 **Upgrading from BOBA 1.0.2–1.0.8.** Zero shader rebuild: `shader-key` (`50b0c247e2849ec4`, 25,904 programs) and `BOBA_PIPELINE_ABI_HASH` are unchanged, so both your shader cache and `warm-manifest-v2` carry over untouched. Users on `v1.0.3+` receive the 1-click **Update & Restart** banner automatically in `boba-launcher.exe`.

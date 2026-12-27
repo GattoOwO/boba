@@ -7171,18 +7171,13 @@ enum Arg {
     Constants,
 }
 
+const _: () = assert!(size_of::<Option<Arg>>() == 1);
+
 const HAD_INLINE_WORDS: usize = 32;
 
-/// Dense 16-byte root parameter slot (4 params per 64-byte cache line) for
-/// `Arg::Srv`/`Cbv`/`Uav`/`Table`/`Constants` tracking in [`Sent`].
-#[derive(Clone, Copy, Default)]
-struct SentSlot {
-    value: u64,
-    kind: Option<Arg>,
-}
-
 /// Stored words for a root-constants parameter (typically 1-2 per pipeline),
-/// kept out-of-line from [`SentSlot`] so non-constant root params stay dense.
+/// kept out-of-line from [`Sent`]'s hot SoA arrays so non-constant root params
+/// stay L1-cache dense.
 struct ConstWords {
     /// Number of valid words in `inline` (`u8::MAX` means `overflow` is active).
     inline_len: u8,
@@ -7238,10 +7233,14 @@ impl ConstWords {
 /// alone into a block of constants leaves the block not known
 /// ([`Sent::forget`]).
 struct Sent {
-    /// Inline fixed-size table of 64 root params per bind point (no `Vec` realloc).
-    slots: [[SentSlot; 64]; 2],
-    /// Bitmask of parameters whose `slots[bp][param]` entry is currently known.
-    /// `Sent::begin` clears this in one store instead of striding 64 cache lines.
+    /// SoA parameter kinds (64 bytes per bind point = 1 single L1 cache line
+    /// for all 64 root parameters, adapted from VIctory Bogdy #687).
+    kinds: [[Option<Arg>; 64]; 2],
+    /// SoA parameter values (512 bytes per bind point = 8 params per cache
+    /// line instead of 4 with 16-byte padded AoS slots).
+    values: [[u64; 64]; 2],
+    /// Bitmask of parameters whose `kinds[bp][param]` / `values[bp][param]`
+    /// entry is currently known. `Sent::begin` clears this in one store.
     valid: [u64; 2],
     dirty: [u64; 2],
     // `HostList::sent_epochs`, per bind point.
@@ -7256,7 +7255,8 @@ struct Sent {
 impl Default for Sent {
     fn default() -> Self {
         Self {
-            slots: [[SentSlot::default(); 64]; 2],
+            kinds: [[None; 64]; 2],
+            values: [[0; 64]; 2],
             valid: [0; 2],
             dirty: [0; 2],
             epochs: [(0, 0, 0, 0, 0); 2],
@@ -7303,21 +7303,21 @@ impl Sent {
             return true;
         }
         let bp = usize::from(compute);
+        let idx = param as usize;
         let bit = 1u64 << param;
         self.visited |= bit;
         let was_valid = self.valid[bp] & bit != 0;
         let forced = self.dirty[bp] & bit != 0;
         self.dirty[bp] &= !bit;
-        let slot = &mut self.slots[bp][param as usize];
-        if was_valid && slot.kind == Some(kind) && slot.value == value {
+        if was_valid && self.kinds[bp][idx] == Some(kind) && self.values[bp][idx] == value {
             if !forced {
                 return false;
             }
             crate::tablefill::add(crate::tablefill::N::ForcedSameRootEmits, 1);
         }
         self.valid[bp] |= bit;
-        slot.kind = Some(kind);
-        slot.value = value;
+        self.kinds[bp][idx] = Some(kind);
+        self.values[bp][idx] = value;
         true
     }
 
@@ -7330,11 +7330,12 @@ impl Sent {
         while pending != 0 {
             let param = pending.trailing_zeros();
             pending &= pending - 1;
-            let slot = self.slots[bp][param as usize];
-            if let Some(kind) = slot.kind {
+            let idx = param as usize;
+            if let Some(kind) = self.kinds[bp][idx] {
+                let value = self.values[bp][idx];
                 // SAFETY: visited only contains views and tables set on this
                 // open list under this signature and held through execution.
-                unsafe { self.set(list, compute, param, kind, slot.value) };
+                unsafe { self.set(list, compute, param, kind, value) };
             }
         }
     }
@@ -7342,7 +7343,7 @@ impl Sent {
     #[inline]
     fn known_zero(&self, param: u32, dword: u32) -> bool {
         param < 64 && self.valid[1] & (1 << param) != 0
-            && self.slots[1][param as usize].kind == Some(Arg::Constants)
+            && self.kinds[1][param as usize] == Some(Arg::Constants)
             && self.const_params[1].iter().any(|(p, words)| {
                 *p == param && words.words().get(dword as usize) == Some(&0)
             })
@@ -7359,7 +7360,7 @@ impl Sent {
     fn slot_kind(&self, compute: bool, param: u32) -> Option<Arg> {
         let bp = usize::from(compute);
         if param < 64 && self.valid[bp] & (1u64 << param) != 0 {
-            self.slots[bp][param as usize].kind
+            self.kinds[bp][param as usize]
         } else {
             None
         }
@@ -7420,7 +7421,7 @@ impl Sent {
         let bp = usize::from(compute);
         if param < 64 {
             let bit = 1u64 << param;
-            let was_const = self.valid[bp] & bit != 0 && self.slots[bp][param as usize].kind == Some(Arg::Constants);
+            let was_const = self.valid[bp] & bit != 0 && self.kinds[bp][param as usize] == Some(Arg::Constants);
             if was_const {
                 let cw = self.const_words_mut(bp, param);
                 let prev = cw.words();
@@ -7453,7 +7454,7 @@ impl Sent {
                 }
             }
             self.valid[bp] |= bit;
-            self.slots[bp][param as usize].kind = Some(Arg::Constants);
+            self.kinds[bp][param as usize] = Some(Arg::Constants);
             self.const_words_mut(bp, param).set_words(values);
         }
         add(N::RootConstants, 1);
@@ -18475,7 +18476,7 @@ mod tests {
         sent.begin(true, (3, 0, 0, 0, 0));
         assert!(!sent.known_zero(6, 1));
         sent.valid[1] = 1 << 6;
-        sent.slots[1][6].kind = Some(Arg::Constants);
+        sent.kinds[1][6] = Some(Arg::Constants);
         sent.const_words_mut(1, 6).set_words(&[8, 0]);
         assert!(sent.known_zero(6, 1));
         assert!(!sent.known_zero(6, 0));
@@ -18500,7 +18501,7 @@ mod tests {
             assert_eq!(send(&mut sent, compute), 0);
             let bp = usize::from(compute);
             sent.valid[bp] |= 1u64 << 8;
-            sent.slots[bp][8].kind = Some(Arg::Constants);
+            sent.kinds[bp][8] = Some(Arg::Constants);
         }
         for (epochs, expected) in [
             ((1, 0, 0, 0, 0), 0), ((1, 1, 0, 0, 0), 15), ((1, 1, 1, 0, 0), 15), ((1, 1, 1, 1, 0), 4), ((1, 1, 1, 1, 1), 15),

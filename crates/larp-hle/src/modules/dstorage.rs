@@ -2257,6 +2257,15 @@ impl std::ops::Deref for SourceBytes<'_> {
 fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes<'_>, HRESULT> {
     let source = read_source(request)?;
     if bc != 0 && request.options & ZLIB != 0 {
+        if use_libdeflate() {
+            let mut packed = Scratch::intermediate_uninit(request.intermediate_size as usize)
+                .map_err(|_| fail(request, E_OUTOFMEMORY, "allocating zlib intermediate"))?;
+            let n = inflate_uninit(&source, packed.spare_uninit())
+                .map_err(|hr| fail_with_read(request, hr, "zlib before BCPack", Some(source.len())))?;
+            // SAFETY: `inflate_uninit` guarantees `0..n` are initialized on `Ok(n)`.
+            unsafe { packed.set_initialized_len(n) };
+            return Ok(SourceBytes::Buffered(packed));
+        }
         let mut packed = Scratch::intermediate(request.intermediate_size as usize)
             .map_err(|_| fail(request, E_OUTOFMEMORY, "allocating zlib intermediate"))?;
         let n = inflate(&source, &mut packed)
@@ -2303,6 +2312,33 @@ fn use_libdeflate() -> bool {
             tracing::info!("dstorage: zlib streams inflated with libdeflate 1.27 (set LARP_INFLATE=zlib for zlib-rs)");
         }
         on
+    })
+}
+
+fn inflate_uninit(source: &[u8], out: &mut [std::mem::MaybeUninit<u8>]) -> Result<usize, HRESULT> {
+    let _zone = larp_tracy::zone!("dstorage: inflate");
+    stats::timed(Phase::Inflate, || {
+        DECOMP.with_borrow_mut(|slot| {
+            let Some(d) = slot.as_mut() else {
+                // Zero-fill fallback when libdeflate decompressor could not allocate.
+                for b in out.iter_mut() {
+                    b.write(0);
+                }
+                // SAFETY: all bytes were just initialized above.
+                let init = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), out.len()) };
+                return inflate_zlib(source, init).map_err(|_| INVALID_DATA);
+            };
+            let out_len = out.len();
+            let mut scratch = [std::mem::MaybeUninit::new(0u8); 1];
+            let dest = if out_len == 0 { &mut scratch[..] } else { out };
+            match d.zlib_uninit(source, dest) {
+                Ok(written) if written <= out_len => Ok(written),
+                other => {
+                    tracing::debug!(?other, "dstorage: libdeflate zlib_uninit stream");
+                    Err(INVALID_DATA)
+                }
+            }
+        })
     })
 }
 

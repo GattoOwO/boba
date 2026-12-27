@@ -83,20 +83,49 @@ pub(super) struct Scratch {
 
 impl Scratch {
     pub(super) fn read(len: usize) -> Result<Self, TryReserveError> {
-        Self::take(Slot::Read, len)
+        Self::take(Slot::Read, len, true)
     }
 
     pub(super) fn intermediate(len: usize) -> Result<Self, TryReserveError> {
-        Self::take(Slot::Intermediate, len)
+        Self::take(Slot::Intermediate, len, true)
     }
 
-    fn take(slot: Slot, len: usize) -> Result<Self, TryReserveError> {
-        Self::take_with(slot, len, Vec::try_reserve_exact)
+    /// Reserves an intermediate buffer without zero-filling newly allocated
+    /// capacity (`Tequila #65`). Callers must fill `0..n` through
+    /// [`Self::spare_uninit`] and commit via [`Self::set_initialized_len`]
+    /// before reading via `Deref`.
+    pub(super) fn intermediate_uninit(len: usize) -> Result<Self, TryReserveError> {
+        Self::take(Slot::Intermediate, len, false)
+    }
+
+    pub(super) fn spare_uninit(&mut self) -> &mut [std::mem::MaybeUninit<u8>] {
+        // SAFETY: `capacity >= self.len`; returning the entire prefix as
+        // `MaybeUninit<u8>` allows `libdeflate::zlib_uninit` to write into
+        // both previously initialized and newly reserved capacity.
+        unsafe { std::slice::from_raw_parts_mut(self.bytes.as_mut_ptr().cast(), self.len) }
+    }
+
+    /// Commits `n` bytes initialized into [`Self::spare_uninit`].
+    ///
+    /// # Safety
+    /// The caller must have initialized `0..n` (`n <= self.len`).
+    pub(super) unsafe fn set_initialized_len(&mut self, n: usize) {
+        debug_assert!(n <= self.len);
+        if self.bytes.len() < n {
+            // SAFETY: caller guarantees `0..n` are initialized and `n <= capacity`.
+            unsafe { self.bytes.set_len(n) };
+        }
+        self.len = n;
+    }
+
+    fn take(slot: Slot, len: usize, zero_fill: bool) -> Result<Self, TryReserveError> {
+        Self::take_with(slot, len, zero_fill, Vec::try_reserve_exact)
     }
 
     fn take_with(
         slot: Slot,
         len: usize,
+        zero_fill: bool,
         reserve: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), TryReserveError>,
     ) -> Result<Self, TryReserveError> {
         let mut bytes = POOL.with(|pool| {
@@ -136,7 +165,9 @@ impl Scratch {
                 });
                 return Err(error);
             }
-            bytes.resize(len, 0);
+            if zero_fill {
+                bytes.resize(len, 0);
+            }
         }
         Ok(Self { bytes, len, slot, _local: std::marker::PhantomData })
     }
@@ -232,7 +263,7 @@ mod tests {
         warm_pair();
         let mut allocations = 0;
         for i in 0..6 {
-            let mut read = Scratch::take_with(Slot::Read, 5 * MIB, |v, extra| {
+            let mut read = Scratch::take_with(Slot::Read, 5 * MIB, true, |v, extra| {
                 allocations += 1;
                 v.try_reserve_exact(extra)
             }).unwrap();
@@ -264,10 +295,10 @@ mod tests {
         twice();
         drop(Scratch::read(RETAIN_CAP + 1).unwrap());
         twice();
-        assert!(Scratch::take_with(Slot::Read, 5 * MIB, |v, _| v.try_reserve_exact(usize::MAX)).is_err());
+        assert!(Scratch::take_with(Slot::Read, 5 * MIB, true, |v, _| v.try_reserve_exact(usize::MAX)).is_err());
         twice();
         // Even a retainable request may receive an over-cap allocation.
-        let oversized = Scratch::take_with(Slot::Read, 5 * MIB, |v, _| {
+        let oversized = Scratch::take_with(Slot::Read, 5 * MIB, true, |v, _| {
             v.try_reserve_exact(RETAIN_CAP + 1)
         }).unwrap();
         drop(oversized);
@@ -292,7 +323,7 @@ mod tests {
             (Slot::Intermediate, 5 * MIB), (Slot::Intermediate, 5 * MIB),
             (Slot::Intermediate, 5 * MIB + 1), (Slot::Intermediate, 6 * MIB - 1),
         ] {
-            drop(Scratch::take(slot, len).unwrap());
+            drop(Scratch::take(slot, len, true).unwrap());
             assert_eq!(capacities(), [4 * MIB; 2]);
         }
         drop(Scratch::intermediate(6 * MIB).unwrap());

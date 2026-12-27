@@ -120,6 +120,14 @@ unsafe fn holds(base: usize, size: usize, rva: usize, expected: &[u8]) -> bool {
         && unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) } == expected
 }
 
+/// Advances the per-thread `g_frameheap` slice epoch on every frame flip.
+/// Driven directly from `heap_events::flipping()` when `heap_events` already
+/// owns the `frameheap_flip` detour at `+0x267_84B0`.
+#[inline]
+pub(super) fn on_frame_turn() {
+    frameheap::bump_epoch();
+}
+
 /// # Safety
 /// The retail image is mapped at `base` for `size` bytes, stays mapped, and no title thread runs.
 pub(super) unsafe fn install(base: usize, size: usize) {
@@ -269,13 +277,18 @@ mod frameheap {
             .flatten()
     }
 
+    #[inline]
+    pub(super) fn bump_epoch() {
+        EPOCH.store(EPOCH.load(Ordering::Relaxed).wrapping_add(1).max(1), Ordering::Release);
+    }
+
     extern "win64" fn turn() {
         // SAFETY: `detour` published the relocated entry before this hook could run.
         let original = unsafe {
             std::mem::transmute::<usize, extern "win64" fn()>(TURN.load(Ordering::Acquire))
         };
         original();
-        EPOCH.store(EPOCH.load(Ordering::Relaxed).wrapping_add(1).max(1), Ordering::Release);
+        bump_epoch();
     }
 
     fn gcd(mut u: u64, mut v: u64) -> u64 {
@@ -452,18 +465,25 @@ mod frameheap {
             )
         } {
             Ok(()) => {
-                // SAFETY: verified 7-byte RIP-relative load at displacement offset 3.
-                let turned = unsafe {
-                    larp_loader::detour(
-                        base + FRAMEHEAP_TURN_AT,
-                        &FRAMEHEAP_TURN,
-                        &[3],
-                        turn as *const () as usize,
-                        &TURN,
-                    )
-                };
-                if let Err(error) = turned {
-                    tracing::warn!(%error, "pengvin_opt::spin_fixes: per-thread frame-heap slices disabled (turn hook failed)");
+                if crate::heap_events::flip_hooked() {
+                    EPOCH.store(1, Ordering::Release);
+                    tracing::info!("pengvin_opt::spin_fixes: per-thread 8 KiB frame-heap slices active (via heap_events flip)");
+                } else {
+                    // SAFETY: verified 7-byte RIP-relative load at displacement offset 3.
+                    let turned = unsafe {
+                        larp_loader::detour(
+                            base + FRAMEHEAP_TURN_AT,
+                            &FRAMEHEAP_TURN,
+                            &[3],
+                            turn as *const () as usize,
+                            &TURN,
+                        )
+                    };
+                    if let Err(error) = turned {
+                        tracing::warn!(%error, "pengvin_opt::spin_fixes: per-thread frame-heap slices disabled (turn hook failed)");
+                    } else {
+                        EPOCH.store(1, Ordering::Release);
+                    }
                 }
                 Outcome::Placed
             }

@@ -147,45 +147,53 @@ unsafe extern "win64" fn leaves() {
 /// # Safety
 /// `base..base + size` must be the mapped verified retail image with no title threads running.
 pub(super) unsafe fn install(base: usize, size: usize) {
-    let code: [(usize, usize, &str); 6] = [
+    let code: [(&str, usize, usize, &str); 6] = [
         (
+            "STEP",
             STEP,
             0x50e_4996,
             "0752e17cb4eac17c12ed2b2d674bbe811e38ce20c33b34402851d140d2e0444a",
         ),
         (
+            "FIRST",
             FIRST,
             0x21_8096,
             "e4a11d0c5d9c519c95b0df680f79a2da31138ab2c2d69a0845c390ad0d54f90f",
         ),
         (
+            "SECOND",
             SECOND,
             0x50e_4de3,
             "25e2648d3806e708f98f879dcacfd8cfbc5ba231ecd1275157a496b4d6fed303",
         ),
         (
+            "SKIPS",
             SKIPS,
             0x50e_49ec,
             "2af867767e7a9518e63e4e1dc140df0f7c2a45732f3fdf6df9307aa6ceb4721b",
         ),
         (
+            "WAIT",
             WAIT,
             0x62c1,
             "fb034fde3a4963be4b5c0d1fda1617e688ed2319743f263ca17976b8607addd3",
         ),
         (
+            "WAKE",
             WAKE,
             0x63e3,
             "a43b472b7b515063947a8638966d30b73bc4c80d7fcba702a99c3c785f2a6a8c",
         ),
     ];
-    if code.iter().any(|&(_, end, _)| end > size)
-        || !code
-            .iter()
-            .all(|&(start, end, digest)| unsafe { blake3_matches(base, start, end, digest) })
-    {
-        tracing::warn!("pengvin_opt::pose_locks: keeping title pose locks (instructions differ)");
-        return;
+    for &(name, start, end, digest) in &code {
+        if end > size || !unsafe { blake3_matches(base, start, end, digest) } {
+            tracing::warn!(
+                func = name,
+                rva = format_args!("{start:#x}"),
+                "pengvin_opt::pose_locks: keeping title pose locks (instructions differ)"
+            );
+            return;
+        }
     }
     // SAFETY: all 6 functions verified byte-for-byte via BLAKE3.
     let functions = unsafe {

@@ -24,6 +24,13 @@ thread_local! {
 
 /// The functions as they were, one per hook, by the indices below.
 static ORIGINALS: [AtomicUsize; 18] = [const { AtomicUsize::new(0) }; 18];
+static FLIP_HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `heap_events` installed the `frameheap_flip` detour at `0x267_84B0`
+/// and drives `pengvin_opt::on_frameheap_flip()` on every frame turn.
+pub(crate) fn flip_hooked() -> bool {
+    FLIP_HOOKED.load(Ordering::Acquire)
+}
 const WRITEBACK: usize = 0;
 const FLIP: usize = 1;
 const ENQUEUE_LISTS: usize = 2;
@@ -290,7 +297,9 @@ extern "system" fn flipping() -> u64 {
     // The tick's frame is built: its number goes to the render thread.
     larp_hle::reflex::frame_built();
     if !heapfeed::on() {
-        return original();
+        let out = original();
+        crate::pengvin_opt::on_frameheap_flip();
+        return out;
     }
     if let Some((t, image)) = TABLE.get() {
         // SAFETY: the table's globals of this image; the flip runs on the
@@ -302,7 +311,9 @@ extern "system" fn flipping() -> u64 {
             print_seen();
         }
     }
-    original()
+    let out = original();
+    crate::pengvin_opt::on_frameheap_flip();
+    out
 }
 
 /// The names of the frame heaps' buffers, by heap and buffer slot, for the
@@ -1710,7 +1721,12 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[row]) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (heap events)", f.rva),
+            Ok(()) => {
+                if row == FLIP {
+                    FLIP_HOOKED.store(true, Ordering::Release);
+                }
+                tracing::debug!("hook: {name} at title+{:#x} (heap events)", f.rva);
+            }
             Err(e) => {
                 tracing::warn!(
                     "hook: {name} at title+{:#x} not placed: {e}; the hooks after it are not placed and the \

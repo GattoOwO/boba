@@ -23,6 +23,16 @@
 //! - `LARP_PENGVIN_CONTENTION=0`: disable thread-local atomic-contention
 //!   reducers (`instance_indices` 16-index block cache and `coronas`
 //!   16-corona batching).
+//! - `LARP_PENGVIN_CLAIMS=0`: disable 32-bit word-batched visibility-cell
+//!   claims and batched moved/visible entity merges (installed before
+//!   `spin_fixes` so `0x4B40..0x4C06` verifies pristine bytes).
+//! - `LARP_PENGVIN_SIMULATION=0`: disable simulation native-job CPU engines
+//!   (AVX+FMA transform cache, adaptive RDTSC object-update batching,
+//!   dynamic simulation work-stealing, node-link prefetch, streaming request
+//!   prefetch, and O(n) 4-bucket rank counting sort).
+//! - `LARP_PENGVIN_DRAW_ORDER=0`: disable O(n) 4-pass 11-bit LSD radix
+//!   draw-list sort, O(n) hash-table draw-list handler join, and fast
+//!   chosen-lights clear.
 //! - `LARP_PENGVIN_SPIN_FIXES=0`: disable TTAS `sysCriticalSectionToken::Lock`
 //!   spin cap, paused 2048-slot MPMC job pop, and lock-free `g_frameheap`
 //!   8 KiB per-thread bump slices.
@@ -34,6 +44,14 @@
 //!   batch sizing.
 //! - `LARP_PENGVIN_POSE_LOCKS=0`: disable skipped-node animation pose lock
 //!   fast path.
+//! - `LARP_PENGVIN_CHORES=0`: disable pending-update / heap-compaction
+//!   prefetching and track-tessellation corner skip.
+//! - `LARP_PENGVIN_CCD_LOOKUP=0`: disable physics CCD flag early-out, unused
+//!   `instTable` skip, and concurrent pair-list crash guards.
+//! - `LARP_PENGVIN_ENTITY_LOOKUP=0`: disable draw-list Swiss-table probe
+//!   termination guard preventing 30 s hangs on stale entity handles.
+//! - `LARP_PENGVIN_ENTITY_COMPONENTS=0`: disable missing-component and
+//!   opacity-inheritance null guards.
 //! - `LARP_PENGVIN_ASYNC_POOL=0`: disable the retail `1.0.2.1` async job pool
 //!   (`+0x764_A8F0`) overflow fallback preventing `int3` traps under AI bursts.
 //! - `LARP_PENGVIN_SKELETON_GUARD=0`: disable the retail `1.0.2.1` attachment
@@ -41,12 +59,19 @@
 
 mod async_job_pool;
 mod batches;
+mod ccd_pair_lookup;
+mod chores;
+mod claims;
 mod contention;
+mod draw_order;
+mod entity_components;
+mod entity_lookup;
 mod job_workers;
 mod mixer;
 mod mixer_chains;
 mod native_jobs;
 mod pose_locks;
+mod simulation;
 mod skeleton_bone_lookup;
 mod spin_fixes;
 mod texture_table;
@@ -179,6 +204,14 @@ pub(self) unsafe fn call_sites_group(
     Ok(())
 }
 
+/// Called from `heap_events::flipping()` on every frame turn so
+/// `spin_fixes`'s lock-free 8 KiB per-thread `g_frameheap` slices advance
+/// their epoch without competing for the `+0x267_84B0` detour.
+#[inline]
+pub(crate) fn on_frameheap_flip() {
+    spin_fixes::on_frame_turn();
+}
+
 /// Installs PengVIn's portable CPU/audio/visibility/contention optimizations
 /// and retail `1.0.2.1` crash guards on the verified retail image before any
 /// title thread starts.
@@ -223,6 +256,30 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
         tracing::info!("pengvin_opt: contention off (LARP_PENGVIN_CONTENTION=0)");
     }
 
+    // MUST run before `spin_fixes::install` because `claims` hashes pristine
+    // `0x4B40..0x4C06` (`sysCriticalSectionToken::Lock`), which `spin_fixes`
+    // subsequently upgrades at `+0x4B8A` to TTAS.
+    if env_default_on("LARP_PENGVIN_CLAIMS") {
+        // SAFETY: verified retail image bounds `base..base + size`, idle before title start.
+        unsafe { claims::install(base, size) };
+    } else {
+        tracing::info!("pengvin_opt: claims off (LARP_PENGVIN_CLAIMS=0)");
+    }
+
+    if env_default_on("LARP_PENGVIN_SIMULATION") {
+        // SAFETY: verified retail image bounds `base..base + size`, idle before title start.
+        unsafe { simulation::install(base, size) };
+    } else {
+        tracing::info!("pengvin_opt: simulation off (LARP_PENGVIN_SIMULATION=0)");
+    }
+
+    if env_default_on("LARP_PENGVIN_DRAW_ORDER") {
+        // SAFETY: verified retail image bounds `base..base + size`, idle before title start.
+        unsafe { draw_order::install(base, size) };
+    } else {
+        tracing::info!("pengvin_opt: draw_order off (LARP_PENGVIN_DRAW_ORDER=0)");
+    }
+
     if env_default_on("LARP_PENGVIN_SPIN_FIXES") {
         // SAFETY: verified retail image bounds `base..base + size`, idle before title start.
         unsafe { spin_fixes::install(base, size) };
@@ -256,6 +313,34 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
         unsafe { pose_locks::install(base, size) };
     } else {
         tracing::info!("pengvin_opt: pose_locks off (LARP_PENGVIN_POSE_LOCKS=0)");
+    }
+
+    if env_default_on("LARP_PENGVIN_CHORES") {
+        // SAFETY: verified retail image bounds `base..base + size`, idle before title start.
+        unsafe { chores::install(base, size) };
+    } else {
+        tracing::info!("pengvin_opt: chores off (LARP_PENGVIN_CHORES=0)");
+    }
+
+    if env_default_on("LARP_PENGVIN_CCD_LOOKUP") {
+        // SAFETY: verified retail image bounds `base..base + size`, idle before title start.
+        unsafe { ccd_pair_lookup::install(base, size) };
+    } else {
+        tracing::info!("pengvin_opt: ccd_pair_lookup off (LARP_PENGVIN_CCD_LOOKUP=0)");
+    }
+
+    if env_default_on("LARP_PENGVIN_ENTITY_LOOKUP") {
+        // SAFETY: verified retail image bounds `base..base + size`, idle before title start.
+        unsafe { entity_lookup::install(base, size) };
+    } else {
+        tracing::info!("pengvin_opt: entity_lookup off (LARP_PENGVIN_ENTITY_LOOKUP=0)");
+    }
+
+    if env_default_on("LARP_PENGVIN_ENTITY_COMPONENTS") {
+        // SAFETY: verified retail image bounds `base..base + size`, idle before title start.
+        unsafe { entity_components::install(base, size) };
+    } else {
+        tracing::info!("pengvin_opt: entity_components off (LARP_PENGVIN_ENTITY_COMPONENTS=0)");
     }
 
     if env_default_on("LARP_PENGVIN_ASYNC_POOL") {
