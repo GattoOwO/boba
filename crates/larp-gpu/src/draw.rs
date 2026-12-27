@@ -826,6 +826,131 @@ fn recycled_heap_address_invalidates_cached_tables_and_retains_new_buffers() {
     list.release();
 }
 
+/// What the host list currently has bound as its IA vertex and index buffer
+/// views (`larp-more-better#807`). Updated in place to avoid zeroing a 512 B
+/// stack array and re-emitting identical `IASetVertexBuffers` / `IASetIndexBuffer`
+/// calls when `input_vertex` / `input_index` misses (e.g., refresh epoch bump,
+/// frame tick, or sparse slot mask changes).
+struct HostInputViews {
+    vertex: [D3D12_VERTEX_BUFFER_VIEW; 32],
+    vertex_count: u8,
+    /// Non-default slots currently present in `vertex`, including any retained
+    /// tail past `vertex_count`.
+    vertex_slots: u32,
+    index: Option<D3D12_INDEX_BUFFER_VIEW>,
+}
+
+impl Default for HostInputViews {
+    fn default() -> Self {
+        Self {
+            vertex: [D3D12_VERTEX_BUFFER_VIEW {
+                BufferLocation: 0,
+                SizeInBytes: 0,
+                StrideInBytes: 0,
+            }; 32],
+            vertex_count: 0,
+            vertex_slots: 0,
+            index: None,
+        }
+    }
+}
+
+impl HostInputViews {
+    /// Rebuild only the prefix the IA call would send. Gaps in a sparse layout
+    /// are cleared to null; slots beyond the prefix survive in the CPU array.
+    /// If `resolve` fails (e.g. a refused upload), invalidates `vertex_count`
+    /// so the next draw re-emits while keeping `vertex_slots` accurate.
+    #[inline]
+    fn try_update_vertex<E>(
+        &mut self,
+        slots: u32,
+        mut resolve: impl FnMut(usize) -> Result<D3D12_VERTEX_BUFFER_VIEW, E>,
+    ) -> Result<Option<&[D3D12_VERTEX_BUFFER_VIEW]>, E> {
+        let count = (u32::BITS - slots.leading_zeros()) as usize;
+        if count == 0 {
+            return Ok(None);
+        }
+        let mut changed = count > usize::from(self.vertex_count);
+        // Clear holes left by earlier layouts, even after clear() invalidates
+        // the binding count. Other gaps are already zero in the CPU array.
+        let prefix = u32::MAX >> slots.leading_zeros();
+        let mut visit = slots | (self.vertex_slots & prefix);
+        while visit != 0 {
+            let i = visit.trailing_zeros() as usize;
+            visit &= visit - 1;
+            let next = if slots & (1 << i) != 0 {
+                match resolve(i) {
+                    Ok(view) => view,
+                    Err(e) => {
+                        self.vertex_count = 0;
+                        return Err(e);
+                    }
+                }
+            } else {
+                D3D12_VERTEX_BUFFER_VIEW::default()
+            };
+            let old = &mut self.vertex[i];
+            if old.BufferLocation != next.BufferLocation
+                || old.SizeInBytes != next.SizeInBytes
+                || old.StrideInBytes != next.StrideInBytes
+            {
+                *old = next;
+                changed = true;
+            }
+            if next.BufferLocation != 0 || next.SizeInBytes != 0 || next.StrideInBytes != 0 {
+                self.vertex_slots |= 1 << i;
+            } else {
+                self.vertex_slots &= !(1 << i);
+            }
+        }
+        if !changed {
+            return Ok(None);
+        }
+        self.vertex_count = count as u8;
+        Ok(Some(&self.vertex[..count]))
+    }
+
+    #[inline]
+    fn update_index(&mut self, next: D3D12_INDEX_BUFFER_VIEW) -> bool {
+        if let Some(old) = self.index
+            && old.BufferLocation == next.BufferLocation
+            && old.SizeInBytes == next.SizeInBytes
+            && old.Format == next.Format
+        {
+            return false;
+        }
+        self.index = Some(next);
+        true
+    }
+
+    #[inline]
+    fn clear_vertex(&mut self) {
+        self.vertex_count = 0;
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.vertex_count = 0;
+        self.index = None;
+    }
+}
+
+#[cfg(test)]
+fn vertex_views_match(
+    bound: &[D3D12_VERTEX_BUFFER_VIEW],
+    bound_count: u8,
+    views: &[D3D12_VERTEX_BUFFER_VIEW],
+) -> bool {
+    if usize::from(bound_count) < views.len() {
+        return false;
+    }
+    bound[..views.len()].iter().zip(views).all(|(a, b)| {
+        a.BufferLocation == b.BufferLocation
+            && a.SizeInBytes == b.SizeInBytes
+            && a.StrideInBytes == b.StrideInBytes
+    })
+}
+
 type RawBinding = (crate::rrraw::state::Token, Option<crate::rrraw::state::BootFrame>);
 
 /// What one title list has set, and what its host list was last given.
@@ -1027,6 +1152,7 @@ pub(crate) struct State {
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
     input_index: Option<InputKey>,
+    host_input: HostInputViews,
     /// The host copies those recordings named (whether the index buffer's,
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
@@ -3729,6 +3855,7 @@ impl State {
         self.clamp_run = None;
         self.input_vertex = None;
         self.input_index = None;
+        self.host_input.clear();
         self.input_copies.clear();
         self.carried_inputs.clear();
         // The staged slots its lists named may be given back.
@@ -7555,6 +7682,7 @@ impl State {
             memo,
             input_vertex,
             input_index,
+            host_input,
             input_copies,
             carried_inputs,
             rect_indirect_cache,
@@ -7677,6 +7805,7 @@ impl State {
         memo.clear();
         *input_vertex = None;
         *input_index = None;
+        host_input.clear();
         input_copies.reuse();
         carried_inputs.reuse();
         *rect_indirect_cache = None;
@@ -7839,6 +7968,7 @@ impl State {
             memo: _,
             input_vertex,
             input_index,
+            host_input: _,
             input_copies,
             carried_inputs,
             rect_indirect_cache: _,
@@ -8341,34 +8471,33 @@ impl State {
         }
     }
 
-    pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
-        let mut changed = false;
-        for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.vertex.get_mut(start as usize + i)
-                && *slot != *v
-            {
-                *slot = *v;
-                self.vertex_end = self.vertex_end.max(start as usize + i + 1);
-                changed = true;
+    /// Preserve the recorded binding when the title replays identical views
+    /// or edits a slot not read by the active pipeline layout (`larp-more-better#815`).
+    /// A different pipeline mask, refresh epoch, frame or buffer generation
+    /// still forces `input_buffers` to resolve it.
+    #[inline]
+    fn write_vertex_views(&mut self, start: u32, views: impl Iterator<Item = VertexView>) {
+        let active = self.input_vertex.map_or(0, |key| key.3);
+        let zero = VertexView::default();
+        for ((slot, old), view) in self.vertex.iter_mut().enumerate().skip(start as usize).zip(views) {
+            if *old != view {
+                *old = view;
+                if view != zero {
+                    self.vertex_end = self.vertex_end.max(slot + 1);
+                }
+                if active & (1u32 << slot) != 0 {
+                    self.input_vertex = None;
+                }
             }
-        }
-        if changed {
-            self.input_vertex = None;
         }
     }
 
+    pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
+        self.write_vertex_views(start, views.iter().copied());
+    }
+
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        let mut changed = false;
-        let zero = VertexView::default();
-        for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            if *slot != zero {
-                *slot = zero;
-                changed = true;
-            }
-        }
-        if changed {
-            self.input_vertex = None;
-        }
+        self.write_vertex_views(start, std::iter::repeat_n(VertexView::default(), count as usize));
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
@@ -8652,6 +8781,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        self.host_input.clear();
         self.host_topology = None;
         self.pending_replay = true;
         // The replay sets the title's scissor rectangles.
@@ -9020,36 +9150,32 @@ impl State {
             // Whether every slot the layout reads got its host copy (one
             // without is asked again by the next draw).
             let mut whole = true;
-            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-            let mut count = 0;
-            for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-                if slots & 1 << slot == 0 {
-                    continue;
-                }
-                count = slot + 1;
+            let Ok(views) = self.host_input.try_update_vertex(slots, |slot| {
+                let v = self.vertex[slot];
                 if v.address == 0 || v.size == 0 {
-                    continue;
+                    return Ok(D3D12_VERTEX_BUFFER_VIEW::default());
                 }
                 let Ok(shadow) = self.memo.find_ref(v.address, u64::from(v.size), Asker::Vertex) else {
-                    return false;
+                    return Err(());
                 };
                 let Some(shadow) = shadow.cloned() else {
                     whole = false;
-                    continue;
+                    return Ok(D3D12_VERTEX_BUFFER_VIEW::default());
                 };
                 shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
-                *view = D3D12_VERTEX_BUFFER_VIEW {
+                let view = D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
                     SizeInBytes: v.size,
                     StrideInBytes: v.stride,
                 };
                 self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
-            }
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe {
-                if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
-                }
+                Ok(view)
+            }) else {
+                return false;
+            };
+            if let Some(views) = views {
+                // SAFETY: an open list; the views name live host buffers.
+                unsafe { l.IASetVertexBuffers(0, Some(views)) };
             }
             if whole {
                 self.input_vertex = Some(vertex_key);
@@ -9068,8 +9194,10 @@ impl State {
                 SizeInBytes: v.size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            if self.host_input.update_index(view) {
+                // SAFETY: an open list; the view names a live host buffer.
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+            }
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }
@@ -16019,6 +16147,7 @@ impl State {
         if cpu_rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
+            self.host_input.clear_vertex();
         }
         if ran {
             let (count, from) = if cpu_rects {
@@ -23986,5 +24115,102 @@ mod promoted_stage_cache_tests {
         assert_eq!(addr(state.raw_title_view_as_bound(LIST, true, 0, DWORDS)), Some(0x1000));
         assert_eq!(addr(state.raw_title_view_as_bound(LIST + 1, true, 0, DWORDS)), Some(0x2000));
         assert_eq!(addr(state.raw_title_view_as_bound(LIST, true, 0, DWORDS + 1)), None);
+    }
+
+    #[test]
+    fn in_place_vertex_updates_match_full_array_rebuild() {
+        let mut old = HostInputViews::default();
+        let mut new = HostInputViews::default();
+        let mut seed = 0x42u32;
+        for i in 0..4096 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            if i % 31 == 0 {
+                old.clear();
+                new.clear();
+            }
+            let mask = [0, 1, 0b101, 0x80000001, u32::MAX, seed, seed & 15][i % 7];
+            let view = |slot: usize| {
+                if (slot + i) % 5 == 0 {
+                    return D3D12_VERTEX_BUFFER_VIEW::default();
+                }
+                D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: 256 * (slot as u64 + 1),
+                    SizeInBytes: 64 + (i % 3) as u32,
+                    StrideInBytes: 4 + (i % 2) as u32,
+                }
+            };
+            for _ in 0..2 {
+                let mut full = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+                let mut count = 0;
+                for (slot, dst) in full.iter_mut().enumerate() {
+                    if mask & (1 << slot) != 0 {
+                        *dst = view(slot);
+                        count = slot + 1;
+                    }
+                }
+                let emit = count != 0 && !vertex_views_match(&old.vertex, old.vertex_count, &full[..count]);
+                let mut seen = 0u32;
+                let got = new
+                    .try_update_vertex(mask, |slot| {
+                        seen |= 1 << slot;
+                        Ok::<_, ()>(view(slot))
+                    })
+                    .unwrap();
+                assert_eq!(seen, mask);
+                assert_eq!(got.is_some(), emit);
+                if let Some(sent) = got {
+                    assert_eq!(sent.len(), count);
+                    assert!(vertex_views_match(&full, count as u8, sent));
+                    old.vertex[..count].copy_from_slice(&full[..count]);
+                    old.vertex_count = count as u8;
+                }
+                assert_eq!(new.vertex_count, old.vertex_count);
+                assert!(vertex_views_match(&new.vertex, 32, &old.vertex));
+            }
+        }
+        // A refused upload mid-update invalidates `vertex_count` so the next draw re-emits.
+        let v = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: 0x1000, SizeInBytes: 64, StrideInBytes: 16 };
+        let mut h = HostInputViews::default();
+        assert!(h.try_update_vertex(0b11, |_| Ok::<_, ()>(v)).unwrap().is_some());
+        assert!(h.try_update_vertex(0b11, |slot| if slot == 1 { Err(()) } else { Ok(D3D12_VERTEX_BUFFER_VIEW { BufferLocation: 0x2000, ..v }) }).is_err());
+        assert_eq!(h.vertex_count, 0);
+        assert!(h.try_update_vertex(0b1, |_| Ok::<_, ()>(D3D12_VERTEX_BUFFER_VIEW { BufferLocation: 0x2000, ..v })).unwrap().is_some());
+    }
+
+    #[test]
+    fn repeated_input_writes_only_invalidate_views_read_by_the_recorded_layout() {
+        let mut state = State::default();
+        let v = VertexView { address: 4096, size: 64, stride: 16 };
+        let index = IndexView { address: 8192, size: 128, format: 57 };
+        state.set_vertex_buffers(30, &[v, v]);
+        state.set_index_buffer(Some(&index));
+        let vertex_key = Some(((1, 2), 3, 4, 1 << 31));
+        let index_key = Some(((1, 2), 3, 4, 0));
+        state.input_vertex = vertex_key;
+        state.input_index = index_key;
+        state.set_vertex_buffers(31, &[v, v]);
+        state.set_index_buffer(Some(&index));
+        state.clear_vertex_buffers(30, 1);
+        assert_eq!(state.vertex[30], VertexView::default());
+        assert_eq!(state.input_vertex, vertex_key);
+        assert_eq!(state.input_index, index_key);
+        for next in [
+            VertexView { stride: 32, ..v },
+            VertexView { size: 96, ..v },
+            VertexView { address: 4097, ..v },
+        ] {
+            state.set_vertex_buffers(31, &[next]);
+            assert_eq!(state.input_vertex, None);
+            state.set_vertex_buffers(31, &[v]);
+            state.input_vertex = vertex_key;
+        }
+        state.clear_vertex_buffers(31, 2);
+        assert_eq!(state.input_vertex, None);
+        assert_eq!(state.input_index, index_key);
+        state.set_index_buffer(Some(&IndexView { format: 42, ..index }));
+        assert_eq!(state.input_index, None);
+        state.input_index = index_key;
+        state.set_index_buffer(None);
+        assert_eq!(state.input_index, None);
     }
 }

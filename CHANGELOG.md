@@ -1,5 +1,22 @@
 # Changelog
 
+## BOBA 1.0.9 - CPU frame-recording, spin-contention & AVX2+FMA audio DSP optimizations
+
+**Upgrading from BOBA 1.0.2–1.0.8.** Zero shader rebuild: `shader-key` (`50b0c247e2849ec4`, 25,904 programs) and `BOBA_PIPELINE_ABI_HASH` are unchanged, so both your shader cache and `warm-manifest-v2` carry over untouched. Users on `v1.0.3+` receive the 1-click **Update & Restart** banner automatically in `boba-launcher.exe`.
+
+- **Command-list recording & draw-prep CPU optimizations (`larp-more-better` PRs `#807`, `#810`, `#811`, `#815` by `Anon0ne`)**:
+  - **Per-thread `IN_AIR` write-range lookup cache (`host/flight_ranges.rs`, `host.rs`)**: layers a 1 KiB thread-local snapshot (`MAX_LOCAL = 64` merged ranges + last negative gap) keyed to `IN_AIR_SEQ` behind BOBA's lock-free seqlock bounding box, cutting shared `RwLock` read traffic across recording workers during high-draw `shadow.refresh()` checks.
+  - **Read-only submission write-index skip (`host.rs`)**: skips sorting, `IN_AIR.write()` locking, and `IN_AIR_SEQ` invalidation bumps on read-only submissions in `execute_late` and `execute_own`, keeping the thread-local range cache warm across frames.
+  - **In-place IA `HostInputViews` dedup & active-slot vertex invalidation (`draw.rs`)**: tracks currently bound host IA vertex/index buffer views in place to skip 512-byte stack zeroing and redundant `IASetVertexBuffers` / `IASetIndexBuffer` calls on `input_vertex`/`input_index` misses, and only invalidates `input_vertex` when a slot actually read by the active pipeline layout changes.
+- **AVX2+FMA audio reverb DSP convolver (`VIctory Bogdy` PR `#671` by `EmoIce`, adapting PengVIn `dsp::convolve`)**: replaces the scalar `chad.dll` convolver in `dsp.rs` with an AVX2+FMA radix-4 RFFT, 64 B-aligned 32-bin L1d-tiled complex MAC, fused AVX2 NaN/Inf sanitization + silence skip, `blake3`-deduplicated `Arc<Response>` IR storage, and zero-latency 3-tier Gardner NUPC (`4×1024`, `4..8×4096`, `K×16384`; opt out via `LARP_DSP_FMA=0` or `LARP_DSP_SIMD=0`).
+- **Portable retail `1.0.2.1` CPU & contention optimizations (`PengVIn` v0.3.3 `868b0c82`, by `joshdude`, `lobo` & contributors, including LMB `spin_fixes`)**:
+  - **Spin & contention fixes (`pengvin_opt/spin_fixes.rs`, `LARP_PENGVIN_SPIN_FIXES`)**: test-and-test-and-set spin stub with inline `pause` + 1,024 cap on `sysCriticalSectionToken::Lock` (`+0x4B8A`), paused 2048-slot MPMC job queue pop (`+0x4D9_DA60`, compatible with `joinwake`), and division-free `g_frameheap` bump allocator (`+0x3_1E30`) with lock-free 8 KiB per-thread slices (`+0x267_84B0`).
+  - **Job worker lost-wakeup fix (`pengvin_opt/job_workers.rs`, `LARP_PENGVIN_JOB_WORKERS`)**: marks workers idle before polling both the linked queue and their own queue (`+0x221_c381`).
+  - **Lock-free texture-table reader fast paths (`pengvin_opt/texture_table.rs`, `LARP_PENGVIN_TEXTURE_TABLE`)**: bypasses redundant atomic `lock cmpxchg` reader claims at `+0x13_47ab`, `+0x335_5205`, and `+0x335_5355`.
+  - **Adaptive RDTSC component sweep batching (`pengvin_opt/batches.rs`, `LARP_PENGVIN_BATCHES`)**: dynamically splits heavy component sweeps into balanced ~85k-cycle parallel pieces across worker threads (`+0x3d7_4d40` / `+0x3d7_4de0`).
+  - **Skipped-node animation pose lock fast path (`pengvin_opt/pose_locks.rs`, `LARP_PENGVIN_POSE_LOCKS`)**: fast-paths skipped animation pose nodes and NOPs two redundant lock re-checks.
+  - **Atomic audio effect-chain clear batching (`pengvin_opt/mixer_chains.rs`, under `LARP_PENGVIN_MIXER`)**: replaces effect-chain clear dispatch with an atomic pending counter and skips redundant effect `swap`/`tune` calls while clears are pending.
+
 ## BOBA 1.0.8 - 8 GB VRAM headroom, VRAM/RAM leak fixes & upstream performance ports
 
 **Upgrading from BOBA 1.0.2–1.0.7.** Zero shader rebuild: `shader-key` (`50b0c247e2849ec4`, 25,904 programs) and `BOBA_PIPELINE_ABI_HASH` are unchanged, so both your shader cache and `warm-manifest-v2` carry over untouched. Users on `v1.0.3+` receive the 1-click **Update & Restart** banner automatically in `boba-launcher.exe`.

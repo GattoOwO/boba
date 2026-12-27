@@ -1,7 +1,7 @@
 //! Selective ports of OS-agnostic CPU, audio, visibility, contention, and
 //! retail crash-guard fixes from **PengVIn** (`rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`,
-//! v0.3.2 `d3d6687c` and v0.3.3 `7bf05fe2`, GPL-3.0-or-later, by joshdude and
-//! contributors).
+//! v0.3.2 `d3d6687c`, v0.3.3 `7bf05fe2`, and v0.3.3 hotfix `868b0c82`,
+//! GPL-3.0-or-later, by joshdude, lobo, and contributors).
 //!
 //! PengVIn's Linux/Mesa RADV driver patches and 1:1 GPU-VA unified memory
 //! (`um.rs`) cannot run on closed-source Windows D3D12 drivers, but its pure
@@ -14,7 +14,7 @@
 //! disabled independently without affecting shader-cache identity:
 //!
 //! - `LARP_PENGVIN_MIXER=0`: disable AVX2+FMA audio mixer detours
-//!   (`clear`, `place`, `spread`, `band`).
+//!   (`clear`, `place`, `spread`, `band`) and atomic effect-chain clear batching.
 //! - `LARP_PENGVIN_JOBS=0`: disable native job-graph, culling, and hash
 //!   lookup replacements (`index_lookup`, `sphere_select`, `recycle_buckets`,
 //!   `release_dependencies`, `add_dependencies`, `merge_pending`).
@@ -23,16 +23,33 @@
 //! - `LARP_PENGVIN_CONTENTION=0`: disable thread-local atomic-contention
 //!   reducers (`instance_indices` 16-index block cache and `coronas`
 //!   16-corona batching).
+//! - `LARP_PENGVIN_SPIN_FIXES=0`: disable TTAS `sysCriticalSectionToken::Lock`
+//!   spin cap, paused 2048-slot MPMC job pop, and lock-free `g_frameheap`
+//!   8 KiB per-thread bump slices.
+//! - `LARP_PENGVIN_JOB_WORKERS=0`: disable idle-before-both-polls job worker
+//!   lost-wakeup fix.
+//! - `LARP_PENGVIN_TEXTURE_TABLE=0`: disable lock-free texture-table reader
+//!   fast paths.
+//! - `LARP_PENGVIN_BATCHES=0`: disable adaptive RDTSC-guided component sweep
+//!   batch sizing.
+//! - `LARP_PENGVIN_POSE_LOCKS=0`: disable skipped-node animation pose lock
+//!   fast path.
 //! - `LARP_PENGVIN_ASYNC_POOL=0`: disable the retail `1.0.2.1` async job pool
 //!   (`+0x764_A8F0`) overflow fallback preventing `int3` traps under AI bursts.
 //! - `LARP_PENGVIN_SKELETON_GUARD=0`: disable the retail `1.0.2.1` attachment
 //!   break-transfer `crSkeleton::GetBoneData` null/bounds crash guards.
 
 mod async_job_pool;
+mod batches;
 mod contention;
+mod job_workers;
 mod mixer;
+mod mixer_chains;
 mod native_jobs;
+mod pose_locks;
 mod skeleton_bone_lookup;
+mod spin_fixes;
+mod texture_table;
 mod visibility;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -177,7 +194,10 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
 
     if env_default_on("LARP_PENGVIN_MIXER") {
         // SAFETY: verified retail image, idle before title start.
-        unsafe { mixer::install(base) };
+        unsafe {
+            mixer::install(base);
+            mixer_chains::install(base, size);
+        }
     } else {
         tracing::info!("pengvin_opt: mixer off (LARP_PENGVIN_MIXER=0)");
     }
@@ -201,6 +221,41 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
         unsafe { contention::install(base) };
     } else {
         tracing::info!("pengvin_opt: contention off (LARP_PENGVIN_CONTENTION=0)");
+    }
+
+    if env_default_on("LARP_PENGVIN_SPIN_FIXES") {
+        // SAFETY: verified retail image bounds `base..base + size`, idle before title start.
+        unsafe { spin_fixes::install(base, size) };
+    } else {
+        tracing::info!("pengvin_opt: spin_fixes off (LARP_PENGVIN_SPIN_FIXES=0)");
+    }
+
+    if env_default_on("LARP_PENGVIN_JOB_WORKERS") {
+        // SAFETY: verified retail image bounds `base..base + size`, idle before title start.
+        unsafe { job_workers::install(base, size) };
+    } else {
+        tracing::info!("pengvin_opt: job_workers off (LARP_PENGVIN_JOB_WORKERS=0)");
+    }
+
+    if env_default_on("LARP_PENGVIN_TEXTURE_TABLE") {
+        // SAFETY: verified retail image bounds `base..base + size`, idle before title start.
+        unsafe { texture_table::install(base, size) };
+    } else {
+        tracing::info!("pengvin_opt: texture_table off (LARP_PENGVIN_TEXTURE_TABLE=0)");
+    }
+
+    if env_default_on("LARP_PENGVIN_BATCHES") {
+        // SAFETY: verified retail image bounds `base..base + size`, idle before title start.
+        unsafe { batches::install(base, size) };
+    } else {
+        tracing::info!("pengvin_opt: batches off (LARP_PENGVIN_BATCHES=0)");
+    }
+
+    if env_default_on("LARP_PENGVIN_POSE_LOCKS") {
+        // SAFETY: verified retail image bounds `base..base + size`, idle before title start.
+        unsafe { pose_locks::install(base, size) };
+    } else {
+        tracing::info!("pengvin_opt: pose_locks off (LARP_PENGVIN_POSE_LOCKS=0)");
     }
 
     if env_default_on("LARP_PENGVIN_ASYNC_POOL") {
