@@ -75,6 +75,7 @@ mod pose_locks;
 mod simulation;
 mod skeleton_bone_lookup;
 mod spin_fixes;
+mod sweeps_spheres;
 mod texture_table;
 mod visibility;
 
@@ -238,7 +239,10 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
 
     if env_default_on("LARP_PENGVIN_JOBS") {
         // SAFETY: verified retail image, idle before title start.
-        unsafe { native_jobs::install(base) };
+        unsafe {
+            native_jobs::install(base);
+            sweeps_spheres::install(base, size);
+        }
     } else {
         tracing::info!("pengvin_opt: native_jobs off (LARP_PENGVIN_JOBS=0)");
     }

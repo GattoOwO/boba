@@ -9,9 +9,11 @@
 //!    6 steps ahead with `_MM_HINT_ET0` + `_MM_HINT_T0` during title heap compaction.
 
 use super::{base, blake3_matches, expected_call};
-use std::arch::x86_64::{_MM_HINT_ET0, _MM_HINT_T0, _mm_prefetch};
+use std::arch::x86_64::{
+    __m256i, _MM_HINT_ET0, _MM_HINT_T0, _mm_prefetch, _mm256_set1_epi8, _mm256_storeu_si256,
+};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[inline(always)]
 unsafe fn read<T: Copy>(at: usize) -> T {
@@ -172,11 +174,25 @@ mod tracks {
 mod heap {
     use super::*;
 
+    const HEAP: usize = 0x9e4_e9d8;
+    const OUTSIDE: usize = 0x9e4_ea60;
+    const HEAP_END: usize = 0x8;
+    const HEAP_CURSOR: usize = 0x10;
+    const HEAP_FREE: usize = 0x18;
+    const HEAP_NEXT: usize = 0x18;
+    const DEEP: usize = 512;
+
     const END: usize = 0x9e4_e9e0;
     const HEAD: usize = 0x10;
     const TAKEN: u64 = 1 << 16;
     const LEAD: u32 = 6;
     const STEPS: u32 = 2;
+
+    pub(super) static SLACK_READY: AtomicBool = AtomicBool::new(false);
+    static SWEEPING: AtomicBool = AtomicBool::new(false);
+
+    type Unlink = unsafe extern "win64" fn(usize, usize);
+    type Push = unsafe extern "win64" fn(usize, usize, usize);
 
     thread_local! {
         static FRONT: Cell<(usize, u32)> = const { Cell::new((0, 0)) };
@@ -186,12 +202,56 @@ mod heap {
         (head >> 16) as usize & 0xffff_ffff_fff0
     }
 
-    unsafe extern "win64" fn compact(budget: i32) {
-        FRONT.set((0, 0));
-        // SAFETY: verified retail function signature.
+    unsafe fn roomy(image_base: usize, heap: usize, least: usize) -> bool {
+        // SAFETY: verified retail free-list layout and helpers (`+0x4dd_64b0`, `+0x4dd_6480`).
         unsafe {
-            let orig: extern "win64" fn(i32) = std::mem::transmute(base() + 0x4f8_7510);
-            orig(budget);
+            let mut hole = read::<usize>(heap + HEAP_FREE);
+            for depth in 0..DEEP {
+                if hole == 0 {
+                    return false;
+                }
+                let bytes = size(read(hole));
+                if bytes >= least {
+                    if depth != 0 {
+                        std::mem::transmute::<usize, Unlink>(image_base + 0x4dd_64b0)(heap, hole);
+                        std::mem::transmute::<usize, Push>(image_base + 0x4dd_6480)(
+                            heap, hole, bytes,
+                        );
+                    }
+                    return true;
+                }
+                hole = read(hole + HEAP_NEXT);
+            }
+            false
+        }
+    }
+
+    unsafe extern "win64" fn compact(budget: i32) {
+        let image_base = base();
+        // SAFETY: verified retail heap-compaction entry (`+0x4f8_7510`) and slack globals.
+        unsafe {
+            let run = || {
+                FRONT.set((0, 0));
+                let orig: extern "win64" fn(i32) = std::mem::transmute(image_base + 0x4f8_7510);
+                orig(budget);
+            };
+            if !SLACK_READY.load(Ordering::Relaxed) {
+                return run();
+            }
+            let heap = image_base + HEAP;
+            let (start, end) = (read::<usize>(heap), read::<usize>(heap + HEAP_END));
+            let outside = read::<usize>(image_base + OUTSIDE);
+            if !SWEEPING.load(Ordering::Relaxed) {
+                if outside == 0 && roomy(image_base, heap, (end - start) / 4) {
+                    return;
+                }
+                SWEEPING.store(true, Ordering::Relaxed);
+                ((heap + HEAP_CURSOR) as *mut usize).write(end);
+            }
+            run();
+            if read::<usize>(heap + HEAP_CURSOR) >= end {
+                SWEEPING.store(false, Ordering::Relaxed);
+            }
         }
     }
 
@@ -252,12 +312,103 @@ mod heap {
         ];
         // SAFETY: verified call sites and full callee hashes before title start.
         match unsafe { super::super::call_sites_group("chores_heap", &calls) } {
-            Ok(()) => true,
+            Ok(()) => {
+                // Also activate PengVIn `alone/slack.rs` heap-compaction skip when
+                // all five free-list/slack functions match byte-for-byte.
+                let slack_ok = unsafe {
+                    blake3_matches(
+                        image_base,
+                        0x4dd_62a0,
+                        0x4dd_6447,
+                        "1a3e09f228524fbd6b6177949b0fa7e3e68b5bd9f742387dd2c09cfc02748ca7",
+                    ) && blake3_matches(
+                        image_base,
+                        0x4dd_6480,
+                        0x4dd_64b0,
+                        "35ae3fab1d72b8750fe64751fbfadc9eafc6835cee5bc601a248590c085a1b36",
+                    ) && blake3_matches(
+                        image_base,
+                        0x4dd_64b0,
+                        0x4dd_64f2,
+                        "0866df857dafb47bbec559da7afad028bbb3fca55ede991e1b6cb0fb65fad5c8",
+                    ) && blake3_matches(
+                        image_base,
+                        0x4dd_6500,
+                        0x4dd_667a,
+                        "53132a465d60be8dd5e5c8841ce9039dfd2d788864a954c0c9b565faef083992",
+                    ) && blake3_matches(
+                        image_base,
+                        0x47a_e0a0,
+                        0x47a_e0cd,
+                        "e07a1709cc057a68f96969bfc00444600ca45d08d33ca81066bbe1919a05d9e5",
+                    )
+                };
+                if slack_ok {
+                    SLACK_READY.store(true, Ordering::Release);
+                }
+                true
+            }
             Err(error) => {
                 tracing::warn!(%error, "pengvin_opt::chores: heap_compaction not placed");
                 false
             }
         }
+    }
+}
+
+mod paint {
+    use super::*;
+
+    const FILL: usize = 0x5f4_0580;
+    const BLOCK: usize = size_of::<__m256i>();
+    type Fill = unsafe extern "win64" fn(*mut u8, i32, usize) -> *mut u8;
+
+    #[target_feature(enable = "avx")]
+    unsafe fn stores(to: *mut u8, value: u8, len: usize) {
+        let block = _mm256_set1_epi8(value as i8);
+        // SAFETY: caller guarantees `len >= BLOCK` and valid writable buffer.
+        unsafe {
+            for at in (0..len - BLOCK).step_by(BLOCK) {
+                _mm256_storeu_si256(to.add(at).cast(), block);
+            }
+            _mm256_storeu_si256(to.add(len - BLOCK).cast(), block);
+        }
+    }
+
+    unsafe extern "win64" fn fill(to: *mut u8, value: i32, len: usize) -> *mut u8 {
+        // SAFETY: verified retail `memset` call sites.
+        unsafe {
+            if len < BLOCK {
+                return std::mem::transmute::<usize, Fill>(base() + FILL)(to, value, len);
+            }
+            stores(to, value.to_le_bytes()[0], len);
+        }
+        to
+    }
+
+    pub(super) unsafe fn install(image_base: usize, image_size: usize) -> bool {
+        if !is_x86_feature_detected!("avx") || 0x501_ec6c > image_size {
+            return false;
+        }
+        // SAFETY: bounds verified above.
+        let same = unsafe {
+            blake3_matches(
+                image_base,
+                0x501_ea20,
+                0x501_ec6c,
+                "446d00f8c0e1a1962235b3d51f67804e988b777b1409e6d840b54a660740f241",
+            )
+        };
+        if !same {
+            return false;
+        }
+        let f = fill as *const () as usize;
+        let calls = [
+            (image_base + 0x501_eaf2, expected_call(0x501_eaf2, FILL), f),
+            (image_base + 0x501_ebe2, expected_call(0x501_ebe2, FILL), f),
+        ];
+        // SAFETY: verified call sites and full enclosing function hash before title start.
+        unsafe { super::super::call_sites_group("chores_paint", &calls) }.is_ok()
     }
 }
 
@@ -268,12 +419,15 @@ pub(super) unsafe fn install(image_base: usize, size: usize) {
     let p = unsafe { pending::install(image_base, size) };
     let t = unsafe { tracks::install(image_base, size) };
     let h = unsafe { heap::install(image_base, size) };
-    if p || t || h {
+    let a = unsafe { paint::install(image_base, size) };
+    if p || t || h || a {
         tracing::info!(
             pending_updates = p,
             track_corners = t,
             heap_compaction = h,
-            "pengvin_opt::chores: prefetch and track-tessellation optimizations active"
+            heap_slack = heap::SLACK_READY.load(Ordering::Relaxed),
+            paint_avx = a,
+            "pengvin_opt::chores: prefetch, heap-slack, AVX paint & track optimizations active"
         );
     }
 }

@@ -1,5 +1,14 @@
 # Changelog
 
+## BOBA 1.1.2 - Activate pose_locks/claims, AVX2 sphere queries, heap-slack skip & AVX paint (zero visual loss)
+
+**Upgrading from BOBA 1.0.2–1.1.1.** Zero shader rebuild: `shader-key` (`50b0c247e2849ec4`, 25,904 programs) and `BOBA_PIPELINE_ABI_HASH` are unchanged, so both your shader cache and `warm-manifest-v2` carry over untouched. Users on `v1.0.3+` receive the 1-click **Update & Restart** banner automatically in `boba-launcher.exe`.
+
+- **Activate `pose_locks` & `claims` on Windows (`pengvin_opt/pose_locks.rs`, `pengvin_opt/claims.rs`)**: skips in-memory BLAKE3 verification of the remaining unaltered `larp-loader::tls`-rewritten callees (`WAKE` `+0x62d0`, `lock` `+0x4b40` — already verified on disk by `RETAIL_BLAKE3`), activating skipped-node animation pose lock fast paths + redundant lock NOPs and 32-bit word-batched visibility-cell claims with zero visual impact.
+- **AVX2+FMA+POPCNT 8-wide spatial sphere queries (`pengvin_opt/sweeps_spheres.rs`, under `LARP_PENGVIN_JOBS`, ported from PengVIn `0.3.3` `868b0c82`)**: replaces the title's spatial sphere query (`+0x23D_4EEB` → `+0x109_9DD0`) with 4-block SIMD packing and 12-ahead prefetching.
+- **Title heap-compaction slack skip & AVX row fill (`pengvin_opt/chores.rs`, ported from PengVIn `0.3.3` `alone/slack.rs` & `alone/paint.rs`)**: skips redundant title heap compaction sweeps when a `>= 25%` contiguous free block already exists, and replaces scalar `memset` calls at `+0x501_EAF2` / `+0x501_EBE2` with 32-byte AVX `_mm256_storeu_si256` fills.
+- **Release ZIP updater compatibility**: packs `shader-replace/` (including `shader-replace/nvidia-od/`), `licenses/`, and `scripts/get-runtimes.ps1` matching `boba-launcher.exe`'s 1-click updater schema.
+
 ## BOBA 1.1.1 - Fix v1.1.0 city CPU & heapfeed regressions, unlock pose_locks/claims & add opt-in RAGE 9 detail switches
 
 **Upgrading from BOBA 1.0.2–1.1.0.** Zero shader rebuild: `shader-key` (`50b0c247e2849ec4`, 25,904 programs) and `BOBA_PIPELINE_ABI_HASH` are unchanged, so both your shader cache and `warm-manifest-v2` carry over untouched. Users on `v1.0.3+` receive the 1-click **Update & Restart** banner automatically in `boba-launcher.exe`.
@@ -118,7 +127,7 @@
 
 ## BOBA 1.0.0 - Initial BOBA release (offline-hardened runtime, launcher & upstream ports)
 
-- Rebranded runtime and Tauri v2 desktop launcher to **BOBA** (`boba.exe`, `boba-launcher.exe`) on top of upstream VODKA `v0.9.1`, removing discontinued upstream endpoints.
+- Rebranded runtime and Tauri v2 desktop launcher to **BOBA** (`boba.exe`, `boba-launcher.exe`) on top of upstream VODKA `v0.9.1`, removiwng discontinued upstream endpoints.
 - Selectively ported GPL-3.0-or-later improvements from **PengVIn** (`LARP_PENGVIN_MIXER`, `_JOBS`, `_VISIBILITY`, `_CONTENTION`), **larp-more-better** (AVX-512/AVX2 occlusion rasterizer, `T_Update` HLE, join-wake, wide-small shadow, DPI awareness, event-driven GameInput arrivals, DXGI memory reservation, loaded-texture dedup), **Tequila** (`LARP_TITLE_MIP_BIAS`, `LARP_CARD_AWAKE`), and **VIctory Bogdy** (`LARP_HAIR_SUN_SHADOW`, `LARP_HIRES_SLEEP`).
 
 ---

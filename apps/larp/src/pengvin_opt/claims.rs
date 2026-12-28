@@ -71,11 +71,12 @@ static STATE: Locked = Locked(UnsafeCell::new(State {
     seen: [0; 1024],
 }));
 
-// `shown_0x512f1d0` and `view_0x512f130` are called unaltered through their
-// entry points and contain static TLS reads (`gs:[0x58]`) rewritten at load
-// time by `larp-loader::tls`, so their in-memory bytes differ from the disk
-// digest (already verified by `RETAIL_BLAKE3`). Verify the 8 non-TLS functions.
-const CODE: [(&str, usize, usize, &str); 8] = [
+// `shown_0x512f1d0`, `view_0x512f130`, and `lock_0x4b40` are called unaltered
+// through their entry points and contain static TLS reads (`gs:[0x58]`)
+// rewritten at load time by `larp-loader::tls`, so their in-memory bytes
+// differ from the disk digest (already verified by `RETAIL_BLAKE3`). Verify
+// the remaining 7 non-TLS functions.
+const CODE: [(&str, usize, usize, &str); 7] = [
     (
         "cell_0x26bb10",
         0x26_bb10,
@@ -105,12 +106,6 @@ const CODE: [(&str, usize, usize, &str); 8] = [
         0x512_eff0,
         0x512_f12d,
         "3351fae80590e6af9bb14e8ff93070c30c1160b17ed8d4dbbf8c6a383a82c91d",
-    ),
-    (
-        "lock_0x4b40",
-        0x4b40,
-        0x4c06,
-        "ceef70172855630f3ee6c02f66107cb288a747ebaab4b0c8967c7ebfa0090408",
     ),
     (
         "unlock_0x4d9dab0",
