@@ -63,6 +63,7 @@ mod ccd_pair_lookup;
 mod chores;
 mod claims;
 mod contention;
+mod detail;
 mod draw_order;
 mod entity_components;
 mod entity_lookup;
@@ -356,4 +357,11 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
     } else {
         tracing::info!("pengvin_opt: skeleton_bone_lookup off (LARP_PENGVIN_SKELETON_GUARD=0)");
     }
+
+    // Opt-in RAGE 9 city-draw, LOD, shadow-cascade, volumetric and foliage switches
+    // (`LARP_CITY_PERF`, `LARP_LOD_SCALE`, `LARP_SMALL_CULL`, `LARP_SHADOW_CASCADES`, etc.).
+    // Zero bytes modified unless explicitly requested.
+    #[cfg(windows)]
+    // SAFETY: verified retail image bounds `base..base + size`, idle before title start.
+    unsafe { detail::install(base, size) };
 }

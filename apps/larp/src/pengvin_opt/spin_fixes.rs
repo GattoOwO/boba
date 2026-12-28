@@ -466,8 +466,21 @@ mod frameheap {
         } {
             Ok(()) => {
                 if crate::heap_events::flip_hooked() {
-                    EPOCH.store(1, Ordering::Release);
-                    tracing::info!("pengvin_opt::spin_fixes: per-thread 8 KiB frame-heap slices active (via heap_events flip)");
+                    // Per-thread 8 KiB frame-heap slices fragment `g_frameheap` across
+                    // worker threads, inflating `LARP_HEAP_DIRECT`'s `flip_ranges` upload
+                    // from ~3-5 MB to 20+ MB/frame and causing hundreds of stripe-collision
+                    // fallback copies. Keep slices opt-in (`LARP_PENGVIN_FRAMEHEAP_SLICES=1`)
+                    // while retaining the division-free lock-free `bump()` fast path.
+                    let slices_on = matches!(
+                        std::env::var("LARP_PENGVIN_FRAMEHEAP_SLICES").ok().as_deref().map(str::trim),
+                        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+                    );
+                    if slices_on {
+                        EPOCH.store(1, Ordering::Release);
+                        tracing::info!("pengvin_opt::spin_fixes: per-thread 8 KiB frame-heap slices active (LARP_PENGVIN_FRAMEHEAP_SLICES=1)");
+                    } else {
+                        tracing::info!("pengvin_opt::spin_fixes: lock-free g_frameheap bump active (per-thread 8 KiB slices off to protect LARP_HEAP_DIRECT)");
+                    }
                 } else {
                     // SAFETY: verified 7-byte RIP-relative load at displacement offset 3.
                     let turned = unsafe {

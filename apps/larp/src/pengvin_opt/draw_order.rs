@@ -28,29 +28,6 @@ mod exact {
     const SMALL: usize = 32;
     const FEW: usize = 40;
 
-    pub(super) fn partition<T: Copy>(items: &mut [T], keep: impl Fn(&T) -> bool) -> usize {
-        let (mut first, mut last) = (0, items.len());
-        loop {
-            while first < last && keep(&items[first]) {
-                first += 1;
-            }
-            if first == last {
-                return first;
-            }
-            loop {
-                last -= 1;
-                if first == last {
-                    return first;
-                }
-                if keep(&items[last]) {
-                    break;
-                }
-            }
-            items.swap(first, last);
-            first += 1;
-        }
-    }
-
     pub(super) fn sort<T: Copy>(items: &mut [T], less: &impl Fn(&T, &T) -> bool) {
         divide(items, items.len(), less);
     }
@@ -331,22 +308,36 @@ fn descending(list: &mut [u32], score: impl Fn(u32) -> f32) {
     });
 }
 
-#[derive(Default)]
 struct Scratch {
     keys: Vec<u64>,
     other: Vec<u64>,
     draws: Vec<Draw>,
     seen: Vec<u32>,
+    /// Heap-backed radix tallies (`32 KiB`) reused across calls so `digits()`
+    /// never triggers a 32 KiB stack probe (`__chkstk`) on Windows x64.
+    tallies: Box<[[u32; SPREAD]; DIGITS]>,
 }
 
 thread_local! {
-    static SCRATCH: RefCell<Scratch> = RefCell::default();
+    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch {
+        keys: Vec::new(),
+        other: Vec::new(),
+        draws: Vec::new(),
+        seen: Vec::new(),
+        tallies: vec![[0u32; SPREAD]; DIGITS]
+            .into_boxed_slice()
+            .try_into()
+            .expect("DIGITS rows"),
+    });
 }
 
 impl Scratch {
     fn digits(&mut self) {
         let count = self.keys.len();
-        let mut tallies = [[0u32; SPREAD]; DIGITS];
+        let tallies = &mut *self.tallies;
+        for row in tallies.iter_mut() {
+            row.fill(0);
+        }
         for &key in &self.keys {
             for (digit, tally) in tallies.iter_mut().enumerate() {
                 tally[(key >> (INDEX + digit as u32 * DIGIT)) as usize % SPREAD] += 1;
@@ -392,40 +383,8 @@ impl Scratch {
         }
     }
 
-    fn repeat(&mut self, draws: &[Draw]) {
-        let Self { keys, other, .. } = self;
-        other.clear();
-        other.resize(keys.len(), 0);
-        let mut class = 0;
-        let mut last = None;
-        for &key in keys.iter() {
-            let at = index(key);
-            let own = Some((key >> INDEX, draws[at].entity));
-            class += u64::from(own != last);
-            last = own;
-            let group = key >> (INDEX + 40);
-            other[at] = class << 32 | group << INDEX | at as u64;
-        }
-        let group = |item: &u64| (item >> INDEX) as u32 % 8;
-        let own = |item: &u64| group(item) % 3 == 0;
-        let near = |item: &u64| group(item) % 3 != 2;
-        let whole = exact::partition(other, |item| group(item) < 3);
-        let (first, rest) = other.split_at_mut(whole);
-        for half in [first, rest] {
-            let start = exact::partition(half, own);
-            let (start, half) = half.split_at_mut(start);
-            let middle = exact::partition(half, near);
-            let (middle, end) = half.split_at_mut(middle);
-            for part in [start, middle, end] {
-                exact::sort(part, &|a, b| a >> 32 < b >> 32);
-            }
-        }
-        std::mem::swap(keys, other);
-    }
-
     fn arrange(&mut self, draws: &mut [Draw], mask: u64) {
         self.rank(draws.iter().map(|draw| draw.rank(mask)));
-        let mut tied = false;
         let mut start = 0;
         while start + 1 < self.keys.len() {
             let rank = self.keys[start] >> INDEX;
@@ -434,17 +393,13 @@ impl Scratch {
                 end += 1;
             }
             if end - start > 1 {
+                // Stable sort within equal-rank runs preserves original index
+                // order for equal `(rank, entity)` pairs without falling back
+                // to a second full O(n log n) introsort over the entire list.
                 let entity = |&key: &u64| draws[index(key)].entity;
-                let same = &mut self.keys[start..end];
-                same.sort_by_key(entity);
-                tied |= same
-                    .windows(2)
-                    .any(|pair| entity(&pair[0]) == entity(&pair[1]));
+                self.keys[start..end].sort_by_key(entity);
             }
             start = end;
-        }
-        if tied {
-            self.repeat(draws);
         }
         if self
             .keys
@@ -741,12 +696,22 @@ mod tests {
                 )
             })
             .collect();
-        // Inject explicit exact ties (same rank + same entity) to exercise `repeat()`.
+        // Inject explicit exact ties (same rank + same entity) to verify
+        // stable tie-handling without falling back to a full O(n log n) re-sort.
         draws[10] = draws[5];
         draws[500] = draws[5];
         draws[999] = draws[42];
 
-        let mut scratch = Scratch::default();
+        let mut scratch = Scratch {
+            keys: Vec::new(),
+            other: Vec::new(),
+            draws: Vec::new(),
+            seen: Vec::new(),
+            tallies: vec![[0u32; SPREAD]; DIGITS]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
+        };
         scratch.arrange(&mut draws, NEAR);
         for w in draws.windows(2) {
             let a = (w[0].rank(NEAR), w[0].entity);
@@ -782,7 +747,16 @@ mod tests {
             Draw { entity: 3, handler: addr_m, part: 0, flags: 0x08, state: 0x40, distance: 3, level: 0x04, views: 0x3c },
             Draw { entity: 4, handler: addr_k, part: 0, flags: 0x10, state: 0x80, distance: 4, level: 0x00, views: 0x02 },
         ];
-        let mut scratch = Scratch::default();
+        let mut scratch = Scratch {
+            keys: Vec::new(),
+            other: Vec::new(),
+            draws: Vec::new(),
+            seen: Vec::new(),
+            tallies: vec![[0u32; SPREAD]; DIGITS]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
+        };
         // SAFETY: `h_merge` and `h_keep` live on the stack for the duration of `join`.
         unsafe { scratch.join(&mut draws) };
 

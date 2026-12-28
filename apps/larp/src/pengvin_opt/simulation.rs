@@ -402,13 +402,13 @@ mod updates {
             let left = group.pieces.saturating_sub(first);
             let n = width.min(left / 16);
             if n <= 1 {
-                let first = group.next.fetch_add(1, Ordering::SeqCst);
+                let first = group.next.fetch_add(1, Ordering::AcqRel);
                 return (first, u32::from(first < group.pieces));
             }
             match group.next.compare_exchange_weak(
                 first,
                 first + n,
-                Ordering::SeqCst,
+                Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
                 Ok(_) => return (first, n),
@@ -658,8 +658,19 @@ pub(super) unsafe fn install(base: usize, size: usize) {
         unsafe { blake3_matches(base, start, end, digest) }
     };
 
+    // The 28.6 KiB per-thread transform cache (3x MSVC TLS lookups + `stmxcsr`
+    // per call) and RDTSC-paced `updates`/`ranges` hooks regressed moving city
+    // CPU on Windows MSVC (`v1.1.0` playtest). Keep the zero-overhead wins
+    // (`links`, `requests`, `ranks`) default ON and gate the heavy hooks opt-in
+    // behind `LARP_PENGVIN_SIM_HEAVY=1`.
+    let heavy_on = matches!(
+        std::env::var("LARP_PENGVIN_SIM_HEAVY").ok().as_deref().map(str::trim),
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+    );
+
     let mut transforms_ok = false;
-    if is_x86_feature_detected!("avx")
+    if heavy_on
+        && is_x86_feature_detected!("avx")
         && is_x86_feature_detected!("fma")
         && same(
             0x4da5ae0,
@@ -676,15 +687,18 @@ pub(super) unsafe fn install(base: usize, size: usize) {
     }
 
     let mut updates_ok = false;
-    if same(
-        0x26777b0,
-        0x267787f,
-        "ad7c4956a9a80ae0f45fc678564609a2fac6d16d8d01f37b397b49ddd33616f1",
-    ) && same(
-        0x4eea9a0,
-        0x4eeaa6d,
-        "45f47cb8dab55d69db4cbedb32a0707c35425df3fa9306bf026103bbe8940e01",
-    ) {
+    if heavy_on
+        && same(
+            0x26777b0,
+            0x267787f,
+            "ad7c4956a9a80ae0f45fc678564609a2fac6d16d8d01f37b397b49ddd33616f1",
+        )
+        && same(
+            0x4eea9a0,
+            0x4eeaa6d,
+            "45f47cb8dab55d69db4cbedb32a0707c35425df3fa9306bf026103bbe8940e01",
+        )
+    {
         let calls = [
             (
                 base + 0x267_7814,
@@ -723,27 +737,33 @@ pub(super) unsafe fn install(base: usize, size: usize) {
     }
 
     let mut ranges_ok = false;
-    if same(
-        0x21c3a50,
-        0x21c3b5e,
-        "7e0ec1b1e3977c09a816b1b0a519507b7491bc5bb42fc5c43d3de95bf418c71c",
-    ) && same(
-        0x1f41c4c,
-        0x1f41cb3,
-        "a1b5aff0a50ad1c4aa471fb975f7ffd79bbc243264fee53fda642e890440111d",
-    ) && same(
-        0x4200,
-        0x4211,
-        "b436e5d5802744fa92f9396712d70b448d62b66b87b8579789771dac142a17d7",
-    ) && same(
-        0x4d9c460,
-        0x4d9d6f2,
-        "0c7c49233d6b6d45e281aeed60c73fa50a16d2dcf40da11765d05a7197844372",
-    ) && same(
-        0x5129810,
-        0x512982a,
-        "a1d6be6ab139bf4cad1f494657ae30c683bc1c1bf9c438de3767d8e362203b43",
-    ) {
+    if heavy_on
+        && same(
+            0x21c3a50,
+            0x21c3b5e,
+            "7e0ec1b1e3977c09a816b1b0a519507b7491bc5bb42fc5c43d3de95bf418c71c",
+        )
+        && same(
+            0x1f41c4c,
+            0x1f41cb3,
+            "a1b5aff0a50ad1c4aa471fb975f7ffd79bbc243264fee53fda642e890440111d",
+        )
+        && same(
+            0x4200,
+            0x4211,
+            "b436e5d5802744fa92f9396712d70b448d62b66b87b8579789771dac142a17d7",
+        )
+        && same(
+            0x4d9c460,
+            0x4d9d6f2,
+            "0c7c49233d6b6d45e281aeed60c73fa50a16d2dcf40da11765d05a7197844372",
+        )
+        && same(
+            0x5129810,
+            0x512982a,
+            "a1d6be6ab139bf4cad1f494657ae30c683bc1c1bf9c438de3767d8e362203b43",
+        )
+    {
         let calls = [(
             base + 0x21c_3a9a,
             [0xe8, 0xf1, 0x2a, 0xac, 0xff],

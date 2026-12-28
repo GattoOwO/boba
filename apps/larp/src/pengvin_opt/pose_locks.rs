@@ -147,7 +147,12 @@ unsafe extern "win64" fn leaves() {
 /// # Safety
 /// `base..base + size` must be the mapped verified retail image with no title threads running.
 pub(super) unsafe fn install(base: usize, size: usize) {
-    let code: [(&str, usize, usize, &str); 6] = [
+    // `WAIT` (`+0x6180`) is called unaltered through its entry point and
+    // contains a static TLS read (`gs:[0x58]`) rewritten at load time by
+    // `larp-loader::tls`, so its in-memory bytes intentionally differ from the
+    // disk digest (already verified by `RETAIL_BLAKE3`). Verify all five
+    // non-TLS functions (`STEP`, `FIRST`, `SECOND`, `SKIPS`, `WAKE`).
+    let code: [(&str, usize, usize, &str); 5] = [
         (
             "STEP",
             STEP,
@@ -171,12 +176,6 @@ pub(super) unsafe fn install(base: usize, size: usize) {
             SKIPS,
             0x50e_49ec,
             "2af867767e7a9518e63e4e1dc140df0f7c2a45732f3fdf6df9307aa6ceb4721b",
-        ),
-        (
-            "WAIT",
-            WAIT,
-            0x62c1,
-            "fb034fde3a4963be4b5c0d1fda1617e688ed2319743f263ca17976b8607addd3",
         ),
         (
             "WAKE",
