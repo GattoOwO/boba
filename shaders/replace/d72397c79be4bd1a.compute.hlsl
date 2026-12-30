@@ -86,7 +86,8 @@ static const uint HEAP_VIEW_SLOT = 606783u;
 static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_ELEMENT = 134217727u;
 
-groupshared uint words[32];
+// Each column has 16 rows. Pack term bits below mask bits for one atomic per pixel.
+groupshared uint words[16];
 
 // The heap slot in the list entry for byte b of the table (ud[1].y, user-data dword 5).
 uint table_entry(uint b) { return table_lists.Load(((ud[1].y + b) >> 5u) << 2u); }
@@ -109,17 +110,19 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     uint g = group.x + ud[1].z;                 // s6
 
     // 0x24-0x58: the tile.
+    // Adjacent descriptors occupy consecutive dwords of the table list.
+    uint base = (ud[1].y >> 5u) << 2u;
+    uint3 inputs = table_lists.Load3(base);
     uint ce = table_entry(0xa0u);               // 0x24
     uint c = cbv_view(ce).Load4(min(cbv_base(ce) + 16u, MAX_BYTE)).z;                   // 0x30
-    RWBuffer<float4> tiles = ResourceDescriptorHeap[min(table_entry(0x40u), NULL_SLOT)];   // 0x38
-    Texture2D<float4> facing_tex = ResourceDescriptorHeap[min(table_entry(0x20u), NULL_SLOT)];   // 0x50
+    RWBuffer<float4> tiles = ResourceDescriptorHeap[min(inputs.z, NULL_SLOT)];   // 0x38
+    Texture2D<float4> facing_tex = ResourceDescriptorHeap[min(inputs.y, NULL_SLOT)];   // 0x50
     uint tile = asuint(tiles[min((c << 1u) + g, MAX_ELEMENT)].x);                       // 0x58
     bool first_row = tid.y == 0u;                                                        // 0x60
 
     if (first_row)                              // 0x70-0x84
     {
         words[tid.x] = 0u;
-        words[tid.x + 16u] = 0u;
     }
     GroupMemoryBarrierWithGroupSync();          // 0x88, 0x8c
 
@@ -134,7 +137,7 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     if (w > x && h > y)                         // 0xe0-0xf4
     {
         uint facing = asuint(facing_tex.Load(int3(uint2(x, y), 0)).x);                  // 0xf8
-        uint ve = table_entry(0x0u);            // 0x100
+        uint ve = inputs.x;            // 0x100
         ByteAddressBuffer vols = ResourceDescriptorHeap[min(ve, NULL_SLOT)];
         uint vs = view_shifts.Load(min(ve, 2097151u) << 2u);
         uint n = vols.Load(vs);                 // 0x10c
@@ -198,19 +201,19 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
         // 0x284-0x2b0
         uint high = facing >> 16u;
         uint low = (facing << 16u) >> 16u;
-        uint bit = ((t + low) != high) ? 1u : 0u;
-        uint s = tid.y & 31u;
-        InterlockedOr(words[tid.x + 16u], bit << s);    // 0x2a8
-        InterlockedOr(words[tid.x], t << s);            // 0x2b0
+        uint mask = ((t + low) != high) ? 0x10000u : 0u;
+        InterlockedOr(words[tid.x], (mask | t) << tid.y);
     }
     GroupMemoryBarrierWithGroupSync();                  // 0x2bc, 0x2c0
 
     if (first_row)                                      // 0x2c4
     {
-        RWTexture2D<float4> mask_target = ResourceDescriptorHeap[min(table_entry(0x80u), NULL_SLOT)];   // 0x2dc
-        RWTexture2D<float4> term_target = ResourceDescriptorHeap[min(table_entry(0x60u), NULL_SLOT)];   // 0x2e4
-        uint term_word = words[tid.x];                  // 0x2f0
-        uint mask_word = words[tid.x + 16u];            // 0x2f0
+        uint2 outputs = table_lists.Load2(base + (0x60u >> 3u));
+        RWTexture2D<float4> mask_target = ResourceDescriptorHeap[min(outputs.y, NULL_SLOT)];   // 0x2dc
+        RWTexture2D<float4> term_target = ResourceDescriptorHeap[min(outputs.x, NULL_SLOT)];   // 0x2e4
+        uint packed = words[tid.x];
+        uint term_word = packed & 0xffffu;
+        uint mask_word = packed >> 16u;
         mask_target[uint2(x, row)] = asfloat(mask_word).xxxx;       // 0x310
         term_target[uint2(x, row)] = asfloat(term_word).xxxx;       // 0x320
     }

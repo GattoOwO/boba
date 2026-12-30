@@ -1,0 +1,111 @@
+/* The list under a field (picker.ts), in the launcher's own colours */
+
+.picker {
+  position: fixed;
+  z-index: 80;
+  box-sizing: border-box;
+  max-width: min(420px, 92vw);
+  padding: 6px;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  border-radius: 13px;
+  background: var(--fill-solid), var(--bg-elevated);
+  box-shadow: 0 0 0 1px var(--line-strong), 0 18px 48px -8px rgb(0 0 0 / 0.55);
+  color: var(--fg);
+  font: 600 13.5px/1.25 var(--font-sans);
+  user-select: none;
+  animation: pickerIn 0.16s var(--ease-out);
+}
+
+.picker[data-side="above"] {
+  --from: 6px;
+}
+
+@keyframes pickerIn {
+  from {
+    opacity: 0;
+    transform: translateY(var(--from, -6px));
+  }
+}
+
+.picker-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+  padding: 6px 12px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.picker-option + .picker-option {
+  margin-top: 2px;
+}
+
+.picker-option.is-at {
+  background: color-mix(in srgb, var(--fg) 9%, transparent);
+}
+
+.picker-option[aria-selected="true"] {
+  background: var(--thumb);
+  box-shadow: var(--thumb-shadow);
+  color: var(--thumb-fg);
+  font-weight: 700;
+}
+
+.picker-option[aria-selected="true"].is-at {
+  filter: brightness(1.12);
+}
+
+.picker-option[aria-disabled="true"] {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.picker-group {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 11px 12px 5px;
+  color: var(--fg-muted);
+  font: 800 11px/1 var(--font-display);
+  letter-spacing: 0.04em;
+}
+
+.picker-group:first-child {
+  padding-top: 6px;
+}
+
+.picker-shape {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 22px;
+}
+
+.picker-shape i {
+  box-sizing: border-box;
+  border: 1.5px solid currentColor;
+  border-radius: 2.5px;
+  opacity: 0.75;
+}
+
+/* While its list is open the arrow turns, and the field stays lit */
+[data-picking] {
+  background-color: var(--track-hi);
+}
+
+.select-chevron {
+  transition: transform 0.18s var(--ease-out);
+}
+
+[data-picking] + .select-chevron {
+  transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .picker {
+    animation: none;
+  }
+}

@@ -28,9 +28,30 @@
 #[doc(hidden)]
 pub use tracy_client as __client;
 
+#[cfg(all(feature = "slow", not(feature = "tracy")))]
+mod slow;
+
 /// Whether this build is a Tracy client: code that gathers figures only for
 /// a plot is put under `if larp_tracy::ON`.
 pub const ON: bool = cfg!(feature = "tracy");
+
+/// Whether zones do anything in this build: a Tracy client, or one that
+/// notes the slow ones (the `slow` feature).
+pub const ZONES: bool = cfg!(any(feature = "tracy", feature = "slow"));
+
+/// Whether a zone made now is recorded ([`connected`], or `LARP_SLOW_ZONES`
+/// names a file in a build with the `slow` feature).
+#[inline(always)]
+pub fn recording() -> bool {
+    #[cfg(all(feature = "slow", not(feature = "tracy")))]
+    {
+        slow::on()
+    }
+    #[cfg(not(all(feature = "slow", not(feature = "tracy"))))]
+    {
+        connected()
+    }
+}
 
 /// Whether a profiler is connected now (always false without the feature).
 #[inline(always)]
@@ -97,13 +118,19 @@ pub fn fine() -> bool {
 pub type Location = tracy_client::SpanLocation;
 /// A zone's name, file and line ([`location!`]).
 #[cfg(not(feature = "tracy"))]
-pub struct Location;
+pub struct Location {
+    #[doc(hidden)]
+    pub name: &'static str,
+}
 
 /// A timed zone: from its making to its drop, on the thread that made it.
 #[must_use = "a zone ends when it is dropped"]
 pub struct Zone {
     #[cfg(feature = "tracy")]
     span: Option<tracy_client::Span>,
+    #[cfg(all(feature = "slow", not(feature = "tracy")))]
+    #[allow(dead_code)]
+    slow: Option<slow::Timed>,
 }
 
 impl Zone {
@@ -113,6 +140,8 @@ impl Zone {
         Zone {
             #[cfg(feature = "tracy")]
             span: None,
+            #[cfg(all(feature = "slow", not(feature = "tracy")))]
+            slow: None,
         }
     }
 
@@ -126,6 +155,10 @@ impl Zone {
                     span: tracy_client::Client::running().map(|c| c.span(location, 0)),
                 };
             }
+        }
+        #[cfg(all(feature = "slow", not(feature = "tracy")))]
+        if recording() {
+            return Zone { slow: Some(slow::Timed::new(location.name)) };
         }
         let _ = location;
         Zone::off()
@@ -247,7 +280,7 @@ macro_rules! location {
 #[macro_export]
 macro_rules! location {
     ($name:literal) => {
-        &$crate::Location
+        &$crate::Location { name: $name }
     };
 }
 
@@ -271,13 +304,13 @@ macro_rules! zone {
 #[macro_export]
 macro_rules! zone {
     ($name:literal) => {
-        $crate::Zone::off()
+        $crate::Zone::at($crate::location!($name))
     };
     ($name:literal, $($text:tt)+) => {{
         if false {
             $crate::__unused(format_args!($($text)+));
         }
-        $crate::Zone::off()
+        $crate::zone!($name)
     }};
 }
 

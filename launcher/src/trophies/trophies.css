@@ -1,0 +1,472 @@
+/* Trophies page. An unlocked one wears the colours of the PS5 Pro button when it
+   is lit, the same on every theme; a locked one is a quiet, grey place. */
+
+.trophies-page {
+  --lit: linear-gradient(120deg, #3b82f6, #ff74be 55%, #ffb347);
+  --gold: linear-gradient(120deg, #ffdf8e, #ffb347 38%, #ff74be 78%, #ffdf8e);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.trophies-head {
+  display: grid;
+  grid-template-columns: auto minmax(220px, 1fr) auto;
+  align-items: center;
+  gap: 6px 22px;
+  padding: 18px 22px 8px;
+}
+
+.trophies-cup img {
+  display: block;
+  width: 78px;
+  height: 78px;
+  margin: -2px -4px 0 -6px;
+  object-fit: contain;
+  filter: drop-shadow(0 8px 18px rgb(255 116 190 / 0.4));
+}
+
+.trophies-figures {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  font-family: var(--font-display);
+}
+
+.trophies-figures strong {
+  color: var(--fg);
+  font-size: 30px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.trophies-figures small {
+  margin-left: 7px;
+  color: var(--text-3);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.trophies-points {
+  color: var(--fg);
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.trophies-bar,
+.trophy-far {
+  overflow: hidden;
+  height: 8px;
+  margin-top: 12px;
+  border-radius: 99px;
+  background: var(--track);
+  box-shadow: var(--track-rim);
+}
+
+.trophies-bar i,
+.trophy-far i {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+}
+
+.trophies-bar i {
+  background: var(--lit);
+  box-shadow: 0 0 16px rgb(255 116 190 / 0.5);
+}
+
+.trophies-sound {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.trophies-switch {
+  grid-column: 1 / -1;
+  margin: 8px -22px 0;
+}
+
+/* The notice: a small screen to click on, beside its size and its sound. */
+.trophies-fold {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-rows: 0fr;
+  margin-right: -22px;
+  transition: grid-template-rows 0.28s var(--ease-out);
+}
+
+.trophies-fold.is-open {
+  grid-template-rows: 1fr;
+}
+
+.trophies-look {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  min-height: 0;
+  opacity: 0;
+  transition: opacity 0.2s;
+}
+
+.is-open > .trophies-look {
+  padding: 14px 0 8px;
+  border-top: 1px solid var(--line);
+  opacity: 1;
+}
+
+.trophies-more svg {
+  width: 12px;
+  height: 12px;
+  transition: transform 0.2s var(--ease-out);
+}
+
+.trophies-more[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.trophies-looks {
+  flex: 1;
+  min-width: 0;
+}
+
+.trophies-looks > .setting-desc {
+  margin: 0;
+  padding: 2px 20px 4px;
+}
+
+.trophies-screen {
+  --s: 0.85;
+  position: relative;
+  display: grid;
+  flex: none;
+  grid-template: repeat(2, 1fr) / repeat(3, 1fr);
+  overflow: hidden;
+  width: 336px;
+  aspect-ratio: 16 / 9;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: linear-gradient(rgb(6 8 26 / 0.15), rgb(6 8 26 / 0.45)), url("../assets/hero-banner.jpg") center / cover;
+  container-type: size;
+}
+
+.trophies-screen[data-size="small"] {
+  --s: 0.72;
+}
+
+.trophies-screen[data-size="large"] {
+  --s: 1.05;
+}
+
+.trophies-spot {
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+/* As large as in the game: 92 of 1080 high, and a common width. */
+.trophies-mini,
+.trophies-spot::after {
+  position: absolute;
+  height: calc(8.6cqh * var(--s));
+  width: calc(41cqh * var(--s));
+  border-radius: calc(2.1cqh * var(--s));
+}
+
+.trophies-spot::after {
+  content: "";
+  border: 1px dashed rgb(255 255 255 / 0.75);
+  background: rgb(255 255 255 / 0.12);
+  opacity: 0;
+  transition: opacity 0.14s;
+}
+
+.trophies-spot:is(:hover, :focus-visible):not([aria-pressed="true"])::after {
+  opacity: 1;
+}
+
+.trophies-mini[data-place^="top"],
+.trophies-spot[data-place^="top"]::after {
+  top: calc(2.4cqh * var(--s));
+}
+
+.trophies-mini[data-place^="bottom"],
+.trophies-spot[data-place^="bottom"]::after {
+  bottom: calc(2.6cqh * var(--s));
+}
+
+.trophies-mini[data-place$="left"],
+.trophies-spot[data-place$="left"]::after {
+  left: calc(2.8cqh * var(--s));
+}
+
+.trophies-mini[data-place$="right"],
+.trophies-spot[data-place$="right"]::after {
+  right: calc(2.8cqh * var(--s));
+}
+
+.trophies-mini:is([data-place="top"], [data-place="bottom"]),
+.trophies-spot:is([data-place="top"], [data-place="bottom"])::after {
+  left: calc(50cqw - 20.5cqh * var(--s));
+}
+
+.trophies-mini {
+  overflow: hidden;
+  border: 0.5px solid rgb(255 255 255 / 0.3);
+  background: linear-gradient(150deg, #0c1235, #1c1038 55%, #3b1538);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.55), 0 0 10px rgb(255 116 190 / 0.35);
+  pointer-events: none;
+}
+
+.trophies-mini img {
+  position: absolute;
+  top: 50%;
+  left: calc(1cqh * var(--s));
+  height: calc(7cqh * var(--s));
+  transform: translateY(-50%);
+}
+
+/* Its two lines of text */
+.trophies-mini i {
+  position: absolute;
+  inset: 28% 24% 26% calc(9.4cqh * var(--s));
+  background:
+    linear-gradient(#fff, #fff) 0 0 / 74% 40% no-repeat,
+    linear-gradient(#9aa6cc, #9aa6cc) 0 100% / 100% 26% no-repeat;
+}
+
+.trophies-mini.is-coming {
+  animation: trophyComes 0.62s var(--ease-out);
+}
+
+.trophies-mini.is-coming[data-place^="bottom"] {
+  --from: 9cqh;
+}
+
+@keyframes trophyComes {
+  from {
+    clip-path: inset(0 40% round 2px);
+    opacity: 0;
+    transform: translateY(var(--from, -9cqh));
+  }
+
+  45% {
+    clip-path: inset(0 40% round 2px);
+    opacity: 1;
+    transform: none;
+  }
+
+  to {
+    clip-path: inset(0 round 2px);
+  }
+}
+
+.trophies-filter {
+  display: flex;
+}
+
+.trophies-filter .seg-btn [data-no-i18n] {
+  opacity: 0.6;
+  font-variant-numeric: tabular-nums;
+}
+
+.trophies-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+  gap: 12px;
+}
+
+.trophy {
+  position: relative;
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+  min-height: 92px;
+  padding: 13px 16px 13px 14px;
+  border: 1.5px solid transparent;
+  border-radius: 16px;
+}
+
+.trophy-art {
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 54px;
+}
+
+.trophy-art img {
+  width: 54px;
+  height: 54px;
+  object-fit: contain;
+}
+
+.trophy h3 {
+  margin: 0;
+  font: 700 15px/1.25 var(--font-sans);
+  overflow-wrap: anywhere;
+}
+
+.trophy p {
+  margin: 3px 0 0;
+  font: 450 12.5px/1.4 var(--font-sans);
+}
+
+.trophy-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 7px;
+}
+
+.trophy-points {
+  align-self: start;
+  padding: 7px 10px;
+  border: 1.5px solid transparent;
+  border-radius: 9px;
+  font: 800 12.5px/1 var(--font-display);
+  white-space: nowrap;
+}
+
+.trophy-points small {
+  margin-left: 3px;
+  font-size: 9px;
+}
+
+/* Unlocked */
+.trophy.is-got {
+  background:
+    radial-gradient(180px 120px at 42px 50%, rgb(255 116 190 / 0.3), transparent 72%) padding-box,
+    radial-gradient(260px 130px at 100% 115%, rgb(255 179 71 / 0.26), transparent 72%) padding-box,
+    linear-gradient(150deg, #0c1235, #1c1038 55%, #3b1538) padding-box,
+    var(--lit) border-box;
+  box-shadow: 0 0 22px rgb(255 116 190 / 0.2);
+  color: #fff;
+  transition: transform 0.18s var(--ease-out), box-shadow 0.22s var(--ease-out);
+}
+
+.trophy.is-got:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 6px 30px rgb(255 116 190 / 0.36);
+}
+
+.trophy.is-got .trophy-art img {
+  filter: drop-shadow(0 4px 10px rgb(255 80 170 / 0.55));
+}
+
+.trophy.is-got p {
+  color: #c3cbe6;
+}
+
+.trophy.is-got .trophy-when {
+  margin: 0;
+  color: #ffc97a;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.trophy.is-got .trophy-points {
+  background: linear-gradient(120deg, #6aa2ff, #ff74be 55%, #ffb347);
+  color: #1a0b24;
+}
+
+/* Unlocked, and one of the two that are worth the most */
+.trophy.is-got.is-gold {
+  background:
+    radial-gradient(200px 130px at 42px 50%, rgb(255 196 92 / 0.34), transparent 72%) padding-box,
+    linear-gradient(150deg, #1b1230, #35183a 55%, #5a2a2c) padding-box,
+    var(--gold) border-box;
+  box-shadow: 0 0 30px rgb(255 179 71 / 0.34);
+}
+
+.trophy.is-got.is-gold .trophy-points {
+  background: var(--gold);
+}
+
+.trophy.is-worth-most .trophy-art img {
+  width: 68px;
+  height: 68px;
+  margin: -7px -8px;
+}
+
+.trophy.is-got.is-gold .trophy-art img {
+  filter: drop-shadow(0 4px 12px rgb(255 166 40 / 0.6));
+}
+
+/* Locked */
+.trophy.is-locked {
+  border-color: color-mix(in srgb, var(--fg) 9%, transparent);
+  background: color-mix(in srgb, var(--bg-elevated) 62%, transparent);
+  color: var(--fg-muted);
+}
+
+.trophy.is-locked .trophy-art img {
+  opacity: 0.32;
+  filter: grayscale(1) brightness(0.85);
+}
+
+.trophy.is-locked p {
+  color: var(--fg-subtle);
+}
+
+.trophy.is-locked .trophy-points {
+  border-color: color-mix(in srgb, var(--fg) 12%, transparent);
+  color: var(--fg-subtle);
+}
+
+.trophy-far {
+  flex: 1;
+  height: 5px;
+  margin: 0;
+}
+
+.trophy-far i {
+  min-width: 5px;
+  background: var(--fg-muted);
+}
+
+.trophy-percent {
+  color: var(--fg-muted);
+  font: 600 11.5px/1 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 900px) {
+  .trophies-head {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .trophies-sound {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+    margin-top: 8px;
+  }
+
+  .trophies-look {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .trophies-looks {
+    margin: 0 -20px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .trophy.is-got {
+    transition: none;
+  }
+
+  .trophies-mini.is-coming {
+    animation: none;
+  }
+
+  .trophies-fold,
+  .trophies-look,
+  .trophies-more svg {
+    transition: none;
+  }
+}

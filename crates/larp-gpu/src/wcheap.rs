@@ -356,9 +356,7 @@ pub fn create_ended(ok: bool) {
             // Counted as readback objects, not as taken buffers.
             if !ok {
                 crate::copyback::readbacks::released(start);
-                if let Some(end) = crate::regions::untake_range(start) {
-                    crate::rt::post_build_released(start as u64, (end - start) as u64);
-                }
+                crate::regions::untake(start);
                 crate::shadow::let_go_taken(start as u64);
             }
             let _ = len;
@@ -926,9 +924,7 @@ pub fn released(memory: usize, cpu_kind: u8) {
     crate::bufobj::seen::gone(memory, false);
     // A readback object (either heap): no longer the GPU's.
     if crate::copyback::readbacks::released(memory) {
-        if let Some(end) = crate::regions::untake_range(memory) {
-            crate::rt::post_build_released(memory as u64, (end - memory) as u64);
-        }
+        crate::regions::untake(memory);
         crate::shadow::let_go_taken(memory as u64);
         if registry_on() {
             registry().remove(&memory);
@@ -938,8 +934,7 @@ pub fn released(memory: usize, cpu_kind: u8) {
     if cpu_kind > 1 {
         return;
     }
-    if let Some(end) = crate::regions::untake_range(memory) {
-        crate::rt::post_build_released(memory as u64, (end - memory) as u64);
+    if crate::regions::untake(memory) {
         crate::shadow::let_go_taken(memory as u64);
         #[cfg(feature = "diagnostics")]
         counts::add(counts::TAKEN_RELEASED, 1);
@@ -982,9 +977,7 @@ fn stale_takes(resource: &Resource) -> Option<usize> {
         }
         // A readback object's entry goes with its take, as at its release.
         crate::copyback::readbacks::released(start);
-        if let Some(end) = crate::regions::untake_range(start) {
-            crate::rt::post_build_released(start as u64, (end - start) as u64);
-        }
+        crate::regions::untake(start);
         crate::shadow::let_go_taken(start as u64);
         if STALE_TAKES.fetch_add(1, Relaxed) == 0 {
             tracing::warn!(

@@ -1,0 +1,2894 @@
+{
+ "worth": [
+  5,
+  20,
+  20,
+  20,
+  20,
+  50,
+  10,
+  25,
+  15,
+  15,
+  25,
+  25,
+  100,
+  40,
+  20,
+  40,
+  15,
+  20,
+  10,
+  10,
+  15,
+  15,
+  15,
+  30,
+  20,
+  15,
+  10,
+  15,
+  30,
+  30,
+  5,
+  20,
+  20,
+  20,
+  10,
+  10,
+  10,
+  10,
+  40,
+  10,
+  20,
+  20,
+  5,
+  5,
+  5,
+  5,
+  5,
+  5,
+  5,
+  5,
+  20,
+  15,
+  15,
+  15
+ ],
+ "names": {
+  "en": [
+   [
+    "Like paradise",
+    "Complete the mission “Big Catch”."
+   ],
+   [
+    "Paradise lost",
+    "Finish Chapter 1."
+   ],
+   [
+    "Sex, parties and drug money",
+    "Finish Chapter 2."
+   ],
+   [
+    "Vice City, baby!",
+    "Finish Chapter 3."
+   ],
+   [
+    "Top of the world, Mom",
+    "Finish Chapter 4."
+   ],
+   [
+    "Know when to quit",
+    "Finish the last story mission."
+   ],
+   [
+    "Do you trust me?",
+    "Complete the mission “Morning Exercise”."
+   ],
+   [
+    "Break the bank",
+    "Complete the mission “Cartel Heist”."
+   ],
+   [
+    "Family matters",
+    "Complete the mission “Adult Games”."
+   ],
+   [
+    "Change the record",
+    "Complete the mission “Main Attraction”."
+   ],
+   [
+    "Preflight preparation",
+    "Complete the airport showdown mission."
+   ],
+   [
+    "Snowstorm",
+    "Complete the mission “Operation Animal Fury”."
+   ],
+   [
+    "The long road",
+    "Reach 100% completion."
+   ],
+   [
+    "Stunt enthusiasts",
+    "Pull off 250 stunts."
+   ],
+   [
+    "Wide interests",
+    "Try every kind of activity at least once."
+   ],
+   [
+    "Marksman",
+    "Get gold in every shooting range challenge."
+   ],
+   [
+    "Top Fun",
+    "Win every Top Fun race."
+   ],
+   [
+    "Money, not fame",
+    "Win 20 different races."
+   ],
+   [
+    "Hooked",
+    "Beat Cal in the fishing contest."
+   ],
+   [
+    "Skilled hands",
+    "Finish a game on an arcade machine."
+   ],
+   [
+    "Road to rehabilitation",
+    "Complete Andy's last mission."
+   ],
+   [
+    "We need a bigger boat",
+    "Complete Kenton's last mission."
+   ],
+   [
+    "Lone rider",
+    "Complete Billy's last mission."
+   ],
+   [
+    "Strangers and eccentrics",
+    "Complete 8 mission chains for local residents."
+   ],
+   [
+    "Supply and demand",
+    "Complete Randy's last mission."
+   ],
+   [
+    "Round and round",
+    "Complete Tyrone's last mission."
+   ],
+   [
+    "More positivity",
+    "Meditate at every meditation spot."
+   ],
+   [
+    "Fair game",
+    "Hunt a unique animal for Bret."
+   ],
+   [
+    "Hands off the deck",
+    "Collect 3 full sets of trading cards."
+   ],
+   [
+    "Probing",
+    "Use the WAiNK app in 100 places."
+   ],
+   [
+    "Last but not least",
+    "Complete 50 challenges."
+   ],
+   [
+    "Hot couple",
+    "Lose a four-star wanted level together with your partner."
+   ],
+   [
+    "Retail therapy",
+    "Rob 3 stores in a row with your partner without losing your wanted level."
+   ],
+   [
+    "Sharp eye",
+    "Discover 100 vehicles."
+   ],
+   [
+    "Quick draw",
+    "Take out 5 enemies in a single use of combat focus."
+   ],
+   [
+    "Catch me if you can",
+    "Take off from the airport without permission."
+   ],
+   [
+    "Tank expert",
+    "Things get hot inside a Rhino."
+   ],
+   [
+    "Invisible",
+    "Rob a jewelry store without being spotted."
+   ],
+   [
+    "Maximum withdrawal",
+    "Rob 5 bank vaults and get away."
+   ],
+   [
+    "Classic blitz",
+    "Rob an armored truck and get away."
+   ],
+   [
+    "State of good vibes",
+    "Visit every part of the state."
+   ],
+   [
+    "Pest control",
+    "Rob a hideout of every gang."
+   ],
+   [
+    "In the beginning…",
+    "Have a cocktail with a view of Ocean Beach."
+   ],
+   [
+    "Major renovation",
+    "Leave a car dealership through its window."
+   ],
+   [
+    "Let's go bowling",
+    "Clear out the Colts' bowling alley."
+   ],
+   [
+    "Personal best",
+    "A round for two."
+   ],
+   [
+    "Judge by actions",
+    "Choices made, good and bad."
+   ],
+   [
+    "Just unlucky",
+    "The second attempt."
+   ],
+   [
+    "The truth is out there",
+    "What was that?"
+   ],
+   [
+    "Bowling pins",
+    "Knock down pedestrians while driving past."
+   ],
+   [
+    "Every penny counts",
+    "Launder $250,000 of marked bills through contacts."
+   ],
+   [
+    "Big spender",
+    "Spend $100,000 in stores."
+   ],
+   [
+    "Little boxes",
+    "Buy every garage for sale."
+   ],
+   [
+    "I'll be there soon",
+    "Register 10 vehicles with the Scooter Bros app."
+   ]
+  ],
+  "cs": [
+   [
+    "Jako v ráji",
+    "Dokonči misi „Big Catch“."
+   ],
+   [
+    "Ztracený ráj",
+    "Dokonči kapitolu 1."
+   ],
+   [
+    "Sex, večírky a špinavé peníze",
+    "Dokonči kapitolu 2."
+   ],
+   [
+    "Vice City, zlato!",
+    "Dokonči kapitolu 3."
+   ],
+   [
+    "Jsem na vrcholu světa, mami",
+    "Dokonči kapitolu 4."
+   ],
+   [
+    "Vědět, kdy přestat",
+    "Dokonči poslední příběhovou misi."
+   ],
+   [
+    "Věříš mi?",
+    "Dokonči misi „Morning Exercise“."
+   ],
+   [
+    "Vybrat banku",
+    "Dokonči misi „Cartel Heist“."
+   ],
+   [
+    "Rodinné záležitosti",
+    "Dokonči misi „Adult Games“."
+   ],
+   [
+    "Změň desku",
+    "Dokonči misi „Main Attraction“."
+   ],
+   [
+    "Předletová příprava",
+    "Dokonči misi se zúčtováním na letišti."
+   ],
+   [
+    "Sněhová bouře",
+    "Dokonči misi „Operation Animal Fury“."
+   ],
+   [
+    "Dlouhá cesta",
+    "Dosáhni 100% dokončení."
+   ],
+   [
+    "Kaskadéři",
+    "Předveď 250 kaskadérských kousků."
+   ],
+   [
+    "Široké zájmy",
+    "Vyzkoušej každý druh aktivity aspoň jednou."
+   ],
+   [
+    "Střelec",
+    "Získej zlato ve všech výzvách na střelnici."
+   ],
+   [
+    "Top Fun",
+    "Vyhraj všechny závody Top Fun."
+   ],
+   [
+    "Peníze, ne sláva",
+    "Vyhraj 20 různých závodů."
+   ],
+   [
+    "Na háčku",
+    "Poraz Cala v rybářské soutěži."
+   ],
+   [
+    "Šikovné ruce",
+    "Dohraj hru na arkádovém automatu."
+   ],
+   [
+    "Cesta k nápravě",
+    "Dokonči Andyho poslední misi."
+   ],
+   [
+    "Budeme potřebovat větší loď",
+    "Dokonči Kentonovu poslední misi."
+   ],
+   [
+    "Osamělý jezdec",
+    "Dokonči Billyho poslední misi."
+   ],
+   [
+    "Cizinci a podivíni",
+    "Dokonči 8 řad misí pro místní obyvatele."
+   ],
+   [
+    "Nabídka a poptávka",
+    "Dokonči Randyho poslední misi."
+   ],
+   [
+    "Pořád dokola",
+    "Dokonči Tyroneovu poslední misi."
+   ],
+   [
+    "Víc pozitivity",
+    "Medituj na všech místech k meditaci."
+   ],
+   [
+    "Férová hra",
+    "Ulov pro Breta jedinečné zvíře."
+   ],
+   [
+    "Ruce pryč od balíčku",
+    "Nasbírej 3 kompletní sady sběratelských karet."
+   ],
+   [
+    "Sondování",
+    "Použij aplikaci WAiNK na 100 místech."
+   ],
+   [
+    "Na závěr",
+    "Dokonči 50 výzev."
+   ],
+   [
+    "Horký pár",
+    "Setřes se svým partnerem čtyřhvězdičkové pátrání."
+   ],
+   [
+    "Nákupní terapie",
+    "Vyloupi se svým partnerem 3 obchody za sebou, aniž bys přišel o úroveň pátrání."
+   ],
+   [
+    "Bystré oko",
+    "Objev 100 vozidel."
+   ],
+   [
+    "Rychlá ruka",
+    "Vyřaď 5 nepřátel během jednoho použití bojového soustředění."
+   ],
+   [
+    "Chyť mě, jestli to dokážeš",
+    "Vzlétni z letiště bez povolení."
+   ],
+   [
+    "Expert na tanky",
+    "V Rhinu bývá horko."
+   ],
+   [
+    "Neviditelný",
+    "Vyloupi klenotnictví, aniž by tě někdo zahlédl."
+   ],
+   [
+    "Maximální výběr",
+    "Vyloupi 5 bankovních trezorů a uteč."
+   ],
+   [
+    "Bleskový přepad",
+    "Vyloupi obrněný vůz a uteč."
+   ],
+   [
+    "Stát dobré nálady",
+    "Navštiv každou část státu."
+   ],
+   [
+    "Hubení škůdců",
+    "Vyloupi úkryt každého gangu."
+   ],
+   [
+    "Na počátku…",
+    "Dej si koktejl s výhledem na Ocean Beach."
+   ],
+   [
+    "Velká rekonstrukce",
+    "Vyjeď z autosalonu přes výlohu."
+   ],
+   [
+    "Jdeme na bowling",
+    "Vyčisti bowlingovou hernu Coltů."
+   ],
+   [
+    "Osobní rekord",
+    "Kolo pro dva."
+   ],
+   [
+    "Suďte podle činů",
+    "Rozhodnutí, dobrá i špatná."
+   ],
+   [
+    "Prostě smůla",
+    "Druhý pokus."
+   ],
+   [
+    "Pravda je někde tam venku",
+    "Co to bylo?"
+   ],
+   [
+    "Kuželky",
+    "Poraž chodce, když kolem nich projíždíš."
+   ],
+   [
+    "Každý cent se počítá",
+    "Vyper přes známé 250 000 $ v označených bankovkách."
+   ],
+   [
+    "Rozhazovač",
+    "Utrať 100 000 $ v obchodech."
+   ],
+   [
+    "Malé krabičky",
+    "Kup všechny garáže na prodej."
+   ],
+   [
+    "Hned tam budu",
+    "Zaregistruj 10 vozidel v aplikaci Scooter Bros."
+   ]
+  ],
+  "de": [
+   [
+    "Wie im Paradies",
+    "Schließe die Mission „Big Catch“ ab."
+   ],
+   [
+    "Verlorenes Paradies",
+    "Beende Kapitel 1."
+   ],
+   [
+    "Sex, Partys und schmutziges Geld",
+    "Beende Kapitel 2."
+   ],
+   [
+    "Vice City, Baby!",
+    "Beende Kapitel 3."
+   ],
+   [
+    "Ich bin ganz oben, Mama",
+    "Beende Kapitel 4."
+   ],
+   [
+    "Man muss wissen, wann Schluss ist",
+    "Beende die letzte Story-Mission."
+   ],
+   [
+    "Vertraust du mir?",
+    "Schließe die Mission „Morning Exercise“ ab."
+   ],
+   [
+    "Die Bank sprengen",
+    "Schließe die Mission „Cartel Heist“ ab."
+   ],
+   [
+    "Familiensache",
+    "Schließe die Mission „Adult Games“ ab."
+   ],
+   [
+    "Wechsle die Platte",
+    "Schließe die Mission „Main Attraction“ ab."
+   ],
+   [
+    "Flugvorbereitung",
+    "Schließe die Mission mit dem Showdown am Flughafen ab."
+   ],
+   [
+    "Schneesturm",
+    "Schließe die Mission „Operation Animal Fury“ ab."
+   ],
+   [
+    "Der lange Weg",
+    "Erreiche 100 % Spielfortschritt."
+   ],
+   [
+    "Stunt-Fans",
+    "Schaffe 250 Stunts."
+   ],
+   [
+    "Vielseitige Interessen",
+    "Probiere jede Art von Aktivität mindestens einmal aus."
+   ],
+   [
+    "Scharfschütze",
+    "Hole Gold in jeder Schießstand-Herausforderung."
+   ],
+   [
+    "Top Fun",
+    "Gewinne jedes Top-Fun-Rennen."
+   ],
+   [
+    "Geld statt Ruhm",
+    "Gewinne 20 verschiedene Rennen."
+   ],
+   [
+    "An der Angel",
+    "Schlage Cal im Angelwettbewerb."
+   ],
+   [
+    "Geschickte Hände",
+    "Spiele ein Spiel an einem Arcade-Automaten durch."
+   ],
+   [
+    "Weg zur Rehabilitation",
+    "Schließe Andys letzte Mission ab."
+   ],
+   [
+    "Wir brauchen ein größeres Boot",
+    "Schließe Kentons letzte Mission ab."
+   ],
+   [
+    "Einsamer Reiter",
+    "Schließe Billys letzte Mission ab."
+   ],
+   [
+    "Fremde und Sonderlinge",
+    "Schließe 8 Missionsreihen für Einwohner ab."
+   ],
+   [
+    "Angebot und Nachfrage",
+    "Schließe Randys letzte Mission ab."
+   ],
+   [
+    "Immer im Kreis",
+    "Schließe Tyrones letzte Mission ab."
+   ],
+   [
+    "Mehr Positivität",
+    "Meditiere an jedem Meditationsort."
+   ],
+   [
+    "Faires Spiel",
+    "Jage für Bret ein einzigartiges Tier."
+   ],
+   [
+    "Finger weg vom Kartendeck",
+    "Sammle 3 vollständige Sätze Sammelkarten."
+   ],
+   [
+    "Sondierung",
+    "Nutze die WAiNK-App an 100 Orten."
+   ],
+   [
+    "Zu guter Letzt",
+    "Schließe 50 Herausforderungen ab."
+   ],
+   [
+    "Heißes Paar",
+    "Werde mit deinem Partner einen Vier-Sterne-Fahndungslevel los."
+   ],
+   [
+    "Shoppingtherapie",
+    "Raube mit deinem Partner 3 Läden nacheinander aus, ohne den Fahndungslevel zu verlieren."
+   ],
+   [
+    "Scharfes Auge",
+    "Entdecke 100 Fahrzeuge."
+   ],
+   [
+    "Schneller Abzug",
+    "Schalte mit einem Einsatz des Kampffokus 5 Gegner aus."
+   ],
+   [
+    "Fang mich, wenn du kannst",
+    "Starte ohne Erlaubnis vom Flughafen."
+   ],
+   [
+    "Panzerexperte",
+    "In einem Rhino wird es heiß."
+   ],
+   [
+    "Unsichtbar",
+    "Raube ein Juweliergeschäft aus, ohne entdeckt zu werden."
+   ],
+   [
+    "Maximale Auszahlung",
+    "Raube 5 Banktresore aus und entkomme."
+   ],
+   [
+    "Blitzüberfall",
+    "Raube einen Geldtransporter aus und entkomme."
+   ],
+   [
+    "Staat der guten Laune",
+    "Besuche jeden Teil des Staates."
+   ],
+   [
+    "Schädlingsbekämpfung",
+    "Raube ein Versteck jeder Gang aus."
+   ],
+   [
+    "Am Anfang…",
+    "Trinke einen Cocktail mit Blick auf Ocean Beach."
+   ],
+   [
+    "Große Renovierung",
+    "Verlasse ein Autohaus durch sein Schaufenster."
+   ],
+   [
+    "Lass uns bowlen",
+    "Räume die Bowlingbahn der Colts."
+   ],
+   [
+    "Persönlicher Rekord",
+    "Eine Runde für zwei."
+   ],
+   [
+    "Taten zählen",
+    "Entscheidungen, gute und schlechte."
+   ],
+   [
+    "Einfach Pech gehabt",
+    "Der zweite Versuch."
+   ],
+   [
+    "Die Wahrheit ist irgendwo da draußen",
+    "Was war das?"
+   ],
+   [
+    "Bowlingkegel",
+    "Fahre an Passanten vorbei und wirf sie um."
+   ],
+   [
+    "Jeder Cent zählt",
+    "Wasche über Kontakte 250.000 $ markierter Scheine."
+   ],
+   [
+    "Großzügiger Käufer",
+    "Gib 100.000 $ in Läden aus."
+   ],
+   [
+    "Kleine Kisten",
+    "Kaufe jede angebotene Garage."
+   ],
+   [
+    "Bin gleich da",
+    "Registriere 10 Fahrzeuge mit der Scooter-Bros-App."
+   ]
+  ],
+  "es": [
+   [
+    "Como en el paraíso",
+    "Completa la misión «Big Catch»."
+   ],
+   [
+    "Paraíso perdido",
+    "Termina el capítulo 1."
+   ],
+   [
+    "Sexo, fiestas y dinero sucio",
+    "Termina el capítulo 2."
+   ],
+   [
+    "¡Vice City, nena!",
+    "Termina el capítulo 3."
+   ],
+   [
+    "Estoy en la cima del mundo, mamá",
+    "Termina el capítulo 4."
+   ],
+   [
+    "Hay que saber cuándo retirarse",
+    "Termina la última misión de la historia."
+   ],
+   [
+    "¿Confías en mí?",
+    "Completa la misión «Morning Exercise»."
+   ],
+   [
+    "Rompe la banca",
+    "Completa la misión «Cartel Heist»."
+   ],
+   [
+    "Asuntos de familia",
+    "Completa la misión «Adult Games»."
+   ],
+   [
+    "Cambia el disco",
+    "Completa la misión «Main Attraction»."
+   ],
+   [
+    "Preparación para el vuelo",
+    "Completa la misión del enfrentamiento en el aeropuerto."
+   ],
+   [
+    "Tormenta de nieve",
+    "Completa la misión «Operation Animal Fury»."
+   ],
+   [
+    "El largo camino",
+    "Alcanza el 100 % de progreso."
+   ],
+   [
+    "Amantes de las acrobacias",
+    "Haz 250 acrobacias."
+   ],
+   [
+    "Intereses variados",
+    "Prueba cada tipo de actividad al menos una vez."
+   ],
+   [
+    "Tirador",
+    "Consigue oro en todos los desafíos del campo de tiro."
+   ],
+   [
+    "Top Fun",
+    "Gana todas las carreras Top Fun."
+   ],
+   [
+    "Dinero, no fama",
+    "Gana 20 carreras distintas."
+   ],
+   [
+    "Picó el anzuelo",
+    "Vence a Cal en el concurso de pesca."
+   ],
+   [
+    "Manos hábiles",
+    "Termina una partida en una máquina recreativa."
+   ],
+   [
+    "Camino a la rehabilitación",
+    "Completa la última misión de Andy."
+   ],
+   [
+    "Necesitaremos un barco más grande",
+    "Completa la última misión de Kenton."
+   ],
+   [
+    "Jinete solitario",
+    "Completa la última misión de Billy."
+   ],
+   [
+    "Extraños y excéntricos",
+    "Completa 8 cadenas de misiones de vecinos."
+   ],
+   [
+    "Oferta y demanda",
+    "Completa la última misión de Randy."
+   ],
+   [
+    "Vueltas y más vueltas",
+    "Completa la última misión de Tyrone."
+   ],
+   [
+    "Más positividad",
+    "Medita en todos los lugares de meditación."
+   ],
+   [
+    "Juego limpio",
+    "Caza un animal único para Bret."
+   ],
+   [
+    "No toques la baraja",
+    "Reúne 3 colecciones completas de cartas."
+   ],
+   [
+    "Sondeo",
+    "Usa la app WAiNK en 100 lugares."
+   ],
+   [
+    "Por último",
+    "Completa 50 desafíos."
+   ],
+   [
+    "Pareja ardiente",
+    "Pierde un nivel de búsqueda de cuatro estrellas junto a tu pareja."
+   ],
+   [
+    "Terapia de compras",
+    "Roba 3 tiendas seguidas con tu pareja sin perder el nivel de búsqueda."
+   ],
+   [
+    "Ojo agudo",
+    "Descubre 100 vehículos."
+   ],
+   [
+    "Gatillo rápido",
+    "Abate a 5 enemigos en un solo uso del enfoque de combate."
+   ],
+   [
+    "Atrápame si puedes",
+    "Despega del aeropuerto sin permiso."
+   ],
+   [
+    "Experto en tanques",
+    "Dentro de un Rhino hace calor."
+   ],
+   [
+    "Invisible",
+    "Roba una joyería sin que te detecten."
+   ],
+   [
+    "Retirada máxima",
+    "Roba 5 cámaras acorazadas y escapa."
+   ],
+   [
+    "Ataque relámpago",
+    "Roba un furgón blindado y escapa."
+   ],
+   [
+    "Estado de buenas vibraciones",
+    "Visita todas las zonas del estado."
+   ],
+   [
+    "Control de plagas",
+    "Roba un escondite de cada banda."
+   ],
+   [
+    "En el principio…",
+    "Tómate un cóctel con vistas a Ocean Beach."
+   ],
+   [
+    "Reforma integral",
+    "Sal de un concesionario atravesando el escaparate."
+   ],
+   [
+    "Vamos a los bolos",
+    "Limpia la bolera de los Colts."
+   ],
+   [
+    "Récord personal",
+    "Una ronda para dos."
+   ],
+   [
+    "Juzga por los hechos",
+    "Decisiones, buenas y malas."
+   ],
+   [
+    "Solo mala suerte",
+    "El segundo intento."
+   ],
+   [
+    "La verdad está ahí fuera",
+    "¿Qué ha sido eso?"
+   ],
+   [
+    "Bolos",
+    "Derriba peatones al pasar con el coche."
+   ],
+   [
+    "Cada centavo cuenta",
+    "Blanquea 250 000 $ en billetes marcados a través de contactos."
+   ],
+   [
+    "Gran derrochador",
+    "Gasta 100 000 $ en tiendas."
+   ],
+   [
+    "Cajitas",
+    "Compra todos los garajes en venta."
+   ],
+   [
+    "Ya voy",
+    "Registra 10 vehículos con la app Scooter Bros."
+   ]
+  ],
+  "fr": [
+   [
+    "Comme au paradis",
+    "Terminez la mission « Big Catch »."
+   ],
+   [
+    "Paradis perdu",
+    "Terminez le chapitre 1."
+   ],
+   [
+    "Sexe, fêtes et argent sale",
+    "Terminez le chapitre 2."
+   ],
+   [
+    "Vice City, bébé !",
+    "Terminez le chapitre 3."
+   ],
+   [
+    "Je suis au sommet du monde, maman",
+    "Terminez le chapitre 4."
+   ],
+   [
+    "Savoir s’arrêter",
+    "Terminez la dernière mission de l’histoire."
+   ],
+   [
+    "Tu me fais confiance ?",
+    "Terminez la mission « Morning Exercise »."
+   ],
+   [
+    "Faire sauter la banque",
+    "Terminez la mission « Cartel Heist »."
+   ],
+   [
+    "Affaires de famille",
+    "Terminez la mission « Adult Games »."
+   ],
+   [
+    "Change de disque",
+    "Terminez la mission « Main Attraction »."
+   ],
+   [
+    "Préparation au vol",
+    "Terminez la mission de l’affrontement à l’aéroport."
+   ],
+   [
+    "Tempête de neige",
+    "Terminez la mission « Operation Animal Fury »."
+   ],
+   [
+    "La longue route",
+    "Atteignez 100 % de progression."
+   ],
+   [
+    "Fans de cascades",
+    "Réussissez 250 cascades."
+   ],
+   [
+    "Intérêts variés",
+    "Essayez chaque type d’activité au moins une fois."
+   ],
+   [
+    "Tireur d’élite",
+    "Obtenez l’or dans tous les défis du stand de tir."
+   ],
+   [
+    "Top Fun",
+    "Remportez toutes les courses Top Fun."
+   ],
+   [
+    "L’argent, pas la gloire",
+    "Remportez 20 courses différentes."
+   ],
+   [
+    "À l’hameçon",
+    "Battez Cal au concours de pêche."
+   ],
+   [
+    "Mains habiles",
+    "Terminez une partie sur une borne d’arcade."
+   ],
+   [
+    "Sur la voie de la réinsertion",
+    "Terminez la dernière mission d’Andy."
+   ],
+   [
+    "Il nous faut un plus grand bateau",
+    "Terminez la dernière mission de Kenton."
+   ],
+   [
+    "Cavalier solitaire",
+    "Terminez la dernière mission de Billy."
+   ],
+   [
+    "Étrangers et excentriques",
+    "Terminez 8 séries de missions pour des habitants."
+   ],
+   [
+    "Offre et demande",
+    "Terminez la dernière mission de Randy."
+   ],
+   [
+    "En rond",
+    "Terminez la dernière mission de Tyrone."
+   ],
+   [
+    "Plus de positivité",
+    "Méditez à chaque lieu de méditation."
+   ],
+   [
+    "Franc-jeu",
+    "Chassez un animal unique pour Bret."
+   ],
+   [
+    "Ne touchez pas au jeu de cartes",
+    "Réunissez 3 séries complètes de cartes à collectionner."
+   ],
+   [
+    "Sondage",
+    "Utilisez l’appli WAiNK à 100 endroits."
+   ],
+   [
+    "Dernier point",
+    "Terminez 50 défis."
+   ],
+   [
+    "Couple de choc",
+    "Semez un niveau de recherche quatre étoiles avec votre partenaire."
+   ],
+   [
+    "Shopping thérapeutique",
+    "Braquez 3 magasins d’affilée avec votre partenaire sans perdre votre niveau de recherche."
+   ],
+   [
+    "Œil de lynx",
+    "Découvrez 100 véhicules."
+   ],
+   [
+    "Tir rapide",
+    "Éliminez 5 ennemis en une seule utilisation de la concentration de combat."
+   ],
+   [
+    "Attrape-moi si tu peux",
+    "Décollez de l’aéroport sans autorisation."
+   ],
+   [
+    "Expert en chars",
+    "Il fait chaud dans un Rhino."
+   ],
+   [
+    "Invisible",
+    "Braquez une bijouterie sans vous faire repérer."
+   ],
+   [
+    "Retrait maximal",
+    "Braquez 5 chambres fortes et échappez-vous."
+   ],
+   [
+    "Attaque éclair",
+    "Braquez un fourgon blindé et échappez-vous."
+   ],
+   [
+    "État de bonnes vibrations",
+    "Visitez chaque région de l’État."
+   ],
+   [
+    "Lutte antiparasitaire",
+    "Braquez une planque de chaque gang."
+   ],
+   [
+    "Au commencement…",
+    "Buvez un cocktail avec vue sur Ocean Beach."
+   ],
+   [
+    "Grande rénovation",
+    "Sortez d’une concession par la vitrine."
+   ],
+   [
+    "Allons au bowling",
+    "Nettoyez le bowling des Colts."
+   ],
+   [
+    "Record personnel",
+    "Une tournée pour deux."
+   ],
+   [
+    "Jugez aux actes",
+    "Des choix, bons et mauvais."
+   ],
+   [
+    "Pas de chance",
+    "La deuxième tentative."
+   ],
+   [
+    "La vérité est ailleurs",
+    "C’était quoi, ça ?"
+   ],
+   [
+    "Quilles",
+    "Renversez des passants en passant en voiture."
+   ],
+   [
+    "Chaque centime compte",
+    "Blanchissez 250 000 $ en billets marqués via des contacts."
+   ],
+   [
+    "Grand dépensier",
+    "Dépensez 100 000 $ dans les magasins."
+   ],
+   [
+    "Petites boîtes",
+    "Achetez tous les garages en vente."
+   ],
+   [
+    "J’arrive bientôt",
+    "Enregistrez 10 véhicules avec l’appli Scooter Bros."
+   ]
+  ],
+  "it": [
+   [
+    "Come in paradiso",
+    "Completa la missione “Big Catch”."
+   ],
+   [
+    "Paradiso perduto",
+    "Termina il capitolo 1."
+   ],
+   [
+    "Sesso, feste e soldi sporchi",
+    "Termina il capitolo 2."
+   ],
+   [
+    "Vice City, baby!",
+    "Termina il capitolo 3."
+   ],
+   [
+    "Sono in cima al mondo, mamma",
+    "Termina il capitolo 4."
+   ],
+   [
+    "Sapere quando smettere",
+    "Termina l’ultima missione della storia."
+   ],
+   [
+    "Ti fidi di me?",
+    "Completa la missione “Morning Exercise”."
+   ],
+   [
+    "Fai saltare il banco",
+    "Completa la missione “Cartel Heist”."
+   ],
+   [
+    "Affari di famiglia",
+    "Completa la missione “Adult Games”."
+   ],
+   [
+    "Cambia disco",
+    "Completa la missione “Main Attraction”."
+   ],
+   [
+    "Preparazione al volo",
+    "Completa la missione dello scontro all’aeroporto."
+   ],
+   [
+    "Tempesta di neve",
+    "Completa la missione “Operation Animal Fury”."
+   ],
+   [
+    "La lunga strada",
+    "Raggiungi il 100% di completamento."
+   ],
+   [
+    "Appassionati di acrobazie",
+    "Esegui 250 acrobazie."
+   ],
+   [
+    "Interessi vari",
+    "Prova ogni tipo di attività almeno una volta."
+   ],
+   [
+    "Tiratore scelto",
+    "Ottieni l’oro in tutte le sfide del poligono di tiro."
+   ],
+   [
+    "Top Fun",
+    "Vinci tutte le gare Top Fun."
+   ],
+   [
+    "Soldi, non fama",
+    "Vinci 20 gare diverse."
+   ],
+   [
+    "All’amo",
+    "Batti Cal nella gara di pesca."
+   ],
+   [
+    "Mani abili",
+    "Finisci una partita a un cabinato arcade."
+   ],
+   [
+    "La via della riabilitazione",
+    "Completa l’ultima missione di Andy."
+   ],
+   [
+    "Ci servirà una barca più grande",
+    "Completa l’ultima missione di Kenton."
+   ],
+   [
+    "Cavaliere solitario",
+    "Completa l’ultima missione di Billy."
+   ],
+   [
+    "Sconosciuti ed eccentrici",
+    "Completa 8 catene di missioni per gli abitanti."
+   ],
+   [
+    "Domanda e offerta",
+    "Completa l’ultima missione di Randy."
+   ],
+   [
+    "Gira e rigira",
+    "Completa l’ultima missione di Tyrone."
+   ],
+   [
+    "Più positività",
+    "Medita in tutti i luoghi di meditazione."
+   ],
+   [
+    "Gioco leale",
+    "Caccia un animale unico per Bret."
+   ],
+   [
+    "Non toccare il mazzo",
+    "Raccogli 3 serie complete di carte collezionabili."
+   ],
+   [
+    "Sondaggio",
+    "Usa l’app WAiNK in 100 luoghi."
+   ],
+   [
+    "Ultimo ma non meno importante",
+    "Completa 50 sfide."
+   ],
+   [
+    "Coppia bollente",
+    "Seminate un livello di ricercato a quattro stelle insieme al tuo partner."
+   ],
+   [
+    "Shopping terapeutico",
+    "Rapina 3 negozi di fila con il tuo partner senza perdere il livello di ricercato."
+   ],
+   [
+    "Occhio di falco",
+    "Scopri 100 veicoli."
+   ],
+   [
+    "Grilletto rapido",
+    "Elimina 5 nemici con un solo uso della concentrazione in combattimento."
+   ],
+   [
+    "Prendimi se ci riesci",
+    "Decolla dall’aeroporto senza permesso."
+   ],
+   [
+    "Esperto di carri armati",
+    "Dentro un Rhino fa caldo."
+   ],
+   [
+    "Invisibile",
+    "Rapina una gioielleria senza farti scoprire."
+   ],
+   [
+    "Prelievo massimo",
+    "Rapina 5 caveau di banche e scappa."
+   ],
+   [
+    "Colpo lampo",
+    "Rapina un furgone portavalori e scappa."
+   ],
+   [
+    "Stato di buone vibrazioni",
+    "Visita ogni zona dello stato."
+   ],
+   [
+    "Disinfestazione",
+    "Rapina un nascondiglio di ogni gang."
+   ],
+   [
+    "In principio…",
+    "Bevi un cocktail con vista su Ocean Beach."
+   ],
+   [
+    "Grande ristrutturazione",
+    "Esci da una concessionaria sfondando la vetrina."
+   ],
+   [
+    "Andiamo a giocare a bowling",
+    "Ripulisci il bowling dei Colts."
+   ],
+   [
+    "Record personale",
+    "Un giro per due."
+   ],
+   [
+    "Giudica dalle azioni",
+    "Scelte, buone e cattive."
+   ],
+   [
+    "Solo sfortuna",
+    "Il secondo tentativo."
+   ],
+   [
+    "La verità è là fuori",
+    "Che cos’era?"
+   ],
+   [
+    "Birilli",
+    "Investi dei passanti mentre passi in auto."
+   ],
+   [
+    "Ogni centesimo conta",
+    "Ricicla 250.000 $ di banconote segnate tramite contatti."
+   ],
+   [
+    "Spendaccione",
+    "Spendi 100.000 $ nei negozi."
+   ],
+   [
+    "Scatolette",
+    "Compra tutti i garage in vendita."
+   ],
+   [
+    "Arrivo subito",
+    "Registra 10 veicoli con l’app Scooter Bros."
+   ]
+  ],
+  "pl": [
+   [
+    "Jak w raju",
+    "Ukończ misję „Big Catch”."
+   ],
+   [
+    "Utracony raj",
+    "Ukończ rozdział 1."
+   ],
+   [
+    "Seks, imprezy i brudne pieniądze",
+    "Ukończ rozdział 2."
+   ],
+   [
+    "Vice City, bejbi!",
+    "Ukończ rozdział 3."
+   ],
+   [
+    "Jestem na szczycie świata, mamo",
+    "Ukończ rozdział 4."
+   ],
+   [
+    "Wiedz, kiedy odpuścić",
+    "Ukończ ostatnią misję fabularną."
+   ],
+   [
+    "Ufasz mi?",
+    "Ukończ misję „Morning Exercise”."
+   ],
+   [
+    "Rozbij bank",
+    "Ukończ misję „Cartel Heist”."
+   ],
+   [
+    "Sprawy rodzinne",
+    "Ukończ misję „Adult Games”."
+   ],
+   [
+    "Zmień płytę",
+    "Ukończ misję „Main Attraction”."
+   ],
+   [
+    "Przygotowanie do lotu",
+    "Ukończ misję starcia na lotnisku."
+   ],
+   [
+    "Śnieżyca",
+    "Ukończ misję „Operation Animal Fury”."
+   ],
+   [
+    "Długa droga",
+    "Osiągnij 100% ukończenia gry."
+   ],
+   [
+    "Miłośnicy akrobacji",
+    "Wykonaj 250 akrobacji."
+   ],
+   [
+    "Szerokie zainteresowania",
+    "Spróbuj każdego rodzaju aktywności przynajmniej raz."
+   ],
+   [
+    "Strzelec wyborowy",
+    "Zdobądź złoto we wszystkich wyzwaniach na strzelnicy."
+   ],
+   [
+    "Top Fun",
+    "Wygraj wszystkie wyścigi Top Fun."
+   ],
+   [
+    "Pieniądze, nie sława",
+    "Wygraj 20 różnych wyścigów."
+   ],
+   [
+    "Na haczyku",
+    "Pokonaj Cala w zawodach wędkarskich."
+   ],
+   [
+    "Zręczne ręce",
+    "Ukończ grę na automacie arcade."
+   ],
+   [
+    "Droga do rehabilitacji",
+    "Ukończ ostatnią misję Andy’ego."
+   ],
+   [
+    "Potrzebujemy większej łodzi",
+    "Ukończ ostatnią misję Kentona."
+   ],
+   [
+    "Samotny jeździec",
+    "Ukończ ostatnią misję Billy’ego."
+   ],
+   [
+    "Nieznajomi i dziwacy",
+    "Ukończ 8 serii misji dla mieszkańców."
+   ],
+   [
+    "Podaż i popyt",
+    "Ukończ ostatnią misję Randy’ego."
+   ],
+   [
+    "W kółko",
+    "Ukończ ostatnią misję Tyrone’a."
+   ],
+   [
+    "Więcej pozytywności",
+    "Medytuj we wszystkich miejscach do medytacji."
+   ],
+   [
+    "Uczciwa gra",
+    "Upoluj wyjątkowe zwierzę dla Breta."
+   ],
+   [
+    "Ręce precz od talii",
+    "Zbierz 3 pełne zestawy kart kolekcjonerskich."
+   ],
+   [
+    "Sondowanie",
+    "Użyj aplikacji WAiNK w 100 miejscach."
+   ],
+   [
+    "Na koniec",
+    "Ukończ 50 wyzwań."
+   ],
+   [
+    "Gorąca para",
+    "Zgub czterogwiazdkowy poziom poszukiwań razem z partnerem."
+   ],
+   [
+    "Terapia zakupowa",
+    "Obrabuj z partnerem 3 sklepy z rzędu, nie tracąc poziomu poszukiwań."
+   ],
+   [
+    "Bystry wzrok",
+    "Odkryj 100 pojazdów."
+   ],
+   [
+    "Szybki spust",
+    "Wyeliminuj 5 wrogów podczas jednego użycia skupienia bojowego."
+   ],
+   [
+    "Złap mnie, jeśli potrafisz",
+    "Wystartuj z lotniska bez pozwolenia."
+   ],
+   [
+    "Ekspert od czołgów",
+    "W Rhino robi się gorąco."
+   ],
+   [
+    "Niewidzialny",
+    "Obrabuj jubilera, nie dając się zauważyć."
+   ],
+   [
+    "Maksymalna wypłata",
+    "Obrabuj 5 skarbców bankowych i uciekaj."
+   ],
+   [
+    "Błyskawiczny napad",
+    "Obrabuj furgonetkę z pieniędzmi i uciekaj."
+   ],
+   [
+    "Stan dobrych wibracji",
+    "Odwiedź każdą część stanu."
+   ],
+   [
+    "Zwalczanie szkodników",
+    "Obrabuj kryjówkę każdego gangu."
+   ],
+   [
+    "Na początku…",
+    "Wypij koktajl z widokiem na Ocean Beach."
+   ],
+   [
+    "Wielki remont",
+    "Wyjedź z salonu samochodowego przez witrynę."
+   ],
+   [
+    "Chodźmy na kręgle",
+    "Oczyść kręgielnię Coltów."
+   ],
+   [
+    "Rekord osobisty",
+    "Kolejka dla dwojga."
+   ],
+   [
+    "Oceniaj po czynach",
+    "Wybory, dobre i złe."
+   ],
+   [
+    "Po prostu pech",
+    "Druga próba."
+   ],
+   [
+    "Prawda jest gdzieś tam",
+    "Co to było?"
+   ],
+   [
+    "Kręgle",
+    "Potrącaj przechodniów, przejeżdżając obok."
+   ],
+   [
+    "Każdy grosz się liczy",
+    "Wypierz przez kontakty 250 000 $ w oznaczonych banknotach."
+   ],
+   [
+    "Rozrzutnik",
+    "Wydaj 100 000 $ w sklepach."
+   ],
+   [
+    "Małe pudełka",
+    "Kup wszystkie garaże na sprzedaż."
+   ],
+   [
+    "Zaraz będę",
+    "Zarejestruj 10 pojazdów w aplikacji Scooter Bros."
+   ]
+  ],
+  "pt-BR": [
+   [
+    "Como no paraíso",
+    "Conclua a missão “Big Catch”."
+   ],
+   [
+    "Paraíso perdido",
+    "Termine o capítulo 1."
+   ],
+   [
+    "Sexo, festas e dinheiro sujo",
+    "Termine o capítulo 2."
+   ],
+   [
+    "Vice City, bebê!",
+    "Termine o capítulo 3."
+   ],
+   [
+    "Estou no topo do mundo, mãe",
+    "Termine o capítulo 4."
+   ],
+   [
+    "Saiba a hora de sair",
+    "Termine a última missão da história."
+   ],
+   [
+    "Você confia em mim?",
+    "Conclua a missão “Morning Exercise”."
+   ],
+   [
+    "Quebre a banca",
+    "Conclua a missão “Cartel Heist”."
+   ],
+   [
+    "Assuntos de família",
+    "Conclua a missão “Adult Games”."
+   ],
+   [
+    "Mude o disco",
+    "Conclua a missão “Main Attraction”."
+   ],
+   [
+    "Preparação para o voo",
+    "Conclua a missão do confronto no aeroporto."
+   ],
+   [
+    "Tempestade de neve",
+    "Conclua a missão “Operation Animal Fury”."
+   ],
+   [
+    "A longa estrada",
+    "Alcance 100% de conclusão."
+   ],
+   [
+    "Loucos por manobras",
+    "Faça 250 acrobacias."
+   ],
+   [
+    "Interesses variados",
+    "Experimente cada tipo de atividade pelo menos uma vez."
+   ],
+   [
+    "Atirador",
+    "Ganhe ouro em todos os desafios do estande de tiro."
+   ],
+   [
+    "Top Fun",
+    "Vença todas as corridas Top Fun."
+   ],
+   [
+    "Dinheiro, não fama",
+    "Vença 20 corridas diferentes."
+   ],
+   [
+    "Pescaria certeira",
+    "Vença Cal na competição de pesca."
+   ],
+   [
+    "Mãos habilidosas",
+    "Termine uma partida em uma máquina de fliperama."
+   ],
+   [
+    "Caminho da reabilitação",
+    "Conclua a última missão de Andy."
+   ],
+   [
+    "Precisaremos de um barco maior",
+    "Conclua a última missão de Kenton."
+   ],
+   [
+    "Cavaleiro solitário",
+    "Conclua a última missão de Billy."
+   ],
+   [
+    "Estranhos e excêntricos",
+    "Conclua 8 cadeias de missões de moradores."
+   ],
+   [
+    "Oferta e demanda",
+    "Conclua a última missão de Randy."
+   ],
+   [
+    "Girando sem parar",
+    "Conclua a última missão de Tyrone."
+   ],
+   [
+    "Mais positividade",
+    "Medite em todos os locais de meditação."
+   ],
+   [
+    "Jogo limpo",
+    "Cace um animal único para Bret."
+   ],
+   [
+    "Não mexa no baralho",
+    "Junte 3 coleções completas de cartas colecionáveis."
+   ],
+   [
+    "Sondagem",
+    "Use o app WAiNK em 100 lugares."
+   ],
+   [
+    "Por último",
+    "Conclua 50 desafios."
+   ],
+   [
+    "Casal quente",
+    "Despiste um nível de procurado de quatro estrelas com seu parceiro."
+   ],
+   [
+    "Terapia de compras",
+    "Roube 3 lojas seguidas com seu parceiro sem perder o nível de procurado."
+   ],
+   [
+    "Olho treinado",
+    "Descubra 100 veículos."
+   ],
+   [
+    "Gatilho rápido",
+    "Elimine 5 inimigos em um único uso do foco de combate."
+   ],
+   [
+    "Prenda-me se puder",
+    "Decole do aeroporto sem permissão."
+   ],
+   [
+    "Amigo dos tanques",
+    "Dentro de um Rhino fica quente."
+   ],
+   [
+    "Invisível",
+    "Roube uma joalheria sem ser visto."
+   ],
+   [
+    "Saque máximo",
+    "Roube 5 cofres de banco e fuja."
+   ],
+   [
+    "Ataque relâmpago",
+    "Roube um carro-forte e fuja."
+   ],
+   [
+    "Estado de boas vibrações",
+    "Visite todas as regiões do estado."
+   ],
+   [
+    "Controle de pragas",
+    "Roube um esconderijo de cada gangue."
+   ],
+   [
+    "No começo…",
+    "Tome um coquetel com vista para Ocean Beach."
+   ],
+   [
+    "Reforma completa",
+    "Saia de uma concessionária pela vitrine."
+   ],
+   [
+    "Vamos jogar boliche",
+    "Limpe o boliche dos Colts."
+   ],
+   [
+    "Recorde pessoal",
+    "Uma rodada para dois."
+   ],
+   [
+    "Julgue pelas ações",
+    "Escolhas, boas e ruins."
+   ],
+   [
+    "Foi só azar",
+    "A segunda tentativa."
+   ],
+   [
+    "A verdade está por aí",
+    "O que foi isso?"
+   ],
+   [
+    "Pinos de boliche",
+    "Derrube pedestres ao passar de carro."
+   ],
+   [
+    "Cada centavo conta",
+    "Lave US$ 250.000 em notas marcadas por meio de contatos."
+   ],
+   [
+    "Gastador",
+    "Gaste US$ 100.000 em lojas."
+   ],
+   [
+    "Caixinhas",
+    "Compre todas as garagens à venda."
+   ],
+   [
+    "Estou chegando",
+    "Registre 10 veículos com o app Scooter Bros."
+   ]
+  ],
+  "ru": [
+   [
+    "Как в раю",
+    "Пройдите задание «Big Catch»."
+   ],
+   [
+    "Потерянный рай",
+    "Завершите главу 1."
+   ],
+   [
+    "С****и, жопы, наркоденьги",
+    "Завершите главу 2."
+   ],
+   [
+    "Вайс-Сити, детка!",
+    "Завершите главу 3."
+   ],
+   [
+    "Я на вершине мира, мам",
+    "Завершите главу 4."
+   ],
+   [
+    "Важно вовремя соскочить",
+    "Пройдите последнее сюжетное задание."
+   ],
+   [
+    "Ты веришь мне?",
+    "Пройдите задание «Morning Exercise»."
+   ],
+   [
+    "Сорвать банк",
+    "Пройдите задание «Cartel Heist»."
+   ],
+   [
+    "Дела семейные",
+    "Пройдите задание «Adult Games»."
+   ],
+   [
+    "Смени пластинку",
+    "Пройдите задание «Main Attraction»."
+   ],
+   [
+    "Предполётная подготовка",
+    "Пройдите задание с перестрелкой в аэропорту."
+   ],
+   [
+    "Снежная буря",
+    "Пройдите задание «Operation Animal Fury»."
+   ],
+   [
+    "Долгая дорога",
+    "Пройдите игру на 100%."
+   ],
+   [
+    "Лихачи и трюкачи",
+    "Выполните 250 трюков."
+   ],
+   [
+    "Широкий круг интересов",
+    "Попробуйте каждый вид занятий хотя бы раз."
+   ],
+   [
+    "Стрелок",
+    "Получите золото во всех испытаниях тира."
+   ],
+   [
+    "Top Fun",
+    "Победите во всех гонках Top Fun."
+   ],
+   [
+    "Зарабатывать надо деньги, а не признание",
+    "Победите в 20 разных гонках."
+   ],
+   [
+    "Снасть в масть",
+    "Обыграйте Кэла в соревновании по рыбалке."
+   ],
+   [
+    "Умелые руки",
+    "Пройдите игру на игровом автомате."
+   ],
+   [
+    "Путь к реабилитации",
+    "Пройдите последнее задание Энди."
+   ],
+   [
+    "Нам понадобится лодка побольше",
+    "Пройдите последнее задание Кентона."
+   ],
+   [
+    "Одинокий ездок",
+    "Пройдите последнее задание Билли."
+   ],
+   [
+    "Чудаки и прочие незнакомцы",
+    "Пройдите 8 цепочек заданий местных жителей."
+   ],
+   [
+    "Спрос и предложение",
+    "Пройдите последнее задание Рэнди."
+   ],
+   [
+    "Кручу-верчу!",
+    "Пройдите последнее задание Тайрона."
+   ],
+   [
+    "Больше позитива",
+    "Помедитируйте во всех местах для медитации."
+   ],
+   [
+    "Честная игра",
+    "Добудьте уникальное животное для Брета."
+   ],
+   [
+    "Колоду не трожь",
+    "Соберите 3 полных набора коллекционных карточек."
+   ],
+   [
+    "Зондирование",
+    "Используйте приложение WAiNK в 100 местах."
+   ],
+   [
+    "И напоследок",
+    "Пройдите 50 испытаний."
+   ],
+   [
+    "Знойная парочка",
+    "Вместе с партнёром уйдите от розыска в четыре звезды."
+   ],
+   [
+    "Терапевтический шопинг",
+    "Ограбьте с партнёром 3 магазина подряд, не теряя уровень розыска."
+   ],
+   [
+    "Намётанный глаз",
+    "Найдите 100 транспортных средств."
+   ],
+   [
+    "Скорострел",
+    "Уложите 5 врагов за одно применение боевой концентрации."
+   ],
+   [
+    "Поймай меня, если сможешь",
+    "Взлетите из аэропорта без разрешения."
+   ],
+   [
+    "С танками на ты",
+    "Внутри «носорога» жарко."
+   ],
+   [
+    "Невидимка",
+    "Ограбьте ювелирный магазин незамеченным."
+   ],
+   [
+    "Обналичивание по максимуму",
+    "Ограбьте 5 банковских хранилищ и скройтесь."
+   ],
+   [
+    "Классический блиц",
+    "Ограбьте инкассаторский фургон и скройтесь."
+   ],
+   [
+    "Штат приятных эмоций",
+    "Побывайте во всех частях штата."
+   ],
+   [
+    "Борьба с вредителями",
+    "Ограбьте притон каждой банды."
+   ],
+   [
+    "В начале…",
+    "Выпейте коктейль с видом на Ocean Beach."
+   ],
+   [
+    "Капитальный ремонт",
+    "Выедьте из автосалона через витрину."
+   ],
+   [
+    "Идём в боулинг",
+    "Зачистите боулинг «кольтов»."
+   ],
+   [
+    "Личный рекорд",
+    "Раунд на двоих."
+   ],
+   [
+    "Судите по делам",
+    "Решения, хорошие и плохие."
+   ],
+   [
+    "Просто не повезло",
+    "Вторая попытка."
+   ],
+   [
+    "Истина где-то рядом",
+    "Что это было?"
+   ],
+   [
+    "Кегли",
+    "Сбивайте прохожих, проезжая мимо."
+   ],
+   [
+    "Цент доллар бережёт",
+    "Отмойте через знакомых 250 000 $ меченых купюр."
+   ],
+   [
+    "Транжира",
+    "Потратьте 100 000 $ в магазинах."
+   ],
+   [
+    "Коробочки",
+    "Купите все продающиеся гаражи."
+   ],
+   [
+    "Я скоро буду, ждите",
+    "Зарегистрируйте 10 ТС в приложении Scooter Bros."
+   ]
+  ],
+  "tr": [
+   [
+    "Cennet gibi",
+    "“Big Catch” görevini tamamla."
+   ],
+   [
+    "Kayıp cennet",
+    "1. bölümü bitir."
+   ],
+   [
+    "Seks, partiler ve kara para",
+    "2. bölümü bitir."
+   ],
+   [
+    "Vice City, bebeğim!",
+    "3. bölümü bitir."
+   ],
+   [
+    "Dünyanın zirvesindeyim, anne",
+    "4. bölümü bitir."
+   ],
+   [
+    "Ne zaman bırakacağını bil",
+    "Son hikâye görevini bitir."
+   ],
+   [
+    "Bana güveniyor musun?",
+    "“Morning Exercise” görevini tamamla."
+   ],
+   [
+    "Kasayı patlat",
+    "“Cartel Heist” görevini tamamla."
+   ],
+   [
+    "Aile meseleleri",
+    "“Adult Games” görevini tamamla."
+   ],
+   [
+    "Plağı değiştir",
+    "“Main Attraction” görevini tamamla."
+   ],
+   [
+    "Uçuş hazırlığı",
+    "Havalimanındaki hesaplaşma görevini tamamla."
+   ],
+   [
+    "Kar fırtınası",
+    "“Operation Animal Fury” görevini tamamla."
+   ],
+   [
+    "Uzun yol",
+    "%100 tamamlamaya ulaş."
+   ],
+   [
+    "Akrobasi tutkunları",
+    "250 akrobasi yap."
+   ],
+   [
+    "Geniş ilgi alanları",
+    "Her etkinlik türünü en az bir kez dene."
+   ],
+   [
+    "Nişancı",
+    "Atış poligonundaki tüm meydan okumalarda altın al."
+   ],
+   [
+    "Top Fun",
+    "Tüm Top Fun yarışlarını kazan."
+   ],
+   [
+    "Şöhret değil para",
+    "20 farklı yarış kazan."
+   ],
+   [
+    "Oltaya takıldı",
+    "Balıkçılık yarışmasında Cal’i yen."
+   ],
+   [
+    "Marifetli eller",
+    "Bir atari makinesinde bir oyunu bitir."
+   ],
+   [
+    "Rehabilitasyon yolu",
+    "Andy’nin son görevini tamamla."
+   ],
+   [
+    "Daha büyük bir tekne gerek",
+    "Kenton’ın son görevini tamamla."
+   ],
+   [
+    "Yalnız sürücü",
+    "Billy’nin son görevini tamamla."
+   ],
+   [
+    "Yabancılar ve tuhaf tipler",
+    "Yerel halk için 8 görev zincirini tamamla."
+   ],
+   [
+    "Arz ve talep",
+    "Randy’nin son görevini tamamla."
+   ],
+   [
+    "Dönüp durmak",
+    "Tyrone’un son görevini tamamla."
+   ],
+   [
+    "Daha çok pozitiflik",
+    "Tüm meditasyon noktalarında meditasyon yap."
+   ],
+   [
+    "Adil oyun",
+    "Bret için eşsiz bir hayvan avla."
+   ],
+   [
+    "Desteye dokunma",
+    "3 tam koleksiyon kartı seti topla."
+   ],
+   [
+    "Keşif",
+    "WAiNK uygulamasını 100 yerde kullan."
+   ],
+   [
+    "Son olarak",
+    "50 meydan okumayı tamamla."
+   ],
+   [
+    "Ateşli çift",
+    "Ortağınla birlikte dört yıldızlı aranma seviyesinden kurtul."
+   ],
+   [
+    "Alışveriş terapisi",
+    "Aranma seviyeni kaybetmeden ortağınla art arda 3 dükkân soy."
+   ],
+   [
+    "Keskin göz",
+    "100 araç keşfet."
+   ],
+   [
+    "Hızlı tetik",
+    "Tek bir savaş odağı kullanımında 5 düşman indir."
+   ],
+   [
+    "Yakalayabilirsen yakala",
+    "Havalimanından izinsiz kalkış yap."
+   ],
+   [
+    "Tank uzmanı",
+    "Bir Rhino’nun içi sıcak olur."
+   ],
+   [
+    "Görünmez",
+    "Bir kuyumcuyu fark edilmeden soy."
+   ],
+   [
+    "Azami çekim",
+    "5 banka kasasını soy ve kaç."
+   ],
+   [
+    "Yıldırım baskını",
+    "Bir zırhlı aracı soy ve kaç."
+   ],
+   [
+    "İyi enerji eyaleti",
+    "Eyaletin her bölgesini ziyaret et."
+   ],
+   [
+    "Haşere kontrolü",
+    "Her çetenin bir sığınağını soy."
+   ],
+   [
+    "Başlangıçta…",
+    "Ocean Beach manzarasına karşı bir kokteyl iç."
+   ],
+   [
+    "Büyük tadilat",
+    "Bir galeriden vitrini kırarak çık."
+   ],
+   [
+    "Bowling oynayalım",
+    "Colts’un bowling salonunu temizle."
+   ],
+   [
+    "Kişisel rekor",
+    "İki kişilik bir tur."
+   ],
+   [
+    "Eylemlerle yargıla",
+    "Seçimler, iyi ve kötü."
+   ],
+   [
+    "Sadece şanssızlık",
+    "İkinci deneme."
+   ],
+   [
+    "Gerçek dışarıda bir yerde",
+    "O da neydi?"
+   ],
+   [
+    "Bowling lobutları",
+    "Yanından geçerken yayaları devir."
+   ],
+   [
+    "Her kuruş önemli",
+    "Tanıdıklar aracılığıyla 250.000 $ işaretli para akla."
+   ],
+   [
+    "Büyük harcama",
+    "Dükkânlarda 100.000 $ harca."
+   ],
+   [
+    "Küçük kutular",
+    "Satılık tüm garajları satın al."
+   ],
+   [
+    "Birazdan oradayım",
+    "Scooter Bros uygulamasıyla 10 araç kaydet."
+   ]
+  ],
+  "vi": [
+   [
+    "Như chốn thiên đường",
+    "Hoàn thành nhiệm vụ “Big Catch”."
+   ],
+   [
+    "Thiên đường đã mất",
+    "Hoàn thành Chương 1."
+   ],
+   [
+    "Tình dục, tiệc tùng và tiền ma túy",
+    "Hoàn thành Chương 2."
+   ],
+   [
+    "Vice City đấy, cưng!",
+    "Hoàn thành Chương 3."
+   ],
+   [
+    "Đỉnh thế giới rồi, mẹ ơi",
+    "Hoàn thành Chương 4."
+   ],
+   [
+    "Biết lúc nên dừng",
+    "Hoàn thành nhiệm vụ cốt truyện cuối cùng."
+   ],
+   [
+    "Có tin anh không?",
+    "Hoàn thành nhiệm vụ “Morning Exercise”."
+   ],
+   [
+    "Phá két",
+    "Hoàn thành nhiệm vụ “Cartel Heist”."
+   ],
+   [
+    "Chuyện gia đình",
+    "Hoàn thành nhiệm vụ “Adult Games”."
+   ],
+   [
+    "Đổi đĩa nhạc",
+    "Hoàn thành nhiệm vụ “Main Attraction”."
+   ],
+   [
+    "Chuẩn bị trước chuyến bay",
+    "Hoàn thành nhiệm vụ đối đầu ở sân bay."
+   ],
+   [
+    "Bão tuyết",
+    "Hoàn thành nhiệm vụ “Operation Animal Fury”."
+   ],
+   [
+    "Đường dài",
+    "Đạt 100% tiến độ hoàn thành."
+   ],
+   [
+    "Mê trò mạo hiểm",
+    "Thực hiện 250 pha mạo hiểm."
+   ],
+   [
+    "Sở thích đa dạng",
+    "Thử mỗi loại hoạt động ít nhất một lần."
+   ],
+   [
+    "Thiện xạ",
+    "Đạt huy chương vàng ở mọi thử thách trường bắn."
+   ],
+   [
+    "Top Fun",
+    "Thắng mọi cuộc đua Top Fun."
+   ],
+   [
+    "Cần tiền, không cần danh",
+    "Thắng 20 cuộc đua khác nhau."
+   ],
+   [
+    "Cắn câu",
+    "Thắng Cal trong cuộc thi câu cá."
+   ],
+   [
+    "Đôi tay khéo léo",
+    "Chơi xong một trò trên máy arcade."
+   ],
+   [
+    "Đường phục thiện",
+    "Hoàn thành nhiệm vụ cuối của Andy."
+   ],
+   [
+    "Cần thuyền to hơn",
+    "Hoàn thành nhiệm vụ cuối của Kenton."
+   ],
+   [
+    "Tay lái đơn độc",
+    "Hoàn thành nhiệm vụ cuối của Billy."
+   ],
+   [
+    "Người lạ và kẻ lập dị",
+    "Hoàn thành 8 chuỗi nhiệm vụ của cư dân địa phương."
+   ],
+   [
+    "Cung và cầu",
+    "Hoàn thành nhiệm vụ cuối của Randy."
+   ],
+   [
+    "Vòng vòng mãi",
+    "Hoàn thành nhiệm vụ cuối của Tyrone."
+   ],
+   [
+    "Sống tích cực hơn",
+    "Thiền ở mọi điểm thiền."
+   ],
+   [
+    "Con mồi xứng đáng",
+    "Săn một con thú độc nhất cho Bret."
+   ],
+   [
+    "Đừng đụng vào bộ bài",
+    "Sưu tầm đủ 3 bộ thẻ bài."
+   ],
+   [
+    "Thăm dò",
+    "Dùng ứng dụng WAiNK ở 100 địa điểm."
+   ],
+   [
+    "Cuối cùng nhưng không kém phần quan trọng",
+    "Hoàn thành 50 thử thách."
+   ],
+   [
+    "Cặp đôi nóng bỏng",
+    "Cùng bạn đồng hành thoát khỏi mức truy nã bốn sao."
+   ],
+   [
+    "Liệu pháp mua sắm",
+    "Cùng bạn đồng hành cướp 3 cửa hàng liên tiếp khi vẫn đang bị truy nã."
+   ],
+   [
+    "Mắt tinh",
+    "Khám phá 100 phương tiện."
+   ],
+   [
+    "Rút súng nhanh",
+    "Hạ 5 kẻ địch trong một lần dùng tập trung chiến đấu."
+   ],
+   [
+    "Hãy bắt tôi nếu có thể",
+    "Cất cánh từ sân bay khi chưa được phép."
+   ],
+   [
+    "Chuyên gia xe tăng",
+    "Bên trong chiếc Rhino nóng lên rồi."
+   ],
+   [
+    "Vô hình",
+    "Cướp tiệm trang sức mà không bị phát hiện."
+   ],
+   [
+    "Rút tiền tối đa",
+    "Cướp 5 kho tiền ngân hàng và tẩu thoát."
+   ],
+   [
+    "Đánh nhanh kiểu cổ điển",
+    "Cướp một xe chở tiền bọc thép và tẩu thoát."
+   ],
+   [
+    "Tiểu bang vui vẻ",
+    "Ghé thăm mọi vùng của tiểu bang."
+   ],
+   [
+    "Diệt côn trùng",
+    "Cướp một sào huyệt của mỗi băng đảng."
+   ],
+   [
+    "Thuở ban đầu…",
+    "Uống cocktail ngắm cảnh Ocean Beach."
+   ],
+   [
+    "Đại tu",
+    "Rời đại lý xe hơi bằng cách lao qua cửa kính."
+   ],
+   [
+    "Đi chơi bowling nào",
+    "Quét sạch sân bowling của Colts."
+   ],
+   [
+    "Kỉ lục cá nhân",
+    "Một lượt cho hai người."
+   ],
+   [
+    "Xét qua hành động",
+    "Những lựa chọn đã đưa ra, tốt lẫn xấu."
+   ],
+   [
+    "Chỉ là xui thôi",
+    "Lần thử thứ hai."
+   ],
+   [
+    "Sự thật ở ngoài kia",
+    "Cái gì vừa rồi thế?"
+   ],
+   [
+    "Như ky bowling",
+    "Lái xe ngang qua và hất ngã người đi bộ."
+   ],
+   [
+    "Từng đồng đều quý",
+    "Rửa $250,000 tiền bị đánh dấu qua các đầu mối."
+   ],
+   [
+    "Tiêu tiền như nước",
+    "Tiêu $100,000 trong cửa hàng."
+   ],
+   [
+    "Những chiếc hộp nhỏ",
+    "Mua mọi nhà để xe đang rao bán."
+   ],
+   [
+    "Sắp tới nơi rồi",
+    "Đăng kí 10 phương tiện bằng ứng dụng Scooter Bros."
+   ]
+  ],
+  "zh-CN": [
+   [
+    "宛如天堂",
+    "完成任务“Big Catch”。"
+   ],
+   [
+    "失乐园",
+    "完成第 1 章。"
+   ],
+   [
+    "性爱、派对与黑钱",
+    "完成第 2 章。"
+   ],
+   [
+    "罪恶都市，宝贝！",
+    "完成第 3 章。"
+   ],
+   [
+    "妈妈，我站在世界之巅",
+    "完成第 4 章。"
+   ],
+   [
+    "见好就收",
+    "完成最后一个剧情任务。"
+   ],
+   [
+    "你相信我吗？",
+    "完成任务“Morning Exercise”。"
+   ],
+   [
+    "大赚一笔",
+    "完成任务“Cartel Heist”。"
+   ],
+   [
+    "家务事",
+    "完成任务“Adult Games”。"
+   ],
+   [
+    "换张唱片",
+    "完成任务“Main Attraction”。"
+   ],
+   [
+    "飞行准备",
+    "完成机场对决任务。"
+   ],
+   [
+    "暴风雪",
+    "完成任务“Operation Animal Fury”。"
+   ],
+   [
+    "漫漫长路",
+    "达到 100% 完成度。"
+   ],
+   [
+    "特技爱好者",
+    "完成 250 次特技。"
+   ],
+   [
+    "兴趣广泛",
+    "每种活动至少尝试一次。"
+   ],
+   [
+    "神枪手",
+    "在射击场的所有挑战中获得金牌。"
+   ],
+   [
+    "Top Fun",
+    "赢得所有 Top Fun 比赛。"
+   ],
+   [
+    "只要钱，不要名",
+    "赢得 20 场不同的比赛。"
+   ],
+   [
+    "上钩了",
+    "在钓鱼比赛中击败 Cal。"
+   ],
+   [
+    "巧手",
+    "在街机上通关一款游戏。"
+   ],
+   [
+    "康复之路",
+    "完成 Andy 的最后一个任务。"
+   ],
+   [
+    "我们需要一艘更大的船",
+    "完成 Kenton 的最后一个任务。"
+   ],
+   [
+    "孤独骑手",
+    "完成 Billy 的最后一个任务。"
+   ],
+   [
+    "陌生人与怪人",
+    "完成 8 条当地居民的任务线。"
+   ],
+   [
+    "供求关系",
+    "完成 Randy 的最后一个任务。"
+   ],
+   [
+    "转来转去",
+    "完成 Tyrone 的最后一个任务。"
+   ],
+   [
+    "更多正能量",
+    "在所有冥想地点冥想。"
+   ],
+   [
+    "公平游戏",
+    "为 Bret 猎杀一只独特的动物。"
+   ],
+   [
+    "别碰那副牌",
+    "收集 3 套完整的收藏卡。"
+   ],
+   [
+    "探测",
+    "在 100 个地点使用 WAiNK 应用。"
+   ],
+   [
+    "最后一项",
+    "完成 50 项挑战。"
+   ],
+   [
+    "火辣情侣",
+    "与搭档一起甩掉四星通缉。"
+   ],
+   [
+    "购物疗法",
+    "与搭档连续抢劫 3 家商店且不失去通缉等级。"
+   ],
+   [
+    "慧眼",
+    "发现 100 辆载具。"
+   ],
+   [
+    "快枪手",
+    "在一次战斗专注中击倒 5 名敌人。"
+   ],
+   [
+    "有本事来抓我",
+    "未经许可从机场起飞。"
+   ],
+   [
+    "坦克专家",
+    "犀牛坦克里面很热。"
+   ],
+   [
+    "隐形人",
+    "在不被发现的情况下抢劫珠宝店。"
+   ],
+   [
+    "最大提款额",
+    "抢劫 5 个银行金库并逃脱。"
+   ],
+   [
+    "闪电劫案",
+    "抢劫一辆运钞车并逃脱。"
+   ],
+   [
+    "好心情之州",
+    "走遍州内每个区域。"
+   ],
+   [
+    "除虫行动",
+    "抢劫每个帮派的一处据点。"
+   ],
+   [
+    "最初……",
+    "一边欣赏 Ocean Beach 的风景一边喝鸡尾酒。"
+   ],
+   [
+    "大装修",
+    "撞破橱窗驶出汽车经销店。"
+   ],
+   [
+    "去打保龄球吧",
+    "清理 Colts 的保龄球馆。"
+   ],
+   [
+    "个人最佳",
+    "两人一局。"
+   ],
+   [
+    "看行动说话",
+    "所做的选择，有好有坏。"
+   ],
+   [
+    "只是运气不好",
+    "第二次尝试。"
+   ],
+   [
+    "真相就在外面",
+    "那是什么？"
+   ],
+   [
+    "保龄球瓶",
+    "开车经过时撞倒行人。"
+   ],
+   [
+    "每一分钱都重要",
+    "通过熟人洗白 25 万美元的标记钞票。"
+   ],
+   [
+    "挥金如土",
+    "在商店消费 10 万美元。"
+   ],
+   [
+    "小盒子",
+    "买下所有在售的车库。"
+   ],
+   [
+    "马上到",
+    "用 Scooter Bros 应用登记 10 辆载具。"
+   ]
+  ],
+  "zh-TW": [
+   [
+    "宛如天堂",
+    "完成任務「Big Catch」。"
+   ],
+   [
+    "失樂園",
+    "完成第 1 章。"
+   ],
+   [
+    "性愛、派對與黑錢",
+    "完成第 2 章。"
+   ],
+   [
+    "罪惡都市，寶貝！",
+    "完成第 3 章。"
+   ],
+   [
+    "媽媽，我站在世界之巔",
+    "完成第 4 章。"
+   ],
+   [
+    "見好就收",
+    "完成最後一個劇情任務。"
+   ],
+   [
+    "你相信我嗎？",
+    "完成任務「Morning Exercise」。"
+   ],
+   [
+    "大賺一筆",
+    "完成任務「Cartel Heist」。"
+   ],
+   [
+    "家務事",
+    "完成任務「Adult Games」。"
+   ],
+   [
+    "換張唱片",
+    "完成任務「Main Attraction」。"
+   ],
+   [
+    "飛行準備",
+    "完成機場對決任務。"
+   ],
+   [
+    "暴風雪",
+    "完成任務「Operation Animal Fury」。"
+   ],
+   [
+    "漫漫長路",
+    "達到 100% 完成度。"
+   ],
+   [
+    "特技愛好者",
+    "完成 250 次特技。"
+   ],
+   [
+    "興趣廣泛",
+    "每種活動至少嘗試一次。"
+   ],
+   [
+    "神槍手",
+    "在射擊場的所有挑戰中獲得金牌。"
+   ],
+   [
+    "Top Fun",
+    "贏得所有 Top Fun 比賽。"
+   ],
+   [
+    "只要錢，不要名",
+    "贏得 20 場不同的比賽。"
+   ],
+   [
+    "上鈎了",
+    "在釣魚比賽中擊敗 Cal。"
+   ],
+   [
+    "巧手",
+    "在街機上破關一款遊戲。"
+   ],
+   [
+    "康復之路",
+    "完成 Andy 的最後一個任務。"
+   ],
+   [
+    "我們需要一艘更大的船",
+    "完成 Kenton 的最後一個任務。"
+   ],
+   [
+    "孤獨騎手",
+    "完成 Billy 的最後一個任務。"
+   ],
+   [
+    "陌生人與怪人",
+    "完成 8 條當地居民的任務線。"
+   ],
+   [
+    "供求關係",
+    "完成 Randy 的最後一個任務。"
+   ],
+   [
+    "轉來轉去",
+    "完成 Tyrone 的最後一個任務。"
+   ],
+   [
+    "更多正能量",
+    "在所有冥想地點冥想。"
+   ],
+   [
+    "公平游戲",
+    "為 Bret 獵殺一隻獨特的動物。"
+   ],
+   [
+    "別碰那副牌",
+    "收集 3 套完整的收藏卡。"
+   ],
+   [
+    "探測",
+    "在 100 個地點使用 WAiNK 應用程式。"
+   ],
+   [
+    "最後一項",
+    "完成 50 項挑戰。"
+   ],
+   [
+    "火辣情侶",
+    "與搭檔一起甩掉四星通緝。"
+   ],
+   [
+    "購物療法",
+    "與搭檔連續搶劫 3 家商店且不失去通緝等級。"
+   ],
+   [
+    "慧眼",
+    "發現 100 輛載具。"
+   ],
+   [
+    "快槍手",
+    "在一次戰鬥專注中擊倒 5 名敵人。"
+   ],
+   [
+    "有本事來抓我",
+    "未經許可從機場起飛。"
+   ],
+   [
+    "坦克專家",
+    "犀牛坦克裡面很熱。"
+   ],
+   [
+    "隱形人",
+    "在不被發現的情況下搶劫珠寶店。"
+   ],
+   [
+    "最大提款額",
+    "搶劫 5 個銀行金庫並逃脫。"
+   ],
+   [
+    "閃電劫案",
+    "搶劫一輛運鈔車並逃脫。"
+   ],
+   [
+    "好心情之州",
+    "走遍州內每個區域。"
+   ],
+   [
+    "除蟲行動",
+    "搶劫每個幫派的一處據點。"
+   ],
+   [
+    "最初……",
+    "一邊欣賞 Ocean Beach 的景色一邊喝雞尾酒。"
+   ],
+   [
+    "大裝修",
+    "撞破櫥窗駛出汽車經銷商。"
+   ],
+   [
+    "去打保齡球吧",
+    "清理 Colts 的保齡球館。"
+   ],
+   [
+    "個人最佳",
+    "兩人一局。"
+   ],
+   [
+    "看行動說話",
+    "所做的選擇，有好有壞。"
+   ],
+   [
+    "只是運氣不好",
+    "第二次嘗試。"
+   ],
+   [
+    "真相就在外面",
+    "那是什麼？"
+   ],
+   [
+    "保齡球瓶",
+    "開車經過時撞倒行人。"
+   ],
+   [
+    "每一分錢都重要",
+    "透過熟人洗白 25 萬美元的標記鈔票。"
+   ],
+   [
+    "揮金如土",
+    "在商店消費 10 萬美元。"
+   ],
+   [
+    "小盒子",
+    "買下所有待售的車庫。"
+   ],
+   [
+    "馬上到",
+    "用 Scooter Bros 應用程式登記 10 輛載具。"
+   ]
+  ]
+ }
+}

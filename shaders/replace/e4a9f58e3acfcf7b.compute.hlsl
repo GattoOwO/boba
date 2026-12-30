@@ -53,7 +53,7 @@
 //   the loop restores EXEC to its value at the head (0x1c30 from s[0:1] = s[34:35], saved at 0x1e4c before
 //   any EXEC change of the pass; the word step at 0x2148-0x218c changes no EXEC) and s62 and s[50:51] are
 //   not written in the loop, so the test is the same on every pass: "every pixel inside the target is in
-//   the loop". Here each thread publishes whether it is inside and whether it is in the loop at barrier A,
+//   the loop". Here each thread flags a missing inside pixel and publishes its loop membership at barrier A,
 //   and every thread in the loop reads the 64 flags once, before the loop.
 // - 0x1f1c-0x1f5c (in the loop): ds_swizzle of the pixel's position v17-v19 from quad lanes 0, 1, 2: the
 //   console makes position + (lane 1 - lane 0) and position + (lane 2 - lane 0), for the decal's tangent
@@ -134,9 +134,10 @@
 // Bounds. The clamps that stay are the translation's for this host's view heap of 1,000,000 slots:
 // min(word, 999999) on every slot
 // read from a table; min(word >> 5, 606782) on a slot the console takes from the heap by address (the
-// second clamp to 999999 after it is gone); the t253 index. A byte offset the code does not bound keeps the
+// second clamp to 999999 after it is gone). A byte offset the code does not bound keeps the
 // translation's wrap test and bound (at()): the tile's word and masks (the group plus Other(260)), the
 // records at a loaded index (views, decals, materials, rec180), vertex data at a loaded index. Removed:
+// - the t253 index clamp at 2097151 (both slot sources are below it);
 // - the bound on the read of a table's list (its offset is below 2^29 by its arithmetic);
 // - the wrap test and the bound (near()) where the offset is below 2^28: the constants (0x08 .. 0x50 and
 //   0x134 .. 0x6c4), objects at (vis.y & 0xffff) - 1 times 12 (0x1c4), instances at vis.y >> 16 times 48
@@ -184,7 +185,7 @@ uint heap_slot(uint b) { return min(b >> 5u, TITLE_SLOTS_END); }
 // console code does not bound: the sum's wrap past 2^32 tested and the offset bounded, as the translation
 // does. capped(): one below 2^31 (a mask), which cannot wrap: bounded only. near(): one the code bounds
 // below 2^28 by its arithmetic (each use says where), which neither wraps nor passes the bound: neither.
-uint view_shift(uint slot) { return view_shifts.Load(min(slot, 2097151u) * 4u); }
+uint view_shift(uint slot) { return view_shifts.Load(slot * 4u); }
 uint shifted(uint slot, uint off) { uint s = view_shift(slot); uint b = off + s; return b < s ? off : b; }
 uint at(uint slot, uint off) { return min(shifted(slot, off), MAX_BYTE); }
 uint capped(uint slot, uint off) { return min(off + view_shift(slot), MAX_BYTE); }
@@ -352,7 +353,7 @@ float vertex_value(Vertices v, uint i)
 // ---------------------------------------------------------------------------------------------------
 // Group memory.
 
-static const uint INSIDE = 1u;    // the lane's pixel is inside the target (0xc8)
+static const uint MISSING = 1u;   // inside the target but absent from the decal loop
 static const uint HAS_POS = 2u;   // the lane computed its position (0x1544)
 static const uint HAS_VIEW = 4u;  // the lane computed its view vector (0x35c)
 static const uint LIVE = 8u;      // the lane enters the decal loop (passed 0x18b8)
@@ -845,7 +846,8 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
         tile_mask = ld4_rw(s_tilemasks, tile * 16u);
         uint4 vis = asuint(tex(s_vis).Load(int3(px, py, 0)));
         float fx = float(px), fy = float(py);
-        float s40 = ldf(s_consts, 0x4cu), s41 = ldf(s_consts, 0x50u);
+        float2 scale = asfloat(srv(s_consts).Load2(near(s_consts, 0x4cu)));
+        float s40 = scale.x, s41 = scale.y;
         float ndc_y = mad(-(fy + fy), s41, 1.0f);    // v7 at 0x14c
         float ndc_x = mad(fx + fx, s40, -1.0f);      // v17 at 0x154
         if (vis.y != 0u) {
@@ -853,11 +855,15 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
             uint obj = (vis.y & 0xffffu) - 1u;   // v15
             uint inst = vis.y >> 16u;            // v10
             uint2 c1 = table_cbv(s_cbv, 1u);   // s38, s39
-            float s8 = ldf(s_consts, 0x08u), s9 = ldf(s_consts, 0x0cu), s10 = ldf(s_consts, 0x10u);
-            float s11 = ldf(s_consts, 0x14u), s12 = ldf(s_consts, 0x18u), s13 = ldf(s_consts, 0x1cu);
-            float s14 = ldf(s_consts, 0x20u), s15 = ldf(s_consts, 0x24u);
-            float s32 = ldf(s_consts, 0x28u), s33 = ldf(s_consts, 0x2cu), s34 = ldf(s_consts, 0x30u);
-            float s42 = ldf(s_consts, 0x44u), s43 = ldf(s_consts, 0x48u);
+            // These constant runs are contiguous even with the raw view shift.
+            float4 c8 = asfloat(srv(s_consts).Load4(near(s_consts, 0x08u)));
+            float4 c12 = asfloat(srv(s_consts).Load4(near(s_consts, 0x18u)));
+            float3 c32 = asfloat(srv(s_consts).Load3(near(s_consts, 0x28u)));
+            float2 c42 = asfloat(srv(s_consts).Load2(near(s_consts, 0x44u)));
+            float s8 = c8.x, s9 = c8.y, s10 = c8.z, s11 = c8.w;
+            float s12 = c12.x, s13 = c12.y, s14 = c12.z, s15 = c12.w;
+            float s32 = c32.x, s33 = c32.y, s34 = c32.z;
+            float s42 = c42.x, s43 = c42.y;
             float gx = s42 * (s40 * (fx + 0.5f)), gy = s43 * (s41 * (fy + 0.5f));   // v_mul_f32
             nv = octahedral(mad(asfloat(0x3c008081u), float(vis.z >> 24u), -1.0f),
                             mad(asfloat(0x3c008081u), float(vis.w >> 24u), -1.0f));
@@ -865,8 +871,9 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
             // console's index is then past the view's records and its three loads give 0.
             bool has_obj = (vis.y & 0xffffu) != 0u;
             uint fields = has_obj ? ldn_rw(s_objects, obj * 12u + 8u) : 0u;    // v19
-            uint inst28 = ldn(s_instances, inst * 48u + 28u);            // v20; inst < 2^16 (0x1c0)
-            uint kword = ldn(s_instances, inst * 48u + 32u) & 0xffffu;   // v10
+            uint2 instance = srv(s_instances).Load2(near(s_instances, inst * 48u + 28u)); // inst < 2^16
+            uint inst28 = instance.x;                // v20
+            uint kword = instance.y & 0xffffu;       // v10
             float depth = tex(s_depth).Load(int3(uint(gx), uint(gy), 0)).x;
             uint mask_set = (fields & c1.x) >> (firstbitlow(c1.x) & 31u);     // v11
             uint part = (fields & c1.y) >> (firstbitlow(c1.y) & 31u);         // v9
@@ -885,15 +892,16 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
 
             if (!(kword == 0u || view == 0xffffffffu || 63u < mask_set)) {
                 // 0x38c-0x1544: the triangle's position and normal at the pixel.
-                uint w0 = has_obj ? ldn_rw(s_objects, obj * 12u) : 0u;
-                uint w1 = has_obj ? ldn_rw(s_objects, obj * 12u + 4u) : 0u;
+                uint2 descriptors = has_obj ? uav(s_objects).Load2(near(s_objects, obj * 12u)) : 0u;
+                uint w0 = descriptors.x, w1 = descriptors.y;
                 uint3 idx = triangle_indices(w0, vis.x & 0x7ffffu);
                 Vertices v;
                 v.slot = heap_slot(w1 << 5u);
                 ByteAddressBuffer vb = srv_nu(v.slot);
-                v.pos_word = vb.Load(near(v.slot, 0u));
-                v.val_word = vb.Load(near(v.slot, 4u));
-                v.nrm_word = vb.Load(near(v.slot, 8u));
+                uint3 attributes = vb.Load3(near(v.slot, 0u));
+                v.pos_word = attributes.x;
+                v.val_word = attributes.y;
+                v.nrm_word = attributes.z;
                 v.qbase = 0.0f; v.qorder = 0u; v.qscale = 0.0f;
                 if ((v.pos_word & 31u) == 2u) {
                     uint4 qw = vb.Load4(near(v.slot, 96u));
@@ -921,13 +929,9 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
                     float4 c = rwtex(s_gb_160)[xy];
                     uint m = uint(mul_legacy(asfloat(0x437f0000u), c.w));
                     col = float4(to_linear(c.x), to_linear(c.y), to_linear(c.z), c.w);
-                    uint m5 = m & 31u, m28 = m & 28u;
-                    uint f16_ = 0u;
-                    if (!(m28 == 0u || m28 == 4u || m28 == 8u || (m & 15u) == 12u)) {
-                        f16_ = 0x2000u;
-                        if (m5 != 29u) f16_ = (m5 - 21u < 2u && 7u < m5 - 13u) ? 0x400u : 0u;
-                    }
-                    blend_ok = f16_ == 0u;
+                    // Only material codes 21, 22 and 29 set a nonzero blend exclusion flag.
+                    uint m5 = m & 31u;
+                    blend_ok = (m5 - 21u >= 2u) && (m5 != 29u);
 
                     // 0x1a10-0x1c24: the pixel's own values for the loop.
                     float nl = rsqrt(mad(nrm.z, nrm.z, mad(nrm.x, nrm.x, nrm.y * nrm.y)));   // v35
@@ -962,7 +966,9 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     lane_pos[t] = p.pos;
     lane_view[t] = view_vec;
     lane_key[t] = key;
-    lane_flags[t] = (inside ? INSIDE : 0u) | (has_pos ? HAS_POS : 0u) | (has_view ? HAS_VIEW : 0u) | (live ? LIVE : 0u);
+    // The high bits sort live lanes by thread index, with 64 after every live lane.
+    lane_flags[t] = ((live ? t : 64u) << 4u) | (inside && !live ? MISSING : 0u)
+                  | (has_pos ? HAS_POS : 0u) | (has_view ? HAS_VIEW : 0u) | (live ? LIVE : 0u);
     GroupMemoryBarrierWithGroupSync();
 
     Blend acc;
@@ -974,14 +980,14 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     if (live) {
         // 0x1a30-0x1b28 and 0x1c98-0x1cdc: the first lane in the loop, and whether every pixel inside the
         // target is in it.
-        uint first = 64u;
-        bool all_in = true;
-        [unroll] for (uint j = 0u; j < 64u; j++) {
+        uint lowest = lane_flags[0], flags = lowest;
+        [unroll] for (uint j = 1u; j < 64u; j++) {
             uint f = lane_flags[j];
-            if (first == 64u && (f & LIVE) != 0u) first = j;
-            if ((f & (INSIDE | LIVE)) == INSIDE) all_in = false;
+            lowest = min(lowest, f);
+            flags |= f;
         }
-        uint3 k0 = lane_key[first];
+        bool all_in = (flags & MISSING) == 0u;
+        uint3 k0 = lane_key[lowest >> 4u];
         Common g;
         g.view = k0.x;
         g.part_off = 0x5cu * k0.z;
@@ -1011,7 +1017,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
                 continue;
             }
             uint b = firstbitlow(bits);
-            bits ^= 1u << b;
+            bits &= bits - 1u;
             apply_decal(g, p, (w << 5u) + b + g.first_decal, acc);
         }
 
@@ -1065,7 +1071,9 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
 
     // 0x2e6c-0x30f0: the normal encoded to 12:12 octahedral and decoded again; the variance of the
     // turned normal over the quad.
-    float s4 = ldf(s_cb2, 0x620u), s2 = ldf(s_cb2, 0x6c0u), s3 = ldf(s_cb2, 0x6c4u);
+    float s4 = ldf(s_cb2, 0x620u);
+    float2 c2 = asfloat(srv(s_cb2).Load2(near(s_cb2, 0x6c0u)));
+    float s2 = c2.x, s3 = c2.y;
     float f24 = 1.0f / (s3 - s2);
     float3 own = float3(r19, r20, r18);
     float3 l0 = quad_turned(p.quad, own), l1 = quad_turned(p.quad + 1u, own), l2 = quad_turned(p.quad + 2u, own);

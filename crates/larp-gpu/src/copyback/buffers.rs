@@ -42,8 +42,9 @@
 //! console), and the layer lets the title see that its submissions ran
 //! only once the whole submission has run, the copies behind it included
 //! (`crate::host`: the relay lands a flight at the fence signalled behind
-//! its last list, then hands the title its bottom-of-pipe values and fence
-//! signals).
+//! its last list, or behind the copy queue's part of its copies where they
+//! go by way of the card's memory, `super::staged`, then hands the title its
+//! bottom-of-pipe values and fence signals).
 //!
 //! **An item's block** ([`item_block`]): the readback items the title makes
 //! over a texture the card writes (the RGBA8 capture target, the studio
@@ -65,9 +66,13 @@
 //! code, and a reader of a released texture's address faults where it
 //! reads, which names it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+#[cfg(feature = "diagnostics")]
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
+#[cfg(feature = "diagnostics")]
+use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -137,6 +142,7 @@ impl Block {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
+        let _driver = larp_tracy::zone!("driver: a read-back buffer made (a texture's)");
         // SAFETY: plain creation of a read-back buffer.
         let made = unsafe {
             host.device.CreateCommittedResource(
@@ -188,9 +194,11 @@ pub(crate) struct Kept {
     /// The host texture's subresource 0 in the buffer, at offset 0.
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     /// The frames the copies in the air were sent in, oldest first.
+    #[cfg(feature = "diagnostics")]
     in_air: Mutex<VecDeque<u64>>,
     /// The frame the last copy that has run was sent in, plus one (0:
     /// none has run).
+    #[cfg(feature = "diagnostics")]
     ran_sent: AtomicU64,
     /// The frame the check last judged a read of it in, plus one.
     #[cfg(feature = "diagnostics")]
@@ -386,7 +394,9 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         data: block.data,
         size: block.size,
         footprint,
+        #[cfg(feature = "diagnostics")]
         in_air: Mutex::default(),
+        #[cfg(feature = "diagnostics")]
         ran_sent: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
         checked: AtomicU64::new(0),
@@ -452,49 +462,91 @@ fn copies_written<T>(writes: &[usize], buffered: &HashMap<usize, T>, owed: bool)
     owed || (!buffered.is_empty() && writes.iter().any(|resource| buffered.contains_key(resource)))
 }
 
-/// The buffers to copy behind a submission of `runs`: of each texture the
-/// runs' lists moved into a write state, and each asked for since the last
-/// submission with a host copy already made.
-pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
-    let mut work: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
-    let any_first = {
-        let kepts = kept();
-        if kepts.by_resource.is_empty() {
-            return work;
+/// Visit the newest list first. A destination needs only the final source
+/// of this submission, even when several lists wrote it. Stop taking list
+/// locks and cloning unrelated textures once every destination is covered.
+fn collect_writes<K, S>(
+    buffered: &HashMap<usize, Arc<K>>,
+    newest_first: impl IntoIterator<Item = (usize, Arc<S>)>,
+) -> Vec<(Arc<K>, Arc<S>)> {
+    let mut work = Vec::new();
+    for (resource, copy) in newest_first {
+        if let Some(k) = buffered.get(&resource)
+            && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
+        {
+            work.push((k.clone(), copy));
+            if work.len() == buffered.len() {
+                break;
+            }
         }
-        for run in runs {
-            run.for_each_wrote(|resource, copy| {
-                if let Some(k) = kepts.by_resource.get(&resource)
-                    && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
-                {
-                    work.push((k.clone(), copy.clone()));
-                }
-            });
-        }
-        !kepts.first.is_empty()
-    };
-    if any_first {
-        let mut first = std::mem::take(&mut kept_mut().first);
-        first.retain(|(f, _)| !work.iter().any(|(w, _)| Arc::ptr_eq(w, f)));
-        add(FIRST_COPIES, first.len() as u64);
-        work.extend(first);
     }
     work
 }
 
+/// A current write supersedes a first copy or retry of the same buffer.
+/// Compare allocation identity, since a released address can be reused.
+fn merge_owed<K, S>(work: &mut Vec<(Arc<K>, Arc<S>)>, owed: Vec<(Arc<K>, Arc<S>)>) -> usize {
+    let before = work.len();
+    for (k, copy) in owed {
+        if !work.iter().any(|(w, _)| Arc::ptr_eq(w, &k)) {
+            work.push((k, copy));
+        }
+    }
+    work.len() - before
+}
+
+/// The buffers to copy behind a submission of `runs`: of each texture the
+/// runs' lists moved into a write state, and each asked for since the last
+/// submission with a host copy already made.
+pub(super) fn written(runs: &[&HostList], candidates: &[usize]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
+    let (mut work, any_first) = {
+        let kepts = kept();
+        if kepts.by_resource.is_empty() {
+            return Vec::new();
+        }
+        // Check and collect under one registry read. An owed copy alone
+        // needs no second pass over the lists and no cloned write maps.
+        let work = if copies_written(candidates, &kepts.by_resource, false) {
+            collect_writes(&kepts.by_resource, runs.iter().rev().flat_map(|run| run.wrote()))
+        } else {
+            Vec::new()
+        };
+        (work, !kepts.first.is_empty())
+    };
+    if any_first {
+        let first = std::mem::take(&mut kept_mut().first);
+        add(FIRST_COPIES, merge_owed(&mut work, first) as u64);
+    }
+    work
+}
+
+/// The buffer of each copy of `work`, by the address it is mapped at, and
+/// its bytes.
+pub(super) fn destinations(work: &[(Arc<Kept>, Arc<HostTexture>)]) -> impl Iterator<Item = (usize, u64)> + Clone + '_ {
+    work.iter().map(|(k, _)| (k.data, k.size))
+}
+
 /// Records the copies of `work` ([`written`]) into `list`: each host
-/// texture's subresource 0 into its buffer. The textures are in the copy
+/// texture's subresource 0 into its buffer, or into its part of `staged`,
+/// from where the copy queue takes it on. The textures are in the copy
 /// source state (`super::behind`'s barriers).
-pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<HostTexture>)]) {
-    for (k, copy) in work {
+pub(super) fn record(
+    list: &ID3D12GraphicsCommandList,
+    work: &[(Arc<Kept>, Arc<HostTexture>)],
+    staged: Option<&super::staged::Batch>,
+) {
+    for (i, (k, copy)) in work.iter().enumerate() {
+        let (to, at) = staged.map_or((&k.buffer, 0), |batch| batch.through(i, &k.buffer, k.size));
         // SAFETY: an open list; the buffer and the texture are live (the
         // map and the work hold them; a released buffer is retired past
         // this submission).
         unsafe {
             let dst = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&k.buffer),
+                pResource: std::mem::transmute_copy(to),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: k.footprint },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at, ..k.footprint },
+                },
             };
             let src = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&copy.texture),
@@ -507,11 +559,12 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<H
 }
 
 /// The copies of `work` were recorded behind a submission sent in `frame`.
-pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
+pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], _frame: u64) {
     for (k, _) in work {
         add(COPIES_BY + k.case as usize, 1);
         add(COPY_BYTES_BY + k.case as usize, k.size);
-        k.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
+        #[cfg(feature = "diagnostics")]
+        k.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(_frame);
     }
 }
 
@@ -527,15 +580,18 @@ pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
     }
 }
 
-/// A copy sent in `frame` has run (its submission's lists have): counted,
-/// nothing else to do.
+#[cfg(feature = "diagnostics")]
 pub(super) fn ran(k: &Kept, frame: u64) {
     k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
     k.ran_sent.store(frame + 1, Relaxed);
-    let waited = crate::frame::current().saturating_sub(frame);
-    add(RAN, 1);
-    add(LATENCY_FRAMES, waited);
-    EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
+}
+
+pub(super) fn landed(count: u64, latency: super::Latency) {
+    add(RAN, count);
+    if latency.most != 0 {
+        add(LATENCY_FRAMES, latency.total);
+        EVER[LATENCY_MOST].fetch_max(latency.most, Relaxed);
+    }
 }
 
 // ----- An item's block -----
@@ -598,6 +654,21 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     add(MADE_BY + Case::Item as usize, 1);
     add(MADE_BYTES_BY + Case::Item as usize, block.size);
     add(ITEMS, 1);
+    // Release builds count nothing: say the first few blocks, so a support
+    // bundle shows whether a reader (phone photo, image export) took one.
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) < 8 {
+        tracing::info!(
+            width = d.Width,
+            height = d.Height,
+            format = d.Format.0,
+            level,
+            pitch,
+            block_pitch = footprint.Footprint.RowPitch,
+            rows,
+            "copies back: a readback item of a texture the card writes got a block"
+        );
+    }
     kept_mut().items.insert(data, ItemBlock { block, resource, subresource, footprint, rows });
     Ok(data)
 }
@@ -655,10 +726,7 @@ pub fn item_pitch_and_rows(block: usize) -> Option<(u32, u32)> {
     if block == 0 {
         return None;
     }
-    kept()
-        .items
-        .get(&block)
-        .map(|b| (b.footprint.Footprint.RowPitch, b.rows))
+    kept().items.get(&block).map(|b| (b.footprint.Footprint.RowPitch, b.rows))
 }
 
 // ----- The check (diagnostics) -----
@@ -827,18 +895,293 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a D3D12 adapter with enhanced barriers"]
-    fn only_live_item_blocks_supply_pitch_and_rows() {
-        let block = Block::make(3584 * 536).unwrap();
-        let address = block.data;
-        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-        footprint.Footprint.RowPitch = 3584;
-        let item = ItemBlock { block, resource: 0, subresource: 0, footprint, rows: 536 };
-        assert!(kept_mut().items.insert(address, item).is_none());
-        assert_eq!(item_pitch_and_rows(address), Some((3584, 536)));
-        assert_eq!(item_pitch_and_rows(address + 1), None);
-        assert!(item_free(address));
-        assert_eq!(item_pitch_and_rows(address), None);
+    #[ignore = "requires a hardware D3D12 adapter with enhanced barriers"]
+    fn mixed_copyback_on_graphics_and_compute() {
+        use crate::{barriers, copyback, hostmem::Pool, regions, shadow, wcheap};
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        use windows::core::Interface;
+
+        let host = crate::host::host().unwrap();
+        let mut guest = vec![0u8; 65536];
+        let start = guest.as_mut_ptr() as usize;
+        regions::reserved(start, guest.len(), 0x2000, 0x183, 0x22004, false);
+        wcheap::creating(0x80, 0x10, true, false);
+        shadow::register(1, start as u64, guest.len() as u64);
+        wcheap::create_ended(true);
+        let shadow = shadow::find(start as u64, guest.len() as u64).unwrap();
+        assert!(shadow.readback().is_some());
+        for compute in [false, true] {
+            let byte = if compute { 0x92 } else { 0x37 };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 256, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                Format: DXGI_FORMAT_R8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut texture = None;
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let (upload, data) = host.upload_buffer(Pool::Upload, 256).unwrap();
+            // SAFETY: single 256-byte row and a live mapped upload of that size.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture,
+                ).unwrap();
+                host.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&raw mut footprint), None, None, None);
+                data.write_bytes(byte, 256);
+                upload.Unmap(0, None);
+            }
+            let source = Arc::new(HostTexture::own(texture.unwrap(), D3D12_RESOURCE_STATE_COPY_DEST.0 as u32));
+            source.stated(barriers::WHOLE, barriers::LAYOUT_COPY_DEST);
+            // Two owed destinations, one source transition and two dense
+            // buffer ranges with a gap that must not land in guest memory.
+            let targets = [(); 2].map(|_| {
+                let block = Block::make(256).unwrap();
+                let k = Arc::new(Kept {
+                    case: Case::ReadMap, buffer: block.buffer, data: block.data, size: block.size,
+                    footprint,
+                    #[cfg(feature = "diagnostics")]
+                    in_air: Mutex::default(),
+                    #[cfg(feature = "diagnostics")]
+                    ran_sent: AtomicU64::new(0),
+                    #[cfg(feature = "diagnostics")]
+                    checked: AtomicU64::new(0),
+                });
+                let mut all = kept_mut();
+                all.by_resource.insert(k.data, k.clone());
+                all.first.push((k.clone(), source.clone()));
+                k
+            });
+            let list = host.new_list_for(compute).unwrap();
+            // SAFETY: both destinations and the shared upload remain live through the fence.
+            unsafe {
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&source.texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&upload),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                };
+                list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                // Give the gap a nonzero value on the GPU so an accidental
+                // landing of the padded staging span is observable.
+                list.list.CopyBufferRegion(&shadow.buffer, 0, &upload, 0, 72);
+            }
+            shadow.gpu_writes(&list, start as u64, 4);
+            shadow.gpu_writes(&list, (start + 8) as u64, 64);
+            barriers::wait(&list, barriers::Wait::CopyAfter);
+            list.close();
+            let number = 1 + u64::from(compute);
+            let mut tail = None;
+            let mut moved = Vec::new();
+            barriers::copyback_scope(compute, || {
+                copyback::behind(host, &[&list], number, &mut moved, &mut tail, None);
+            });
+            assert_eq!(moved, [Arc::as_ptr(&source) as usize]);
+            let mut commands = vec![Some(list.list.cast().unwrap())];
+            tail.unwrap().close(number, &mut commands);
+            // SAFETY: closed lists of the same type, owned until the fence completes.
+            unsafe {
+                let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: list.list.GetType(), ..Default::default()
+                }).unwrap();
+                let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                let event = CreateEventW(None, false, false, None).unwrap();
+                queue.ExecuteCommandLists(&commands);
+                queue.Signal(&fence, 1).unwrap();
+                fence.SetEventOnCompletion(1, event).unwrap();
+                let result = WaitForSingleObject(event, 10_000);
+                CloseHandle(event).unwrap();
+                assert_eq!(result, WAIT_OBJECT_0);
+                assert_eq!(fence.GetCompletedValue(), 1);
+                host.device.GetDeviceRemovedReason().unwrap();
+            }
+            list.land_readbacks_for_test();
+            assert_eq!(&guest[..4], &[byte; 4]);
+            assert_eq!(&guest[4..8], &[0; 4]);
+            assert_eq!(&guest[8..72], &[byte; 64]);
+            assert_eq!(guest[72], 0);
+            for k in targets {
+                // SAFETY: committed readback mapping still owned by k, GPU fence completed.
+                assert_eq!(unsafe { std::slice::from_raw_parts(k.data as *const u8, 256) }, &[byte; 256]);
+                #[cfg(feature = "diagnostics")]
+                assert!(k.in_air.lock().unwrap().is_empty());
+                forget(k.data);
+            }
+        }
+        wcheap::released(start, 2);
+    }
+
+    /// The water's targets of a frame, straight and by way of the card's
+    /// memory (`copyback::staged`): the same bytes arrive. Prints how long
+    /// either holds the host queue, with nothing else on the card; it is at
+    /// full speed once the straight way takes what the bus needs for 3 MB.
+    #[test]
+    #[ignore = "run alone with LARP_COPYBACK_STAGED=1 on a hardware D3D12 adapter"]
+    fn copies_by_way_of_the_cards_memory_bring_the_same_bytes() {
+        use crate::{copyback::staged, host::transition, hostmem::Pool};
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::Interface;
+
+        const ROUNDS: usize = 200;
+        let host = crate::host::host().unwrap();
+        staged::prewarm();
+        let map = (DXGI_FORMAT_R32_FLOAT, 256, 256);
+        let small = (DXGI_FORMAT_R32G32_FLOAT, 64, 64);
+        let wide = (DXGI_FORMAT_R8_UINT, 4096, 64);
+        let targets = [
+            map, map, map, map, (DXGI_FORMAT_R32G32_FLOAT, 256, 256), (DXGI_FORMAT_R8_UINT, 2048, 128),
+            (DXGI_FORMAT_R16G16_UINT, 128, 128), wide, small, wide, small, (DXGI_FORMAT_R16_UINT, 4096, 64), small,
+        ];
+        let filled = host.new_list().unwrap();
+        // Per target its readback buffer, its texture, filled, and its
+        // bytes, with the buffer they go up from.
+        let (work, bytes): (Vec<_>, Vec<_>) = targets
+            .into_iter()
+            .enumerate()
+            .map(|(n, (format, width, height))| {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: width, Height: height, DepthOrArraySize: 1, MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                };
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+                let (mut texture, mut size) = (None, 0u64);
+                // SAFETY: plain creation and a query; the bytes written and
+                // copied are the footprint's of a mapped buffer of its size.
+                unsafe {
+                    host.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&raw mut footprint), None, None, Some(&mut size));
+                    host.device.CreateCommittedResource(
+                        &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture,
+                    ).unwrap();
+                    let texture: ID3D12Resource = texture.unwrap();
+                    let bytes: Vec<u8> = (0..size as usize).map(|i| 0x40 | ((i * 7 + i / 256 + n) & 0x1f) as u8).collect();
+                    let (upload, data) = host.upload_buffer(Pool::Upload, size).unwrap();
+                    data.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&texture),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&upload),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                    };
+                    filled.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                    filled.list.ResourceBarrier(&[transition(
+                        &texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON,
+                    )]);
+                    let block = Block::make(size).unwrap();
+                    let k = Arc::new(Kept {
+                        case: Case::ReadMap, buffer: block.buffer, data: block.data, size: block.size,
+                        footprint,
+                        #[cfg(feature = "diagnostics")]
+                        in_air: Mutex::default(),
+                        #[cfg(feature = "diagnostics")]
+                        ran_sent: AtomicU64::new(0),
+                        #[cfg(feature = "diagnostics")]
+                        checked: AtomicU64::new(0),
+                    });
+                    let source = Arc::new(HostTexture::own(texture, D3D12_RESOURCE_STATE_COMMON.0 as u32));
+                    ((k, source), (bytes, upload))
+                }
+            })
+            .unzip();
+        // SAFETY: plain creation on the live device.
+        let (queue, fence, stamps) = unsafe {
+            let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let mut stamps: Option<ID3D12QueryHeap> = None;
+            let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 };
+            host.device.CreateQueryHeap(&desc, &mut stamps).unwrap();
+            (queue, fence, stamps.unwrap())
+        };
+        let mut sent = 0;
+        let mut run = |list: &crate::host::HostList, batch: Option<staged::Batch>| {
+            list.close();
+            sent += 1;
+            // SAFETY: a closed list of the queue's type; it, the copy
+            // queue's and all they name are held until both have run.
+            unsafe {
+                queue.ExecuteCommandLists(&[Some(list.list.cast().unwrap())]);
+                queue.Signal(&fence, sent).unwrap();
+                let on = batch.map(|batch| batch.send(&fence, sent).unwrap());
+                let (fence, value) = on.as_ref().map_or((&fence, sent), |(value, _)| (staged::fence(), *value));
+                while fence.GetCompletedValue() < value {
+                    std::thread::yield_now();
+                }
+                host.device.GetDeviceRemovedReason().unwrap();
+            }
+        };
+        run(&filled, None);
+        let moved = |from, to| work.iter().map(|(_, source)| transition(&source.texture, from, to)).collect::<Vec<_>>();
+        let [common, source] = [D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE];
+        let ticks = Block::make(16).unwrap();
+        // SAFETY: a plain query.
+        let hz = unsafe { queue.GetTimestampFrequency() }.unwrap() as f64;
+        for pass in 0..10 {
+            for by_way in [false, true] {
+                let batch = by_way.then(|| {
+                    staged::plan(host, crate::queues::GRAPHICS, destinations(&work)).expect("LARP_COPYBACK_STAGED=1 and a place")
+                });
+                let list = host.new_list().unwrap();
+                // SAFETY: an open list, live buffers and textures; nothing
+                // runs, so the readback buffers are the CPU's.
+                unsafe {
+                    for (k, _) in &work {
+                        (k.data as *mut u8).write_bytes(0, k.size as usize);
+                    }
+                    list.list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                    for _ in 0..ROUNDS {
+                        list.list.ResourceBarrier(&moved(common, source));
+                        record(&list.list, &work, batch.as_ref());
+                        list.list.ResourceBarrier(&moved(source, common));
+                    }
+                    list.list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                    list.list.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &ticks.buffer, 0);
+                }
+                run(&list, batch);
+                // SAFETY: mapped buffers of these sizes, and all copies have run.
+                unsafe {
+                    let [from, to] = (ticks.data as *const [u64; 2]).read();
+                    let us = (to - from) as f64 * 1e6 / hz / ROUNDS as f64;
+                    eprintln!("pass {pass}: {us:.1} us {}", if by_way { "first into the card's memory" } else { "straight" });
+                    for (n, ((k, _), (want, _))) in work.iter().zip(&bytes).enumerate() {
+                        let got = std::slice::from_raw_parts(k.data as *const u8, k.size as usize);
+                        assert!(got == want, "pass {pass}, target {n}, by way of the card's memory: {by_way}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn newest_writes_supersede_retries_without_losing_other_destinations() {
+        let a = Arc::new(1);
+        let b = Arc::new(2);
+        let buffered = HashMap::from([(7, a.clone()), (8, b.clone())]);
+        let newest = Arc::new(42);
+        let writes = [(7, newest.clone()), (9, Arc::new(3)), (7, Arc::new(4)), (8, newest.clone())];
+        let mut work = collect_writes(&buffered, writes.into_iter().chain(std::iter::from_fn(|| panic!("older list"))));
+        assert_eq!(work.len(), 2);
+        assert!(work.iter().all(|(_, src)| Arc::ptr_eq(src, &newest)));
+        let reused = Arc::new(1);
+        let owed = vec![(a, Arc::new(5)), (reused.clone(), Arc::new(6)), (b, Arc::new(7))];
+        assert_eq!(merge_owed(&mut work, owed), 1);
+        assert_eq!(work.len(), 3);
+        assert!(Arc::ptr_eq(&work[2].0, &reused));
+        assert_eq!(*work[2].1, 6);
     }
 
     #[test]

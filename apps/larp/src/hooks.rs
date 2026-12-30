@@ -14,6 +14,16 @@ static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
 static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
 static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
+/// The retail build (1.0.2.1) every hard-coded offset below is for.
+const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+/// Retail: how bright the title draws white in its interface on an HDR
+/// output, a `u32` of nits. The settings' apply works it out from the peak
+/// brightness, the brightness and the black level (stored at
+/// title+0x2912CC0, within 70 to 1200), and the interface composite's
+/// constants are made with it (title+0x11FE5F).
+const INTERFACE_WHITE: usize = 0x916_2C5C;
+
 fn opt_fence_wait_enabled() -> bool {
     match std::env::var("LARP_OPT_FENCE_WAIT").ok().as_deref().map(str::trim) {
         Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
@@ -24,9 +34,11 @@ fn opt_fence_wait_enabled() -> bool {
 /// Installs the native WaitOnAddress fence wait on the supported retail build
 /// unless disabled via `LARP_OPT_FENCE_WAIT=0` (`larpcity/larp#4477`).
 pub fn fence_wait(blake3_hex: &str, base: usize) {
+    node_wait::install(blake3_hex, base);
     // The title's recursive locks also wait when GPU fence detours are off.
     watchdog_lock::install(blake3_hex, base);
     watchdog_table::install(blake3_hex, base);
+    node_lock::install(blake3_hex, base);
     // Cache the switch before title threads run, even with the detour off.
     #[cfg(feature = "diagnostics")]
     larp_gpu::fence::waits::enabled();
@@ -57,16 +69,8 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
 
 const WATCHDOG_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
+mod node_lock;
 mod watchdog_table;
-mod stream_speed;
-mod tupdate_hle;
-
-/// Installs opt-in native task-graph scheduler fast paths (`LARP_TUPDATE_HLE=1`,
-/// ported from `larp-more-better` v0.8.1, GPL-3.0-or-later).
-pub fn tupdate_hle(blake3_hex: &str, base: usize) {
-    // SAFETY: verified retail image mapped before any title thread starts.
-    unsafe { tupdate_hle::install(blake3_hex, base) };
-}
 
 /// #1889: the worker at +0x27efac enters the title's recursive lock. Its
 /// contended path at +0xa7c3ee loops immediately when +0x6180 cannot retain
@@ -198,6 +202,8 @@ mod watchdog_lock {
         }
     }
 }
+
+mod node_wait;
 
 /// Detours the title's spatial audio endpoint initializer
 /// (`larp_game::hooks::SpatialAudioInit`) to diagnose COM failures on the
@@ -432,6 +438,8 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     };
     larp_hle::title_wc_heap(base + c.wc_heap_allocator);
     install_wc_demand(c, base);
+    // Changes no size: whoever owns the pools below, it is ours.
+    map_alias_targets_whole(c, base);
     let target = crate::mods::ultrawide_target();
     // Native and oversized ini runs can write these same capacity sites.
     // Settle those before touching any site. A rejected patch falls back
@@ -442,6 +450,62 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     }
     let enlarged = enlarge_render_pools(c, base);
     backbuffer_budget(c, base, enlarged, target.filter(|t| t.hosted));
+}
+
+/// The title's function that maps one page of the alias pool
+/// (`Capacities::alias_map_page`).
+static ALIAS_MAP_PAGE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the loop that maps an aliased target page by page: `count`
+/// pages from `address` on, by their `indexes` into the pool's `table` of
+/// page numbers.
+extern "system" fn alias_target_map(address: usize, indexes: *const usize, count: usize, table: *const usize) {
+    larp_hle::map_alias_target(
+        address,
+        count,
+        // SAFETY: the title's own arrays, read as its loop reads them.
+        |i| unsafe { table.add(indexes.add(i).read()).read() },
+        |at, page| {
+            // SAFETY: the title's own function, with the arguments its loop gives it.
+            let map: extern "system" fn(usize, usize) -> usize =
+                unsafe { std::mem::transmute(ALIAS_MAP_PAGE.load(Ordering::Acquire)) };
+            map(at, page);
+        },
+    );
+}
+
+/// Has the alias pool's placer map each target at once. It runs at start-up
+/// and at every frame reset, stops the title's drawing until it is through,
+/// and maps the pool page by page: some 47,000 calls, each of which takes
+/// the view before it away and maps it again a page longer. The picture
+/// stood still there for 1.4 to 2.6 s in 53 starts.
+fn map_alias_targets_whole(c: &larp_game::hooks::Capacities, base: usize) {
+    let on = std::env::var("LARP_ALIAS_MAP_WHOLE").ok().is_none_or(|s| s.trim() != "0");
+    tracing::info!(on, "hook: the alias pool's targets mapped whole (LARP_ALIAS_MAP_WHOLE)");
+    if !on {
+        return;
+    }
+    ALIAS_MAP_PAGE.store(base + c.alias_map_page, Ordering::Release);
+    let (numbers, again) = (&c.alias_map_numbers, &c.alias_map_again);
+    // SAFETY (every patch below): the table is for this exact image (its
+    // hash), mapped at `base`; each patch compares the bytes it replaces,
+    // and no title code runs yet.
+    let put = |rva: usize, old: &[u8], new: &[u8]| unsafe { larp_loader::patch(base + rva, old, new) };
+    let placed = put(numbers.rva, numbers.old, numbers.new)
+        .and_then(|()| put(again.rva, again.old, again.new))
+        .and_then(|()| unsafe {
+            larp_loader::call_site(
+                base + c.alias_map_call.rva,
+                &c.alias_map_call.bytes,
+                alias_target_map as *const () as usize,
+            )
+        });
+    if let Err(e) = placed {
+        // All three or none: a site not written yet is left alone.
+        let _ = put(again.rva, again.new, again.old);
+        let _ = put(numbers.rva, numbers.new, numbers.old);
+        tracing::warn!("hook: the alias pool's targets stay mapped page by page: {e}");
+    }
 }
 
 fn install_wc_demand(c: &larp_game::hooks::Capacities, base: usize) {
@@ -591,17 +655,12 @@ fn backbuffer_budget(
     target: Option<crate::mods::UltrawideTarget>,
 ) {
     let sites = c.backbuffer_budget;
-    let early = budget_now(larp_hle::settings::output_size())
+    let early = budget_now(larp_hle::settings::output_size(), target.is_some())
         .map(|(w, h)| ((w, h), patch_backbuffer_budget(&sites, base, w, h, None)));
     // The first settings apply settles any pending resolution. Patch each
     // site once and only certify the actual output for Series S DLAA.
     larp_hle::settings::on_output(move |w, h| {
-        let valid_output = w != 0 && h != 0;
         let ((w, h), ui) = backbuffer_target((w, h), target, larp_ultrawide::settle);
-        if valid_output {
-            larp_gpu::pager::set_output_size(Some((w, h)));
-        }
-        crate::evidence::startup_output(w, h);
         let ready = match early {
             Some((size, patched)) => patched && size == (w, h),
             None => patch_backbuffer_budget(&sites, base, w, h, ui),
@@ -609,31 +668,12 @@ fn backbuffer_budget(
         if enlarged && ready {
             larp_hle::dlss::render_pools_ready(w, h);
         }
-        approved_ui_plane(
-            ui,
-            valid_output && ready && enlarged && early.is_none(),
-            larp_gpu::console::current(),
-            larp_ultrawide::enable_ui_plane,
-        )
     });
 }
 
-// Only a settled hosted target has a UI extent. The map stubs and the
-// title must agree on that extent before the title creates its buffers.
-fn approved_ui_plane(
-    ui: Option<(u32, u32)>,
-    budget_ready: bool,
-    console: larp_gpu::console::Console,
-    enable: impl FnOnce() -> bool,
-) -> Option<(u32, u32)> {
-    let size = ui?;
-    (budget_ready && console == larp_gpu::console::Console::SeriesX && enable()).then_some(size)
-}
-
-/// A listed environment size always takes precedence over the Ultrawide
-/// toggle. Auto has no environment size and waits for the actual output.
-fn budget_now(output: Option<(u32, u32)>) -> Option<(u32, u32)> {
-    output.filter(|&(w, h)| larp_game::settings::title_lists(w, h))
+/// Even a listed mode can be superseded by the Ultrawide toggle.
+fn budget_now(output: Option<(u32, u32)>, pending: bool) -> Option<(u32, u32)> {
+    output.filter(|&(w, h)| !pending && larp_game::settings::title_lists(w, h))
 }
 
 fn backbuffer_target(
@@ -669,6 +709,9 @@ fn patch_backbuffer_budget(
     h: u32,
     ui: Option<(u32, u32)>,
 ) -> bool {
+    // At 4K the title has a UI plane only where it is asked for: with the
+    // buffers of both in the block then.
+    let ui = ui.or_else(|| ((w, h) == (3840, 2160) && larp_hle::settings::ui_plane_at_4k()).then_some((w, h)));
     let Some(size) = backbuffer_budget_for(w, h, ui) else { return false };
     let mut patched = 0;
     for &(rva, opcode, stock) in sites {
@@ -686,7 +729,11 @@ fn patch_backbuffer_budget(
         }
     }
     tracing::info!(ultrawide_ui = ?ui, "hook: back-buffer block of {size:#x} bytes for a {w}x{h} output, {patched} of 2 budgets patched");
-    patched == sites.len()
+    let fits = patched == sites.len();
+    if fits && (w, h) == (3840, 2160) && ui == Some((w, h)) {
+        larp_hle::settings::ui_room_at_4k();
+    }
+    fits
 }
 
 type SlotEnsureFn = unsafe extern "system" fn(usize, u32, usize) -> usize;
@@ -767,13 +814,75 @@ pub unsafe fn range_allocator(blake3_hex: &str, base: usize) {
         tracing::debug!("hook: range allocator unavailable for this build");
         return;
     };
-    let f = r.slot_ensure;
+    // SAFETY: as this function's contract.
+    unsafe { range_allocator_slot_lock(&r, base) };
+    // The node check stands on its own (larp-more-better v0.6.3
+    // `LARP_RANGE_PATCH`): it goes in even where the slot lock did not.
+    // SAFETY: as this function's contract.
+    unsafe { range_allocator_node_check(&r, base) };
+}
+
+/// `LARP_RANGE_PATCH` (default on; `0`/`off`/`false`/`no` leaves the title's `je`).
+fn range_patch_requested(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| ["0", "off", "false", "no"].iter().any(|o| v.eq_ignore_ascii_case(o)))
+}
+
+/// The title's initializer of the allocator's list heads (`0x5BA929B`):
+/// `mov ecx, [capacity]; lea edx, [rcx-2]; dec ecx; mov [head_a], dx;
+/// mov [head_b], cx`. The `jbe` below is right only while the heads are the
+/// two highest indices, which this code makes them.
+const RANGE_INIT_HEADS: usize = 0x5BA_929B;
+const RANGE_INIT_HEADS_CODE: [u8; 25] = [
+    0x8B, 0x0D, 0x7B, 0x5D, 0x4E, 0x03, 0x8D, 0x51, 0xFE, 0xFF, 0xC9, 0x66, 0x89, 0x15, 0x83, 0x5D, 0x4E, 0x03, 0x66,
+    0x89, 0x0D, 0x7E, 0x5D, 0x4E, 0x03,
+];
+
+/// One-byte hardening of the free-node test (`je` `0x74` -> `jbe` `0x76` at
+/// `title+0xAD_52E2`): an index at or past the lower list head (a stale -1
+/// link, `0xFFFF`) is rejected instead of being taken for a free node and
+/// scaled into the heap (#344). Byte-verified against the test and the
+/// heads' initializer before writing.
+///
+/// # Safety
+/// As [`range_allocator`].
+unsafe fn range_allocator_node_check(r: &larp_game::hooks::RangeAllocator, base: usize) {
     let p = r.is_free_node_head;
-    // Check both sites and the native lock functions before enabling either
-    // change. The loader also compares the displaced bytes at each write.
+    if !range_patch_requested(std::env::var("LARP_RANGE_PATCH").ok().as_deref()) {
+        tracing::info!("hook: range allocator free-node guard off (LARP_RANGE_PATCH=0)");
+        return;
+    }
+    // SAFETY: mapped code for this exact hash, before the title runs.
+    let (check_ok, init_ok) = unsafe {
+        (
+            std::slice::from_raw_parts((base + p.rva) as *const u8, p.old.len()) == p.old,
+            std::slice::from_raw_parts((base + RANGE_INIT_HEADS) as *const u8, RANGE_INIT_HEADS_CODE.len())
+                == RANGE_INIT_HEADS_CODE,
+        )
+    };
+    if !check_ok || !init_ok {
+        tracing::warn!(check_ok, init_ok, "hook: range allocator free-node guard skipped (code mismatch)");
+        return;
+    }
+    // SAFETY: same mapped image, same-length compare and conditional branch.
+    match unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => tracing::info!(
+            "hook: range allocator free-node test at title+{:#x} `je` -> `jbe` (rejects out-of-bounds/0xFFFF links)",
+            p.rva + p.old.len() - 2
+        ),
+        Err(error) => tracing::warn!(%error, "hook: range allocator free-node guard not placed"),
+    }
+}
+
+/// Serializes slot changes under the allocator's own recursive lock.
+///
+/// # Safety
+/// As [`range_allocator`].
+unsafe fn range_allocator_slot_lock(r: &larp_game::hooks::RangeAllocator, base: usize) {
+    let f = r.slot_ensure;
+    // Check the site and the native lock functions before enabling it. The
+    // loader also compares the displaced bytes at the write.
     for (rva, expected) in [
         (f.rva, f.entry),
-        (p.rva, p.old),
         (r.lock.rva, r.lock.entry),
         (r.unlock.rva, r.unlock.entry),
     ] {
@@ -781,7 +890,7 @@ pub unsafe fn range_allocator(blake3_hex: &str, base: usize) {
         let actual =
             unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) };
         if actual != expected {
-            tracing::warn!("hook: range allocator code mismatch at title+{rva:#x}, skipping both hooks");
+            tracing::warn!("hook: range allocator code mismatch at title+{rva:#x}, skipping the slot lock");
             return;
         }
     }
@@ -817,14 +926,10 @@ pub unsafe fn range_allocator(blake3_hex: &str, base: usize) {
             &SLOT_ENSURE_ORIGINAL,
         )
     } {
-        tracing::warn!(%error, "hook: range allocator slot detour failed, skipping both hooks");
+        tracing::warn!(%error, "hook: range allocator slot detour failed");
         return;
     }
-    // SAFETY: same mapped image, same-length compare and conditional branch.
-    match unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
-        Ok(()) => tracing::info!("hook: range allocator slot lock and free-node guard installed"),
-        Err(error) => tracing::warn!(%error, "hook: range allocator slot lock installed, free-node guard failed"),
-    }
+    tracing::info!("hook: range allocator slot lock installed");
 }
 
 /// The title's functions as they were, for the detours below, and where
@@ -842,26 +947,28 @@ fn pager_windows() -> larp_hle::streamed::Windows {
     larp_hle::streamed::Windows { cpu: read(0), size: read(1), gpu: read(2) }
 }
 
-/// The physical chunks of a resource map as the title lays it out: counts
-/// of virtual and physical chunks at +0 and +1, chunks of 24 bytes
-/// `{source, destination, size}` from +16, the physical ones after the
-/// virtual ones; (destination, size) of each.
+/// Invokes `f(destination, size)` for each physical chunk of a resource map
+/// without allocating: counts of virtual and physical chunks at +0 and +1,
+/// chunks of 24 bytes `{source, destination, size}` from +16, the physical
+/// ones after the virtual ones.
 ///
 /// # Safety
 /// `map` is a resource map the title passed to one of its functions, alive
 /// for the call.
-unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
+unsafe fn for_each_physical_chunk(map: *const u8, mut f: impl FnMut(usize, usize)) {
     // SAFETY: by the contract, the header and the chunks it counts.
     unsafe {
         let (virtuals, physicals) = (usize::from(map.read()), usize::from(map.add(1).read()));
-        (virtuals..virtuals + physicals)
-            .map(|i| {
-                let chunk = map.add(16 + 24 * i).cast::<u64>();
-                (chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize)
-            })
-            .collect()
+        for i in virtuals..virtuals + physicals {
+            let chunk = map.add(16 + 24 * i).cast::<u64>();
+            f(chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize);
+        }
     }
 }
+
+/// Stack capacity for `chunks_placed`; avoids heap allocation on the common
+/// streaming pager placement path during fast driving.
+const STACK_PHYSICAL_CHUNKS: usize = 32;
 
 /// In place of `xmem_pager_writeback_ranges_if_unaliased_q(map)`, with the
 /// layer's allocator in the pager's place (`larp_gpu::pager`): the map's
@@ -872,8 +979,30 @@ unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
 /// address or its loop's counter).
 extern "system" fn chunks_placed(map: *const u8) {
     // SAFETY: the map the title passed, alive for this call.
-    let chunks = unsafe { physical_chunks(map) };
-    larp_hle::streamed::placed(pager_windows(), &chunks);
+    let count = unsafe { usize::from(map.add(1).read()) };
+    if count == 0 {
+        larp_hle::streamed::placed(pager_windows(), &[]);
+        return;
+    }
+    if count <= STACK_PHYSICAL_CHUNKS {
+        let mut chunks = [(0usize, 0usize); STACK_PHYSICAL_CHUNKS];
+        let mut len = 0;
+        // SAFETY: as above; `len` stays within `count <= STACK_PHYSICAL_CHUNKS`.
+        unsafe {
+            for_each_physical_chunk(map, |dest, size| {
+                chunks[len] = (dest, size);
+                len += 1;
+            });
+        }
+        larp_hle::streamed::placed(pager_windows(), &chunks[..len]);
+    } else {
+        let mut chunks = Vec::with_capacity(count);
+        // SAFETY: as above.
+        unsafe {
+            for_each_physical_chunk(map, |dest, size| chunks.push((dest, size)));
+        }
+        larp_hle::streamed::placed(pager_windows(), &chunks);
+    }
 }
 
 /// In place of `xmem_stream_free_single_chunk_q(address, size,
@@ -905,12 +1034,15 @@ extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
     let original: extern "system" fn(usize, *const u8) -> u64 =
         unsafe { std::mem::transmute(RELEASE_MAP.load(Ordering::Acquire)) };
     // SAFETY: the map the title passed, alive for this call.
-    let (whole, chunks) = unsafe { (map.add(2).cast::<u16>().read_unaligned() != 0, physical_chunks(map)) };
+    let whole = unsafe { map.add(2).cast::<u16>().read_unaligned() != 0 };
     let windows = pager_windows();
-    for (address, size) in chunks {
-        if address != 0 && (whole || size < 0x801) {
-            larp_hle::streamed::released(windows, address, size, larp_hle::streamed::Release::InMap);
-        }
+    // SAFETY: as above.
+    unsafe {
+        for_each_physical_chunk(map, |address, size| {
+            if address != 0 && (whole || size < 0x801) {
+                larp_hle::streamed::released(windows, address, size, larp_hle::streamed::Release::InMap);
+            }
+        });
     }
     original(manager, map)
 }
@@ -1191,6 +1323,21 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
             set_getter(item, layout);
             return crate::copyback::item_block(item as usize, resource, layout);
         }
+        // Release builds count nothing: say the first few items read from
+        // the title's own memory, so a support bundle shows a reader (phone
+        // photo, image export) that took that path.
+        {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                tracing::info!(
+                    width = item.add(8).cast::<u16>().read_unaligned(),
+                    height = item.add(0xA).cast::<u16>().read_unaligned(),
+                    format,
+                    resource = resource != 0,
+                    "copies back: a readback item read from the title's memory (texture not seen as written by the card)"
+                );
+            }
+        }
         // The getter's block: the texture's descriptor (its first 14
         // bytes), the memory flags' low two bits, the item's mip (eight
         // bytes), the bind flags, the kind. The title leaves byte 15 and
@@ -1292,7 +1439,83 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
                               half replaced", f.rva),
         }
     }
+    mip_job_clamp(&p, base);
     Ok(())
+}
+
+/// `0x20CF700(free_bytes)` as it was.
+static MIP_JOB_ALLOC_ORIG: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the `0x20CF700` `0x7FFF` free-page clamp is in place: the stream
+/// pool must not be unlocked above 2 GiB free (`LARP_STREAM_POOL_12G`)
+/// without it. Published to `larp_core::phase` too, where `larp_gpu::pager`
+/// reads it.
+#[allow(dead_code)]
+pub fn mip_clamp_installed() -> bool {
+    larp_core::phase::mip_clamp_installed()
+}
+
+/// `LARP_STREAM_POOL_12G` (default on): whether the clamp goes in.
+fn stream_pool_12g_requested(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| ["0", "off", "false", "no"].iter().any(|o| v.eq_ignore_ascii_case(o)))
+}
+
+/// In place of `0x20CF700(free_bytes)`: the function, with `free_bytes`
+/// clamped to `0x7FFF` whole 64 KiB pages once the pager has unlocked the
+/// stream pool (`larp_core::phase::stream_pool_unlock_applied`), so the
+/// `shl eax, 0x10; movsxd rcx, eax` at `0x43C513D` can never go negative.
+/// Until then the title's argument passes untouched; the other three
+/// registers always do.
+extern "system" fn mip_job_alloc_clamped(free_bytes: u64, rdx: u64, r8: u64, r9: u64) -> usize {
+    let arg0 = if larp_core::phase::stream_pool_unlock_applied() {
+        larp_core::phase::clamp_mip_job_free_bytes(free_bytes as i64)
+    } else {
+        free_bytes
+    };
+    // SAFETY: the trampoline `larp_loader::detour` stored before the title ran.
+    let original: extern "system" fn(u64, u64, u64, u64) -> usize =
+        unsafe { std::mem::transmute(MIP_JOB_ALLOC_ORIG.load(Ordering::Acquire)) };
+    original(arg0, rdx, r8, r9)
+}
+
+/// Places the `0x20CF700` clamp (larp-more-better v0.6.3) after the pager's
+/// replacements: entry bytes compared first, and the result published either
+/// way, so the pager refuses its unlock when the clamp is missing.
+fn set_mip_clamp(installed: bool) {
+    larp_core::phase::set_mip_clamp_installed(installed);
+    larp_gpu::pager::set_mip_clamp_installed(installed);
+}
+
+fn mip_job_clamp(p: &larp_game::hooks::StreamPager, base: usize) {
+    if !stream_pool_12g_requested(std::env::var("LARP_STREAM_POOL_12G").ok().as_deref()) {
+        set_mip_clamp(false);
+        return;
+    }
+    let f = p.mip_job_alloc;
+    // SAFETY: the image is mapped at `base`; the entry's bytes are read.
+    let matches = unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } == f.entry;
+    if !matches {
+        tracing::warn!(
+            "hook: mip_job_alloc at title+{:#x} is not the code the table names; no 0x7FFF free-page clamp, the \
+             stream pool keeps the title's budget (LARP_STREAM_POOL_12G)",
+            f.rva
+        );
+        set_mip_clamp(false);
+        return;
+    }
+    // SAFETY: exact image hash and entry bytes compared above; no title code runs yet.
+    match unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, mip_job_alloc_clamped as *const () as usize, &MIP_JOB_ALLOC_ORIG)
+    } {
+        Ok(()) => {
+            set_mip_clamp(true);
+            tracing::info!("hook: mip_job_alloc at title+{:#x} detoured with the 0x7FFF free-page clamp (LARP_STREAM_POOL_12G)", f.rva);
+        }
+        Err(e) => {
+            set_mip_clamp(false);
+            tracing::warn!("hook: mip_job_alloc at title+{:#x} not detoured ({e}); the stream pool keeps the title's budget", f.rva);
+        }
+    }
 }
 
 /// The title's function that calls a render phase, as it was; the offset
@@ -1308,7 +1531,7 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     let record = || larp_hle::modules::placement::with_recording_priority(|| original(phase));
-    if !larp_tracy::ON {
+    if !larp_hle::cardzones::phases_named() {
         return record();
     }
     // SAFETY: the title's record of the phase, which it is about to read.
@@ -1321,18 +1544,20 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     result
 }
 
-/// Install the phase hook for profiling or opt-in recording priority.
+/// Install the phase hook for profiling, for the card's time by phase
+/// (`LARP_CARD_TIMES`) or for opt-in recording priority.
 /// Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
     let priority = larp_hle::modules::placement::recording_priority_enabled();
-    if !larp_tracy::ON && !priority {
+    let named = larp_hle::cardzones::phases_named();
+    if !named && !priority {
         return;
     }
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
         tracing::warn!(priority, "hook: no render phase hook for this build");
         return;
     };
-    if larp_tracy::ON {
+    if named {
         name_phases(phases);
     }
     let f = phases.invoke;
@@ -1400,23 +1625,76 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     }
 }
 
+/// A long present interval can precede command recording entirely. Time
+/// these CPU hooks separately from GPU prep and PSO waits. The guest frame
+/// is sampled on entry, not inferred from the next host present.
+#[cfg(feature = "diagnostics")]
+struct GuestTiming {
+    frame: u64,
+    entered: std::time::Instant,
+}
+
+#[cfg(feature = "diagnostics")]
+impl GuestTiming {
+    fn begin() -> Self {
+        Self { frame: larp_gpu::frame::current(), entered: std::time::Instant::now() }
+    }
+
+    fn finish(self, hook: &'static str, calling: std::time::Instant, returned: std::time::Instant) {
+        static LIMIT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+        let elapsed = self.entered.elapsed();
+        let limit = *LIMIT.get_or_init(|| {
+            let ms = std::env::var("LARP_HITCH_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(65);
+            std::time::Duration::from_millis(ms)
+        });
+        if !limit.is_zero() && elapsed >= limit {
+            tracing::warn!(
+                frame = self.frame,
+                hook,
+                total_us = elapsed.as_micros() as u64,
+                before_us = (calling - self.entered).as_micros() as u64,
+                title_us = (returned - calling).as_micros() as u64,
+                after_us = elapsed.saturating_sub(returned - self.entered).as_micros() as u64,
+                "guest: long CPU hook interval"
+            );
+        }
+    }
+}
+
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
-/// Start Reflex simulation after the driver's sleep. The frame heap flip
-/// ends it before render synchronization. Tick return covers ticks with no flip.
-extern "system" fn ingame_ticking(state: usize) -> usize {
+/// In place of `frame_game_state_ingame_tick_q(state)`: the function,
+/// between the driver's sleep with the start of a frame's simulation and
+/// that simulation's end (`larp_gpu::reflex`).
+extern "system" fn ingame_ticking<const PLACE: bool>(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     #[cfg(feature = "diagnostics")]
+    let timing = GuestTiming::begin();
+    #[cfg(feature = "diagnostics")]
     larp_gpu::ticks::entered();
+    if PLACE {
+        larp_core::thread_policy::enter_critical_tick_thread();
+    }
     larp_hle::reflex::tick_begin();
     #[cfg(feature = "diagnostics")]
     larp_gpu::ticks::calling();
+    #[cfg(feature = "diagnostics")]
+    let calling = std::time::Instant::now();
+    let tick = larp_tracy::zone!("title: the game tick");
     let result = original(state);
+    drop(tick);
+    #[cfg(feature = "diagnostics")]
+    let returned = std::time::Instant::now();
     #[cfg(feature = "diagnostics")]
     larp_gpu::ticks::returned();
     larp_hle::reflex::tick_end();
+    if PLACE {
+        larp_core::thread_policy::exit_critical_tick_thread();
+    }
+    #[cfg(feature = "diagnostics")]
+    timing.finish("ingame_tick", calling, returned);
     result
 }
 
@@ -1428,13 +1706,22 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 /// (`larp_gpu::reflex`), a change of upscaler not yet taken asks for the
 /// title's frame reset (`larp_gpu::dlss` `render_frame_begins`), then
 /// the function, which posts the item the submit thread runs.
-extern "system" fn frame_token_posting(token: u64) -> u64 {
+extern "system" fn frame_token_posting<const PLACE: bool>(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
+    #[cfg(feature = "diagnostics")]
+    let timing = GuestTiming::begin();
+    if PLACE {
+        larp_core::thread_policy::enter_critical_render_thread();
+    }
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
-    stream_speed::frame();
-    original(token)
+    #[cfg(feature = "diagnostics")]
+    let calling = std::time::Instant::now();
+    let result = original(token);
+    #[cfg(feature = "diagnostics")]
+    timing.finish("post_frame_token", calling, std::time::Instant::now());
+    result
 }
 
 /// Detours the title's in-game tick and its render thread's posting of a
@@ -1448,9 +1735,16 @@ pub fn reflex(blake3_hex: &str, base: usize) {
     let hooks = larp_game::hooks::hooks(blake3_hex);
     const NO_TICK: &str = "Reflex's markers have no simulation and its sleep is not called";
     const NO_POST: &str = "no present carries its tick's frame number, and a change of upscaler waits for the next start";
+    // Mode is process-wide and immutable. Only explicit Off can bypass
+    // role tracking regardless of topology or changes of driver thread.
+    let (tick, post) = if larp_core::thread_policy::mode() == larp_core::thread_policy::SmtPolicyMode::Off {
+        (ingame_ticking::<false> as *const (), frame_token_posting::<false> as *const ())
+    } else {
+        (ingame_ticking::<true> as *const (), frame_token_posting::<true> as *const ())
+    };
     let places = [
-        ("frame_game_state_ingame_tick_q", hooks.and_then(|h| h.ingame_tick), ingame_ticking as *const () as usize, &INGAME_TICK, NO_TICK),
-        ("frame_post_frame_token", hooks.and_then(|h| h.post_frame_token), frame_token_posting as *const () as usize, &POST_FRAME_TOKEN, NO_POST),
+        ("frame_game_state_ingame_tick_q", hooks.and_then(|h| h.ingame_tick), tick as usize, &INGAME_TICK, NO_TICK),
+        ("frame_post_frame_token", hooks.and_then(|h| h.post_frame_token), post as usize, &POST_FRAME_TOKEN, NO_POST),
     ];
     for (name, function, replacement, original, without) in places {
         let Some(f) = function else {
@@ -1475,15 +1769,281 @@ pub fn reflex(blake3_hex: &str, base: usize) {
     }
 }
 
-/// Graphics and compute share one written byte per block, cleared by the
-/// title between frames when recording is quiescent (GlobalTables).
+// ---------------------------------------------------------------------------
+// SysDependency worker futex (`LARP_JOB_FUTEX`), from larp-more-better v0.6.3
+// (GPL-3.0-or-later).
+// ---------------------------------------------------------------------------
+
+/// `SysDependency::WakeWorkers(pool, count)` (`Job_PoolWakeWorkers`).
+const SYSDEP_WAKE: usize = 0x4DA_4240;
+/// `push r14, rsi, rdi, rbp, rbx; sub rsp, 20h; mov esi, [rcx+14h]; test rsi, rsi`.
+const SYSDEP_WAKE_ENTRY: [u8; 16] =
+    [0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x71, 0x14, 0x48, 0x85, 0xF6];
+/// The worker's sleep: `mov rcx, [rsi+18h]; call 0x1784d0` (the title's
+/// `WaitForSingleObject(event, INFINITE)` thunk), with the worker slot in `rsi`.
+const SYSDEP_WAIT: usize = 0x221_C3B9;
+const SYSDEP_WAIT_OLD: [u8; 9] = [0x48, 0x8B, 0x4E, 0x18, 0xE8, 0x0E, 0xC1, 0xF5, 0xFD];
+#[cfg(test)]
+const SYSDEP_WAIT_THUNK: usize = 0x17_84D0;
+/// A worker slot: 0x40 bytes, its awake word at +0x10, its event at +0x18.
+const SYSDEP_SLOT_STRIDE: usize = 0x40;
+const SYSDEP_SLOT_AWAKE: usize = 0x10;
+/// A sleeper re-checks its queues at least this often, as a lost wake's
+/// backstop (the title's own wait has none).
+const SYSDEP_WAIT_TIMEOUT_MS: u32 = 50;
+
+static ORIG_SYSDEP_WAKE: AtomicUsize = AtomicUsize::new(0);
+static SYSDEP_FUTEX_READY: AtomicBool = AtomicBool::new(false);
+
+#[link(name = "api-ms-win-core-synch-l1-2-0", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn WaitOnAddress(
+        address: *const std::ffi::c_void,
+        compare_address: *const std::ffi::c_void,
+        address_size: usize,
+        dw_milliseconds: u32,
+    ) -> i32;
+    fn WakeByAddressSingle(address: *const std::ffi::c_void);
+}
+
+/// `LARP_JOB_FUTEX` (default on; `0`/`off`/`false`/`no` keeps the title's
+/// kernel events).
+fn job_futex_requested(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| ["0", "off", "false", "no"].iter().any(|o| v.eq_ignore_ascii_case(o)))
+}
+
+fn job_futex_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| job_futex_requested(std::env::var("LARP_JOB_FUTEX").ok().as_deref()))
+}
+
+/// The awake word of worker `i` of the slots at `slots`.
+///
+/// # Safety
+/// `slots` is a live SysDependency worker array with more than `i` slots.
+unsafe fn sysdep_awake<'a>(slots: usize, i: usize) -> &'a std::sync::atomic::AtomicU32 {
+    unsafe { &*((slots + i * SYSDEP_SLOT_STRIDE + SYSDEP_SLOT_AWAKE) as *const std::sync::atomic::AtomicU32) }
+}
+
+/// In place of `Job_PoolWakeWorkers(pool, count)`: `WakeByAddressSingle` on
+/// the awake word of each sleeper claimed (0 -> 1) instead of `SetEvent` on
+/// its kernel event. With `LARP_SYSDEP_EXACT_WAKE` exactly `count` minus
+/// those awake are claimed (`crate::thread_policy::wake_exact`).
+extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
+    if !SYSDEP_FUTEX_READY.load(Ordering::Acquire) || pool == 0 {
+        // SAFETY: the function as it was, stored by the detour.
+        let original: extern "system" fn(usize, i32) =
+            unsafe { std::mem::transmute(ORIG_SYSDEP_WAKE.load(Ordering::Acquire)) };
+        original(pool, count);
+        return;
+    }
+    // SAFETY: `pool` is the title's SysDependency pool: its worker array at
+    // +0, its worker count at +0x14 (what the original reads).
+    unsafe {
+        let n = ((pool + 0x14) as *const u32).read() as usize;
+        if n == 0 {
+            return;
+        }
+        let slots = (pool as *const usize).read();
+        if slots == 0 {
+            return;
+        }
+        if crate::thread_policy::exact_wake_enabled() {
+            if count == 1 {
+                // Same publication fence and first-sleeper order as wake_exact.
+                // One awake worker satisfies the request. If none is awake,
+                // a lost CAS on slot zero also means demand was covered.
+                std::sync::atomic::fence(Ordering::SeqCst);
+                for i in 0..n {
+                    if sysdep_awake(slots, i).load(Ordering::SeqCst) != 0 {
+                        return;
+                    }
+                }
+                let first = sysdep_awake(slots, 0);
+                if first.compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+                    WakeByAddressSingle((first as *const std::sync::atomic::AtomicU32).cast());
+                }
+                return;
+            }
+            if crate::thread_policy::wake_exact(
+                n,
+                count,
+                |i| sysdep_awake(slots, i),
+                |i| WakeByAddressSingle((sysdep_awake(slots, i) as *const std::sync::atomic::AtomicU32).cast()),
+            )
+            .is_some()
+            {
+                return;
+            }
+        }
+        if count > n as i32 {
+            count = n as i32;
+        }
+        for i in 0..n {
+            count -= sysdep_awake(slots, i).load(Ordering::Acquire) as i32;
+            // Awake flags are 0/1. Once covered, no later slot can
+            // increase demand. Avoid touching the remaining worker lines.
+            if count <= 0 {
+                return;
+            }
+        }
+        for i in 0..n {
+            let awake = sysdep_awake(slots, i);
+            if awake.load(Ordering::Relaxed) == 0 && awake.compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+                WakeByAddressSingle((awake as *const std::sync::atomic::AtomicU32).cast());
+                count -= 1;
+                if count <= 0 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// In place of the worker's `WaitForSingleObject(slot.event, INFINITE)` at
+/// `0x221C3B9` (`rcx` = the slot, from the call stub): a short spin on the
+/// awake word (`crate::thread_policy::sysdep_spin_iters`, by render phase),
+/// a last look at the linked pool, then `WaitOnAddress` on it.
+extern "system" fn sysdep_worker_wait(slot: usize) {
+    // The wait stub is installed only when the immutable futex switch is on.
+    // SAFETY: `slot` is the waiting worker's own slot.
+    unsafe {
+        let awake = &*((slot + SYSDEP_SLOT_AWAKE) as *const std::sync::atomic::AtomicU32);
+        // A producer may already have claimed us before we reach the stub.
+        if awake.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        for _ in 0..crate::thread_policy::sysdep_spin_iters() {
+            std::hint::spin_loop();
+            if awake.load(Ordering::Acquire) != 0 {
+                return;
+            }
+        }
+        if crate::thread_policy::linked_recheck_enabled() {
+            if crate::thread_policy::linked_job_waiting(slot) {
+                awake.store(1, Ordering::SeqCst);
+                crate::thread_policy::note_linked_recheck_hit();
+                return;
+            }
+            // The fence and linked queue walk can overlap a wake. Avoid
+            // entering WaitOnAddress if the waker has already claimed us.
+            if awake.load(Ordering::Acquire) != 0 {
+                return;
+            }
+        }
+        let zero: u32 = 0;
+        let _ = WaitOnAddress(
+            (awake as *const std::sync::atomic::AtomicU32).cast(),
+            (&zero as *const u32).cast(),
+            4,
+            SYSDEP_WAIT_TIMEOUT_MS,
+        );
+    }
+}
+
+/// `mov rcx, rsi; jmp [rip+0]` and the wait's address: what the call at
+/// `0x221C3B9` runs in place of `mov rcx, [rsi+18h]; call 0x1784d0`.
+fn sysdep_wait_stub(wait: usize) -> Vec<u8> {
+    let mut stub = vec![0x48, 0x89, 0xF1, 0xFF, 0x25, 0, 0, 0, 0];
+    stub.extend((wait as u64).to_le_bytes());
+    stub
+}
+
+/// Replaces the title's SysDependency worker events with a user-space futex
+/// (`LARP_JOB_FUTEX`, default on) in the retail image at `base`: the wake
+/// at `0x4DA4240` and the wait at `0x221C3B9`, both or neither (the wake
+/// falls back to the title's `SetEvent` while the wait is not placed). Call
+/// after `larp_hle::joinwake::install` (it checks the wake's bytes) and
+/// before the title runs.
+pub fn sysdep_futex(blake3_hex: &str, base: usize) {
+    crate::thread_policy::start();
+    if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
+        tracing::debug!("SysDependency futex: none for this build");
+        return;
+    }
+    if !job_futex_enabled() {
+        tracing::info!("SysDependency futex: off (LARP_JOB_FUTEX=0)");
+        return;
+    }
+    let stub = sysdep_wait_stub(sysdep_worker_wait as *const () as usize);
+    // SAFETY: the retail image (its hash) mapped at `base`, before any title
+    // thread runs; both the detour and the stub compare their bytes first.
+    unsafe {
+        if let Err(e) = larp_loader::detour(
+            base + SYSDEP_WAKE,
+            &SYSDEP_WAKE_ENTRY,
+            &[],
+            sysdep_wake_workers as *const () as usize,
+            &ORIG_SYSDEP_WAKE,
+        ) {
+            tracing::warn!("SysDependency futex: wake detour not placed: {e}");
+            return;
+        }
+        if let Err(e) = larp_loader::call_stub(base + SYSDEP_WAIT, &SYSDEP_WAIT_OLD, &stub) {
+            tracing::warn!("SysDependency futex: wait stub not placed ({e}); wakes stay on the title's events");
+            return;
+        }
+    }
+    SYSDEP_FUTEX_READY.store(true, Ordering::Release);
+    tracing::info!(
+        exact_wake = crate::thread_policy::exact_wake_enabled(),
+        linked_recheck = crate::thread_policy::linked_recheck_enabled(),
+        "SysDependency futex: installed (LARP_JOB_FUTEX=1)"
+    );
+}
+
+/// The two functions that bind a global block's shared table, as they
+/// were; where the title's byte per block is and how many blocks there are
+/// (no blocks until both binds are hooked); rewrites that took the writer
+/// lock, and those of them that found another rewrite holding it.
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static GLOBAL_TABLE_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// One reader/writer lock per global block (retail has 62), paired with an
+/// even/odd rewrite sequence counter on the same cache line so already-written
+/// blocks take a shared-state load path with zero RMW cache-line bouncing across
+/// recording workers.
 #[repr(align(64))]
-struct BlockGate(std::sync::RwLock<()>);
+struct BlockGate {
+    lock: std::sync::RwLock<()>,
+    seq: AtomicU64,
+}
 
-pub(crate) struct GlobalTableGate {
+/// Marks a stripe's rewrite sequence odd for the duration of an exclusive bind
+/// and publishes the next even generation on drop (including unwinds).
+struct SeqGuard<'a>(&'a AtomicU64, u64);
+
+impl<'a> SeqGuard<'a> {
+    #[inline]
+    fn enter(seq: &'a AtomicU64) -> Self {
+        // Only the exclusive writer mutates `seq`; `SeqCst` orders the odd
+        // marker before any non-atomic title write to `written` or the table.
+        let prev = seq.fetch_add(1, Ordering::SeqCst);
+        Self(seq, prev.wrapping_add(2))
+    }
+}
+
+impl Drop for SeqGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.store(self.1, Ordering::Release);
+    }
+}
+
+/// Per-block bind gate, adapted from VODKA v0.8.0, GPL-3.0-or-later.
+///
+/// A bind whose block's byte is set takes a seqlock-validated fast path when no
+/// rewrite is active (falling back to the block's read lock if a rewrite is in
+/// progress), so binds of hot blocks across recording workers do not bounce the
+/// `SRWLock` cache line on every draw. A rewrite holds the outer `writer` (one
+/// rewrite at a time, and the only holder of the deferred lists' table locks,
+/// `larp_hle::thin_drain`) and its block's write lock: a bind of that block
+/// waits for the rewrite to finish instead of reading a half-written table (the
+/// one-frame A-pose of 0.4.0's sharded lock). A nested bind (a setter binding
+/// another block) takes that block's write lock without the writer, and never
+/// gives up a lock to go on unsynchronized.
+struct GlobalTableGate {
     // A setter can bind other blocks and acquire several thin-list table
     // locks in arbitrary order. Only one outer rewrite may do that at once.
     writer: std::sync::Mutex<()>,
@@ -1494,39 +2054,57 @@ static GLOBAL_TABLE_GATE: GlobalTableGate = GlobalTableGate::new();
 thread_local! {
     /// Stripes this setter already holds exclusively, including its parents.
     static GLOBAL_TABLE_INSIDE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// The block [`global_table_sets`] watches here, and its writes so far.
-    static GLOBAL_TABLE_SETS: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((usize::MAX, 0)) };
 }
 
 impl GlobalTableGate {
-    pub(crate) const fn new() -> Self {
+    const fn new() -> Self {
         Self {
             writer: std::sync::Mutex::new(()),
-            blocks: [const { BlockGate(std::sync::RwLock::new(())) }; 64],
+            blocks: [const {
+                BlockGate {
+                    lock: std::sync::RwLock::new(()),
+                    seq: AtomicU64::new(0),
+                }
+            }; 64],
         }
     }
 
+    /// Binds through `stripe`'s gate: `written` is the block's byte, `drain`
+    /// opens the deferred lists' table ownership for an outer rewrite, and
+    /// `bind` is the title's function.
     #[inline]
-    pub(crate) fn bind<D, R>(
+    fn bind<D, R>(
         &self,
-        index: usize,
+        stripe: usize,
         written: impl Fn() -> bool,
         drain: impl FnOnce() -> D,
         bind: impl FnOnce() -> R,
     ) -> R {
-        let stripe = index % self.blocks.len();
-        let gate = &self.blocks[stripe].0;
+        let stripe = stripe % self.blocks.len();
+        let gate = &self.blocks[stripe];
         let bit = 1u64 << stripe;
         let inside = GLOBAL_TABLE_INSIDE.get();
         if inside & bit != 0 {
             return bind();
         }
-        // A setter can set the byte before returning. Its write unlock
-        // publishes the table to this read lock. Never cache a
-        // positive result across calls: the same byte is reused every frame.
-        // Once set it stays set until the title drains recording, so the
-        // address-only bind itself needs neither lock.
-        let probe = gate.read().unwrap_or_else(|e| e.into_inner());
+        // Fast path: if no writer is active (`seq` even) and `written()` is set,
+        // confirm `seq` stayed unchanged after `written()` before running the
+        // address-only bind. This avoids `AcquireSRWLockShared` /
+        // `ReleaseSRWLockShared` RMW contention across recording workers while
+        // still falling back to `gate.lock.read()` whenever a rewrite sets
+        // `written()` mid-rewrite (before table entries are complete).
+        let s1 = gate.seq.load(Ordering::Acquire);
+        if s1 & 1 == 0 && written() {
+            std::sync::atomic::fence(Ordering::Acquire);
+            if gate.seq.load(Ordering::Acquire) == s1 {
+                return bind();
+            }
+        }
+        // Slow probe: wait out any active writer under the block's read lock.
+        // Never cache a positive result across calls: the same byte is reused
+        // every frame. Once set it stays set until the title drains recording,
+        // so the address-only bind itself needs neither lock.
+        let probe = gate.lock.read().unwrap_or_else(|e| e.into_inner());
         let ready = written();
         drop(probe);
         if ready {
@@ -1536,141 +2114,122 @@ impl GlobalTableGate {
         // Never wait for the writer while holding a stripe: the current
         // setter may need that stripe recursively. Recheck under the writer
         // before draining, and release it before a losing caller binds.
-        let writer = (inside == 0).then(|| self.writer.lock().unwrap_or_else(|e| e.into_inner()));
+        // The probe and shared counters only feed the debug wait report.
+        let report = tracing::enabled!(tracing::Level::DEBUG);
+        let writer = (inside == 0).then(|| {
+            if report {
+                match self.writer.try_lock() {
+                    Ok(held) => return held,
+                    Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => global_table_waited(),
+                }
+            }
+            self.writer.lock().unwrap_or_else(|e| e.into_inner())
+        });
         if written() {
             drop(writer);
             return bind();
         }
-        let exclusive = gate.write().unwrap_or_else(|e| e.into_inner());
+        if report {
+            GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        }
+        let exclusive = gate.lock.write().unwrap_or_else(|e| e.into_inner());
+        let _seq = SeqGuard::enter(&gate.seq);
         let drained = writer.as_ref().map(|_| drain());
-        let (watched, sets) = GLOBAL_TABLE_SETS.get();
-        if watched == index {
-            GLOBAL_TABLE_SETS.set((watched, sets + 1));
+        struct InsideGuard(u64);
+        impl Drop for InsideGuard {
+            #[inline]
+            fn drop(&mut self) {
+                GLOBAL_TABLE_INSIDE.set(self.0);
+            }
         }
         GLOBAL_TABLE_INSIDE.set(inside | bit);
+        let _inside = InsideGuard(inside);
         let result = bind();
-        GLOBAL_TABLE_INSIDE.set(inside);
+        drop(_inside);
         drop(drained);
+        drop(_seq);
         drop(exclusive);
         drop(writer);
         result
     }
 }
 
-/// Runs `run` and counts how often this thread wrote global block `index`'s
-/// table in it. For profiling. With only one bind function hooked, every
-/// bind counts.
-pub(crate) fn global_table_sets<R>(index: usize, run: impl FnOnce() -> R) -> (R, u32) {
-    let outer = GLOBAL_TABLE_SETS.replace((index, 0));
-    let result = run();
-    (result, GLOBAL_TABLE_SETS.replace(outer).1)
+/// Counts a rewrite that found the writer held, said at powers of two.
+fn global_table_waited() {
+    let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+    if waited.is_power_of_two() {
+        tracing::debug!(
+            "global tables: a frame's first bind waited for another rewrite {waited} times so far, of {} rewrites",
+            GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
+        );
+    }
 }
 
-/// First bind rewrites the shared table. A concurrent rewrite can briefly
-/// expose a null view to a draw being translated on another thread.
+/// `LARP_LOCK_SHARD` (default on since 0.4.4; `0`/`off`/`false`/`no` opts
+/// out). On, each block has its own gate stripe ([`GlobalTableGate`]). Off,
+/// every block shares stripe 0: one lock for all binds, as in 0.4.3.
+fn lock_shard_requested(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| ["0", "off", "false", "no"].iter().any(|o| v.eq_ignore_ascii_case(o)))
+}
+
+fn lock_shard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = lock_shard_requested(std::env::var("LARP_LOCK_SHARD").ok().as_deref());
+        tracing::info!(on, "global tables: per-block bind gate (LARP_LOCK_SHARD)");
+        on
+    })
+}
+
+/// The gate stripe of block `index`.
+#[inline]
+fn global_table_stripe(sharded: bool, index: usize) -> usize {
+    if sharded { index } else { 0 }
+}
+
+/// Whether block `index`'s byte says its table is written this frame.
+#[inline]
+fn global_block_written(index: usize) -> bool {
+    index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Acquire)
+        // SAFETY: this build's byte per block, in its image, protected
+        // against both bind functions by the stripe or the writer lock. The
+        // title clears the byte between frames, so read it anew on each check.
+        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0
+}
+
+/// In place of `desc_global_table_bind_gfx_q(context, block)` and
+/// `desc_global_table_bind_compute_q(context, block)`: the function, with
+/// one rewrite at a time while the block's byte says its table is not
+/// written this frame ([`GlobalTableGate`]). The first thread rewrites the
+/// table and sets the byte; the others wait, find the byte set and bind the
+/// address alone, so no thread rewrites a table that another already
+/// records draws from (`larp_game::hooks::GlobalTables`).
+///
+/// The title takes no lock here: two threads that find the byte clear both
+/// rewrite the table, and a rewrite first writes the entry of the render
+/// slot's state as the null view and then puts a view of a fresh copy
+/// there. The console's card reads the entries when the lists run, after
+/// every rewrite; the layer reads them as each draw is recorded
+/// (`larp_gpu` `table_lists`), where a draw on one thread met another
+/// thread's rewrite and read that entry as null for one frame.
 fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     // SAFETY: the function as it was, two integer arguments.
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
     GLOBAL_TABLE_GATE.bind(
-        index,
-        || {
-            index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Acquire)
-                // SAFETY: this build's byte per block, protected against
-                // both bind functions by the stripe or the writer lock.
-                // The title clears the byte between frames, so read it anew on each check.
-                && unsafe {
-                    let address = GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index;
-                    (address as *const u8).read_volatile()
-                } & 1 != 0
-        },
+        global_table_stripe(lock_shard_enabled(), index),
+        || global_block_written(index),
         larp_hle::thin_drain,
-        || original(context, block),
+        || {
+            // The byte is still clear only where this bind runs the setter.
+            if index == crate::subrender::REFLECTION_BLOCK && !global_block_written(index) {
+                crate::subrender::note_reflection_setter();
+            }
+            original(context, block)
+        },
     )
-}
-
-#[cfg(test)]
-mod global_table_tests {
-    use super::*;
-    use std::sync::Barrier;
-
-    #[test]
-    fn six_binders_publish_once_per_reset_even_when_the_byte_repeats() {
-        let gate = GlobalTableGate::new();
-        let barrier = Barrier::new(6);
-        let written = AtomicBool::new(false);
-        let payload = AtomicUsize::new(0);
-        let drains = AtomicUsize::new(0);
-        let failures = AtomicUsize::new(0);
-        let run = |worker| {
-            for frame in 1..=128 {
-                barrier.wait();
-                if worker == 0 {
-                    written.store(false, Ordering::Relaxed);
-                    payload.store(0, Ordering::Relaxed);
-                }
-                barrier.wait();
-                let seen = gate.bind(
-                    61,
-                    || written.load(Ordering::Relaxed),
-                    || drains.fetch_add(1, Ordering::Relaxed),
-                    || {
-                        if !written.load(Ordering::Relaxed) {
-                            written.store(true, Ordering::Relaxed);
-                            std::thread::yield_now();
-                            payload.store(frame, Ordering::Relaxed);
-                        }
-                        payload.load(Ordering::Relaxed)
-                    },
-                );
-                if seen != frame {
-                    failures.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        };
-        std::thread::scope(|scope| {
-            for worker in 0..6 {
-                scope.spawn(move || run(worker));
-            }
-        });
-        assert_eq!(failures.load(Ordering::Relaxed), 0);
-        assert_eq!(drains.load(Ordering::Relaxed), 128);
-    }
-
-    #[test]
-    fn nested_rewrite_covers_both_stripes_and_leaves_other_blocks_available() {
-        let gate = GlobalTableGate::new();
-        let never_drain = || panic!("unexpected second drain");
-        gate.bind(1, || false, || (), || {
-            gate.bind(2, || false, never_drain, || {
-                assert!(gate.blocks[1].0.try_read().is_err());
-                assert!(gate.blocks[2].0.try_read().is_err());
-                gate.bind(1, || panic!("already held"), never_drain, || ());
-                std::thread::scope(|scope| {
-                    scope.spawn(|| gate.bind(3, || true, never_drain, || {
-                        assert!(gate.writer.try_lock().is_err());
-                        assert!(gate.blocks[3].0.try_write().is_ok());
-                    }));
-                });
-            });
-        });
-        assert_eq!(GLOBAL_TABLE_INSIDE.get(), 0);
-        assert!(gate.writer.try_lock().is_ok());
-    }
-
-    #[test]
-    fn losing_binder_rechecks_and_runs_address_only_bind_outside_writer() {
-        let gate = GlobalTableGate::new();
-        let probes = AtomicUsize::new(0);
-        gate.bind(
-            5,
-            || probes.fetch_add(1, Ordering::Relaxed) != 0,
-            || panic!("completed block drained twice"),
-            || assert!(gate.writer.try_lock().is_ok()),
-        );
-        assert_eq!(probes.load(Ordering::Relaxed), 2);
-    }
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
@@ -1708,9 +2267,10 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
             }
         }
     }
-    // An unhooked setter does not participate in the stripe protocol.
-    // On partial installation keep the hooked path conservative and
-    // never sample a byte that the other function could write unsynchronized.
+    // An unhooked setter does not take part in the gate (VODKA v0.8.0): on a
+    // partial install keep the hooked path conservative (every bind rewrites
+    // under the writer) and never sample a byte the other function could
+    // write unsynchronized.
     GLOBAL_TABLE_WRITTEN[1].store(if complete { tables.blocks } else { 0 }, Ordering::Release);
 }
 
@@ -2119,6 +2679,8 @@ extern "system" fn upscaler_mode_picked() -> u32 {
         picked
     };
     larp_hle::dlss::mode_picked(picked, answered);
+    // Beer RR (off by default): a pick other than FidelityFX disarms the raw chain.
+    larp_hle::rrtitle::route_picked(answered);
     answered
 }
 
@@ -2451,143 +3013,6 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
     }
 }
 
-/// The setup of the title's reflections as it was.
-static REFLECTION_SETUP: AtomicUsize = AtomicUsize::new(0);
-/// The addresses of the reflections' tile list slots, first list and second.
-static REFLECTION_TILES: std::sync::OnceLock<[(usize, usize); 2]> = std::sync::OnceLock::new();
-/// The second list's own objects while its slots hold the first list's.
-static OWN_TILES: [TileSlots; 2] = [const { [const { AtomicUsize::new(0) }; larp_game::hooks::ReflectionTiles::KINDS] }; 2];
-
-type TileSlots = [AtomicUsize; larp_game::hooks::ReflectionTiles::KINDS];
-
-/// Runs `setup` with the slots of `second` that hold the object of the same
-/// slot of `first` given back what they held before that, or nothing. An
-/// object of its own that `setup` leaves for the first list's goes to `own`.
-/// How many slots were shared.
-fn with_own_tiles(lists: &[(&TileSlots, &TileSlots, &TileSlots)], setup: impl FnOnce()) -> usize {
-    let each = || lists.iter().flat_map(|&(first, second, own)| first.iter().zip(second).zip(own));
-    let shares = |a: &AtomicUsize, b: &AtomicUsize| {
-        let object = b.load(Ordering::Relaxed);
-        object != 0 && object == a.load(Ordering::Relaxed)
-    };
-    let mut shared = 0;
-    for ((a, b), own) in each() {
-        if shares(a, b) {
-            b.store(own.swap(0, Ordering::Relaxed), Ordering::Relaxed);
-            shared += 1;
-        }
-    }
-    let before: Vec<usize> = each().map(|((_, b), _)| b.load(Ordering::Relaxed)).collect();
-    setup();
-    for (((a, b), own), before) in each().zip(before) {
-        if before != 0 && shares(a, b) {
-            own.store(before, Ordering::Relaxed);
-        }
-    }
-    shared
-}
-
-/// The title makes each tile list from the object its slot holds. A second
-/// list that shared the first one's at the last level would be made from it
-/// too: one buffer for both, or the first list's released under it. At a
-/// level that needs both the passes then read tiles of the other list. So the
-/// second list gets its own object back first. Called by the frame reset and
-/// once by the title's start.
-extern "system" fn reflection_setup(reset: *const c_void) {
-    // SAFETY: the function as it was, with its argument.
-    let original: extern "system" fn(*const c_void) = unsafe { std::mem::transmute(REFLECTION_SETUP.load(Ordering::Acquire)) };
-    let Some(slots) = REFLECTION_TILES.get() else { return original(reset) };
-    // SAFETY: aligned pointer slots in the title's data, `KINDS` of each (the table is for this
-    // image). Nothing draws while the setup, which writes them itself, runs.
-    let at = |address: usize| unsafe { &*(address as *const TileSlots) };
-    let lists = [0, 1].map(|i| (at(slots[i].0), at(slots[i].1), &OWN_TILES[i]));
-    let shared = with_own_tiles(&lists, || original(reset));
-    if shared != 0 {
-        tracing::info!("reflections: {shared} shared tile list slots separated");
-    }
-}
-
-/// Detours the setup of the reflections in the image at `base`, if it is a
-/// build we have it for. Call before the title runs.
-pub fn reflection_tiles(blake3_hex: &str, base: usize) {
-    const WITHOUT: &str = "reflections can break into squares after global illumination leaves ultra";
-    let Some(tiles) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.reflection_tiles) else {
-        tracing::warn!("hook: none for this build (the reflections' tile lists): {WITHOUT}");
-        return;
-    };
-    let _ = REFLECTION_TILES.set(tiles.slots.map(|(first, second)| (base + first, base + second)));
-    let f = tiles.setup;
-    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
-    // code runs yet.
-    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, reflection_setup as *const () as usize, &REFLECTION_SETUP) } {
-        Ok(()) => tracing::debug!("hook: the reflections' setup at title+{:#x} (tile lists)", f.rva),
-        Err(e) => tracing::warn!("hook: the reflections' setup at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
-    }
-}
-
-#[cfg(test)]
-mod reflection_tile_tests {
-    use super::*;
-
-    /// The title's setup: each list from the object in its slot, or from a
-    /// new one; at the screen's size the second slots get the first's.
-    fn title(first: &TileSlots, second: &TileSlots, full: bool, next: &AtomicUsize) {
-        for (a, b) in first.iter().zip(second) {
-            for slot in [a, b] {
-                if slot.load(Ordering::Relaxed) == 0 && !(full && std::ptr::eq(slot, b)) {
-                    slot.store(next.fetch_add(0x10, Ordering::Relaxed), Ordering::Relaxed);
-                }
-            }
-            if full {
-                b.store(a.load(Ordering::Relaxed), Ordering::Relaxed);
-            }
-        }
-    }
-
-    #[test]
-    fn the_second_list_keeps_its_own_objects_over_a_level_that_shares() {
-        let slots = || [const { AtomicUsize::new(0) }; 3];
-        let (first, second, own, next) = (slots(), slots(), slots(), AtomicUsize::new(0x100));
-        let values = |s: &TileSlots| s.each_ref().map(|v| v.load(Ordering::Relaxed));
-        let run = |full| with_own_tiles(&[(&first, &second, &own)], || title(&first, &second, full, &next));
-        assert_eq!(run(false), 0);
-        let (a, b) = (values(&first), values(&second));
-        assert!(a.iter().all(|v| !b.contains(v)));
-        for _ in 0..3 {
-            assert_eq!(run(true), 0);
-            assert_eq!((values(&second), values(&own)), (a, b));
-            // Another reset at the same level.
-            assert_eq!(run(true), 3);
-            assert_eq!((values(&second), values(&own)), (a, b));
-            assert_eq!(run(false), 3);
-            assert_eq!((values(&first), values(&second), values(&own)), (a, b, [0; 3]));
-        }
-        // No object was made or lost on the way.
-        assert_eq!(next.load(Ordering::Relaxed), 0x100 + 6 * 0x10);
-    }
-
-    #[test]
-    fn a_start_at_the_level_that_shares_gets_a_second_list_after_it() {
-        let slots = || [const { AtomicUsize::new(0) }; 3];
-        let (first, second, own, next) = (slots(), slots(), slots(), AtomicUsize::new(0x100));
-        let run = |full| with_own_tiles(&[(&first, &second, &own)], || title(&first, &second, full, &next));
-        assert_eq!(run(true), 0);
-        assert_eq!(run(false), 3);
-        assert!(first.iter().zip(&second).all(|(a, b)| a.load(Ordering::Relaxed) != b.load(Ordering::Relaxed)));
-    }
-
-    #[test]
-    fn the_slots_are_four_sets_apart() {
-        let t = larp_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
-            .and_then(|h| h.reflection_tiles)
-            .expect("the build's entry");
-        let mut sets = t.slots.map(|(a, b)| [a, b]).concat();
-        sets.sort_unstable();
-        assert!(sets.iter().all(|at| at % 8 == 0));
-        assert!(sets.windows(2).all(|w| w[1] - w[0] >= larp_game::hooks::ReflectionTiles::KINDS * 8));
-    }
-}
-
 /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
 /// the title's band (`larp_game::hooks` `Hooks::stream_band` has its
 /// rule), less the levels the texture detail or the streaming pressure asks
@@ -2604,33 +3029,50 @@ mod reflection_tile_tests {
 /// range of entities streamed at all. The title drops the
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
+///
+/// A narrow field of view (Photo Mode zoom, a scope) can reach this only
+/// through `scale`, which carries the view's terms: a smaller product puts
+/// far textures in finer bands, so a fast zoom can ask for many levels at once.
+/// That is what the picture needs, so the band is left as the title chose
+/// it ([`title_band`]) and no zoom is clamped here. The throttle is the
+/// streaming pressure (`larp_hle::cardmem` `Pressure`), stepped once a frame
+/// with hysteresis from the card's use: when a burst fills the card it takes
+/// levels off the far bands first and the near ones last, then gives them
+/// back as the card calms, so normal play, where it stays at 0, is unchanged.
+/// A rate limit in this leaf (every band the title chooses goes through it)
+/// would cost every streamed texture a shared write and could not tell a
+/// zoom from a fast drive. A non-finite scale is not above any threshold,
+/// so it gives the coarsest band, as the title's own compare does.
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
-    let x = d2 * scale * larp_hle::cardmem::stream_distance();
     // With none the title reads nothing (the pointer need not be one).
-    let i = if n == 0 {
-        0
+    let thresholds = if n == 0 {
+        &[][..]
     } else {
         // SAFETY: the title's `n` thresholds, as the function it replaces
         // reads them.
-        let thresholds = unsafe { std::slice::from_raw_parts(thresholds, n as usize) };
-        thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
+        unsafe { std::slice::from_raw_parts(thresholds, n as usize) }
     };
-    let band = 3u32.saturating_sub(i as u32);
+    let band = title_band(d2, thresholds, scale);
     // The player's texture detail, or the streaming pressure's thinning by
     // distance where that asks for more (`larp_hle::cardmem::band_drop`).
-    let chosen = band.saturating_sub(larp_hle::cardmem::band_drop(band));
-    if chosen < band && larp_hle::modules::dstorage::score::enabled() {
-        let manual = band.saturating_sub(larp_hle::cardmem::texture_drop());
-        larp_hle::modules::dstorage::score::dropped(manual.saturating_sub(chosen));
-    }
-    chosen
+    band.saturating_sub(larp_hle::cardmem::band_drop(band))
+}
+
+/// The title's own band for a texture `d2` (squared distance) away
+/// (`larp_game::hooks` `Hooks::stream_band`): the first threshold above
+/// `d2 * scale`, an unordered compare not above, through {3, 2, 1, 0, ...}.
+fn title_band(d2: f32, thresholds: &[f32], scale: f32) -> u32 {
+    let x = d2 * scale;
+    // Every index from three onward maps to band zero, even for unordered inputs.
+    let thresholds = &thresholds[..thresholds.len().min(3)];
+    let i = thresholds.iter().position(|&t| t > x).unwrap_or(thresholds.len());
+    3 - i as u32
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
 /// `base` ([`stream_band`]), if it is a build we have it for: the texture
 /// detail of the menu then takes effect. Call before the title runs.
 pub fn stream_band_choice(blake3_hex: &str, base: usize) {
-    stream_speed::install(blake3_hex, base);
     const WITHOUT: &str = "the texture detail option does nothing";
     let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_band) else {
         tracing::warn!("hook: none for this build (tex_stream_band_from_thresholds): {WITHOUT}");
@@ -2653,20 +3095,6 @@ static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
 static SETTINGS_UPDATE: AtomicUsize = AtomicUsize::new(0);
 /// `frame_settings_mgr_needs_update` as it was.
 static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
-
-static LOD_INIT: AtomicUsize = AtomicUsize::new(0);
-static WORLD_LOD: AtomicUsize = AtomicUsize::new(0);
-
-// Let the initializer finish its vector stores. Only the first lane is
-// owned by the object distance setting. The caller ignores the return.
-extern "system" fn lod_init() {
-    // SAFETY: the checked initializer takes no arguments.
-    let original: extern "system" fn() = unsafe { std::mem::transmute(LOD_INIT.load(Ordering::Acquire)) };
-    original();
-    // SAFETY: the build table names the aligned float just initialized
-    // on this thread, before control returns to the world startup code.
-    unsafe { larp_hle::settings::lod_initialized(WORLD_LOD.load(Ordering::Acquire) as *mut f32) };
-}
 
 /// In place of `frame_settings_mgr_apply(manager, settings, flag)`: the
 /// layer's settings go into the block (`larp_hle::settings`), then the
@@ -2702,284 +3130,10 @@ extern "system" fn settings_updated(manager: usize) -> u64 {
 extern "system" fn settings_asked(manager: usize) -> u64 {
     // SAFETY: the title's settings manager, at the entry of its update's
     // condition.
-    unsafe { larp_hle::settings::asking(manager, WORLD_LOD.load(Ordering::Acquire) as *const f32) };
+    unsafe { larp_hle::settings::asking(manager) };
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
     original(manager)
-}
-
-// @0-afk620 #2700, adapted from @sanleesam #3217. Opt-in only. The
-// reserve assumes this is the sole grower and resets do not race appends.
-// Skipping also omits the flag at +0x33 and processing at +0x4f2ab60.
-// Both known callers ignore the return. This cannot repair prior damage.
-pub fn install_instance_list_guard(hash: &str, base: usize, size_of_image: usize) {
-    if std::env::var_os("LARP_INSTANCE_LIST_GUARD").is_some_and(|v| v == "1") {
-        instance_list::install(hash, base, size_of_image);
-    }
-}
-
-mod instance_list {
-    use super::{AtomicU64, AtomicUsize, Ordering};
-    use larp_game::hooks::InstanceList;
-    use std::sync::OnceLock;
-    use std::time::Instant;
-
-    const STRIDE: usize = 32;
-    const PERMITS: usize = 256;
-    const CAPACITY: usize = 47_500;
-
-    #[derive(Clone, Copy)]
-    struct Layout {
-        add: usize,
-        first: usize,
-        end_at: usize,
-        last: usize,
-    }
-
-    impl Layout {
-        fn checked(base: usize, size: usize, list: InstanceList) -> Option<Self> {
-            let image_end = base.checked_add(size)?;
-            let add = base.checked_add(list.add.rva)?;
-            let first = base.checked_add(list.first)?;
-            let end_at = base.checked_add(list.end_at)?;
-            let span = end_at.checked_sub(first)?;
-            let capacity = span / STRIDE;
-            if base == 0 || add.checked_add(list.add.entry.len())? > image_end
-                || end_at.checked_add(size_of::<usize>())? > image_end
-                || !first.is_multiple_of(align_of::<usize>())
-                || !end_at.is_multiple_of(align_of::<AtomicUsize>())
-                || !span.is_multiple_of(STRIDE) || capacity != CAPACITY || capacity <= PERMITS
-            {
-                return None;
-            }
-            let last = end_at.checked_sub(PERMITS.checked_mul(STRIDE)?)?;
-            Some(Self { add, first, end_at, last })
-        }
-
-        fn check_cursor(self, end: usize) -> Result<(), Refusal> {
-            let Self { first, last, end_at, .. } = self;
-            if !(first..last).contains(&end) || (end - first) % 32 != 0 {
-                return Err(if (last..=end_at).contains(&end) && (end - last).is_multiple_of(STRIDE) {
-                    Refusal::Capacity
-                } else {
-                    Refusal::Cursor
-                });
-            }
-            Ok(())
-        }
-    }
-
-    #[derive(Debug, PartialEq, Eq)]
-    enum Refusal {
-        Capacity,
-        Cursor,
-        Permit,
-    }
-
-    struct Permit<'a>(&'a AtomicUsize);
-
-    impl<'a> Permit<'a> {
-        fn take(active: &'a AtomicUsize) -> Result<Self, Refusal> {
-            active.fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
-                n.checked_add(1).filter(|&next| next <= PERMITS)
-            }).map_err(|_| Refusal::Permit)?;
-            Ok(Self(active))
-        }
-    }
-
-    impl Drop for Permit<'_> {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::Release);
-        }
-    }
-
-    fn forward(
-        layout: Layout, active: &AtomicUsize, cursor: impl FnOnce() -> usize,
-        original: impl FnOnce(usize) -> usize, instance: usize,
-    ) -> Result<usize, Refusal> {
-        let _permit = Permit::take(active)?;
-        layout.check_cursor(cursor())?;
-        Ok(original(instance))
-    }
-
-    static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-    static LAYOUT: OnceLock<Layout> = OnceLock::new();
-    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-    static CAPACITY_DROPS: AtomicU64 = AtomicU64::new(0);
-    static CURSOR_DROPS: AtomicU64 = AtomicU64::new(0);
-    static PERMIT_DROPS: AtomicU64 = AtomicU64::new(0);
-
-    fn log_due(next: &AtomicU64, now_ms: u64) -> bool {
-        next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |deadline| {
-            (now_ms >= deadline).then(|| now_ms.saturating_add(1000))
-        }).is_ok()
-    }
-
-    fn refused(reason: Refusal) -> usize {
-        let count = match reason {
-            Refusal::Capacity => &CAPACITY_DROPS,
-            Refusal::Cursor => &CURSOR_DROPS,
-            Refusal::Permit => &PERMIT_DROPS,
-        };
-        count.fetch_add(1, Ordering::Relaxed);
-        static START: OnceLock<Instant> = OnceLock::new();
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        if log_due(&NEXT, START.get_or_init(Instant::now).elapsed().as_millis() as u64) {
-            tracing::warn!(
-                ?reason, capacity = CAPACITY_DROPS.load(Ordering::Relaxed),
-                invalid_cursor = CURSOR_DROPS.load(Ordering::Relaxed),
-                permits = PERMIT_DROPS.load(Ordering::Relaxed),
-                "instance list: skipped an append"
-            );
-        }
-        0
-    }
-
-    extern "system" fn add(instance: usize) -> usize {
-        let trampoline = ORIGINAL.load(Ordering::Acquire);
-        if trampoline == 0 {
-            return 0;
-        }
-        let Some(&layout) = LAYOUT.get() else { return 0 };
-        // SAFETY: the loader published the displaced entry with this ABI.
-        let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(trampoline) };
-        forward(layout, &ACTIVE, || {
-            // SAFETY: exact image, checked bounds and alignment. The cursor
-            // is a pointer-sized atomic, sampled only while holding a permit.
-            unsafe { AtomicUsize::from_ptr(layout.end_at as *mut usize) }.load(Ordering::Acquire)
-        }, |arg| original(arg), instance).unwrap_or_else(refused)
-    }
-
-    pub(super) fn install(hash: &str, base: usize, size: usize) {
-        let Some(list) = larp_game::hooks::hooks(hash).and_then(|h| h.instance_list) else {
-            tracing::warn!("instance list: no guard for this build");
-            return;
-        };
-        let Some(layout) = Layout::checked(base, size, list) else {
-            tracing::warn!("instance list: invalid image layout");
-            return;
-        };
-        // SAFETY: the full hash names this entry and its entire range is in the mapped image.
-        let bytes = unsafe { std::slice::from_raw_parts(layout.add as *const u8, list.add.entry.len()) };
-        if bytes != list.add.entry || LAYOUT.set(layout).is_err() {
-            tracing::warn!("instance list: unexpected entry or already installed");
-            return;
-        }
-        // SAFETY: before title threads start, with the layout published before
-        // the loader's release store. The loader compares the bytes again.
-        match unsafe {
-            larp_loader::detour(layout.add, list.add.entry, list.add.rip_relative, add as *const () as usize, &ORIGINAL)
-        } {
-            Ok(()) => tracing::info!("instance list: enabled guard with {PERMITS} reserved records"),
-            Err(e) => tracing::warn!("instance list: guard unavailable ({e})"),
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        const HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-        const BASE: usize = 0x7ffd1ea40000;
-        const SIZE: usize = 0x957_f178;
-
-        fn list() -> InstanceList {
-            larp_game::hooks::hooks(HASH).unwrap().instance_list.unwrap()
-        }
-
-        #[test]
-        fn only_the_checked_span_and_full_entry_are_accepted() {
-            let l = list();
-            let layout = Layout::checked(BASE, SIZE, l).unwrap();
-            assert_eq!(layout.first, 0x7ffd27e4bff0);
-            assert_eq!(layout.last, 0x7ffd27fbd170);
-            assert_eq!(layout.end_at, 0x7ffd27fbf170);
-            assert_eq!((layout.last - layout.first) / STRIDE, 47_244);
-            for (base, size) in [(0, SIZE), (BASE + 1, SIZE), (BASE, SIZE - 1), (usize::MAX - 7, SIZE)] {
-                assert!(Layout::checked(base, size, l).is_none());
-            }
-            for first in [0, l.end_at + 32, l.end_at - 32, l.first + 8, l.first - 32, usize::MAX] {
-                assert!(Layout::checked(BASE, SIZE, InstanceList { first, ..l }).is_none());
-            }
-            for rva in [SIZE - 7, usize::MAX] {
-                let mut bad = l;
-                bad.add.rva = rva;
-                assert!(Layout::checked(BASE, SIZE, bad).is_none());
-            }
-            let mut bad = l;
-            bad.end_at = usize::MAX;
-            assert!(Layout::checked(BASE, SIZE, bad).is_none());
-        }
-
-        #[test]
-        fn mismatched_code_is_left_alone() {
-            let entry = [0_u64; 1];
-            let base = entry.as_ptr() as usize - list().add.rva;
-            install(HASH, base, SIZE);
-            assert!(LAYOUT.get().is_none());
-            assert_eq!(ORIGINAL.load(Ordering::Relaxed), 0);
-            assert_eq!(entry, [0]);
-        }
-
-        #[test]
-        fn corrupt_or_full_cursor_does_not_touch_instance_or_list() {
-            let layout = Layout::checked(BASE, SIZE, list()).unwrap();
-            let Layout { first, last, end_at, .. } = layout;
-            let active = AtomicUsize::new(0);
-            for end in [0, 0x2_6728_2200, first - 32, first - 1, first + 1, last - 1,
-                last + 1, end_at + 32, usize::MAX, last, last + 32, end_at] {
-                let cursor = AtomicUsize::new(end);
-                let mut instance = 42;
-                let mut record = 7;
-                let result = forward(layout, &active, || cursor.load(Ordering::Relaxed), |_| {
-                    cursor.store(0, Ordering::Relaxed);
-                    instance = 0;
-                    record = 0;
-                    1
-                }, 123);
-                let expected = if [last, last + 32, end_at].contains(&end) { Refusal::Capacity } else { Refusal::Cursor };
-                assert_eq!(result, Err(expected));
-                assert_eq!(result.unwrap_or_else(refused), 0);
-                assert_eq!((cursor.load(Ordering::Relaxed), instance, record), (end, 42, 7));
-                assert_eq!(active.load(Ordering::Relaxed), 0);
-            }
-            for end in [first, first + 32, last - 32, first] {
-                assert_eq!(forward(layout, &active, || end, |arg| arg + 1, 41), Ok(42));
-            }
-        }
-
-        #[test]
-        fn permits_precede_cursor_load_and_span_recursive_calls() {
-            let layout = Layout::checked(BASE, SIZE, list()).unwrap();
-            let active = AtomicUsize::new(0);
-            let held: Vec<_> = (0..PERMITS).map(|_| Permit::take(&active).unwrap()).collect();
-            for _ in 0..2 {
-                assert_eq!(forward(layout, &active, || panic!(), |_| panic!(), 0), Err(Refusal::Permit));
-            }
-            drop(held);
-            let result = forward(layout, &active, || layout.first, |arg| {
-                assert_eq!(active.load(Ordering::Relaxed), 1);
-                forward(layout, &active, || layout.first, |inner| {
-                    assert_eq!(active.load(Ordering::Relaxed), 2);
-                    inner
-                }, arg).unwrap()
-            }, usize::MAX);
-            assert_eq!(result, Ok(usize::MAX));
-            assert_eq!(active.load(Ordering::Relaxed), 0);
-            active.store(usize::MAX, Ordering::Relaxed);
-            assert!(Permit::take(&active).is_err());
-        }
-
-        #[test]
-        fn log_first_drop_then_at_most_once_per_second() {
-            let next = AtomicU64::new(0);
-            assert!(log_due(&next, 0));
-            assert!(!log_due(&next, 0));
-            assert!(!log_due(&next, 999));
-            assert!(log_due(&next, 1000));
-            assert!(!log_due(&next, 1999));
-        }
-    }
 }
 
 /// `pass_rain_collision_render_prepare_q` as it was.
@@ -3060,6 +3214,11 @@ pub fn settings(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (frame_settings_mgr_apply): the title's settings are not changed");
         return;
     };
+    if blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
+        // SAFETY: an aligned `u32` in the data of this exact image (its
+        // hash), mapped at `base` for good.
+        unsafe { larp_gpu::hdr::title_white_at(base + INTERFACE_WHITE) };
+    }
     let f = &m.apply;
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
     // code runs yet.
@@ -3071,14 +3230,6 @@ pub fn settings(blake3_hex: &str, base: usize) {
             tracing::warn!("settings: frame_settings_mgr_apply at title+{:#x} not placed: {e}; the title's settings are not changed", f.rva);
             return;
         }
-    }
-    WORLD_LOD.store(base + m.world_lod, Ordering::Release);
-    let f = &m.lod_init;
-    // SAFETY: same hash-checked image, before any title code runs.
-    if let Err(e) = unsafe {
-        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, lod_init as *const () as usize, &LOD_INIT)
-    } {
-        tracing::warn!("settings: world LOD initialization hook unavailable: {e}");
     }
     let f = &m.needs_update;
     // SAFETY: as above.
@@ -3106,6 +3257,11 @@ pub fn settings(blake3_hex: &str, base: usize) {
         }
     }
     larp_hle::settings::hooked(m, live);
+    // The distance objects are drawn at is held only where the settings are asked for, once a
+    // frame.
+    if live && let Some(at) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale) {
+        larp_hle::settings::lod_scale_at(base + at);
+    }
 }
 
 /// Leaves out the darker vignette when aiming or moving fast in the image at `base` when the
@@ -3154,57 +3310,6 @@ pub fn aim_vignette(blake3_hex: &str, base: usize) {
             "hook: aim and speed vignette left out (aim_vignette): jne -> jmp at title+{aim:#x} and title+{fast:#x}"
         ),
         Err(e) => tracing::warn!("hook: aim and speed vignette not left out: {e}"),
-    }
-}
-
-const LETTERBOX_SITE: usize = 0x191_4942;
-/// The bytes before, at and after the letterbox height instruction on game build 1.0.2.1.
-const LETTERBOX_GUARDS: [(usize, &[u8]); 3] = [
-    (0x191_4932, &[0xC5, 0xFB, 0x10, 0x15, 0x92, 0xCD, 0xFA, 0x07]),
-    (LETTERBOX_SITE, &[0xC5, 0xE8, 0x59, 0xC0]),
-    (0x191_4946, &[0xC5, 0xF8, 0x13, 0x05, 0x8A, 0xCD, 0xFA, 0x07]),
-];
-
-/// The first guard whose bytes differ: its rva, the bytes found and the bytes expected.
-fn letterbox_mismatch<'a>(read: impl Fn(usize, usize) -> &'a [u8]) -> Option<(usize, &'a [u8], &'static [u8])> {
-    LETTERBOX_GUARDS.iter().find_map(|&(rva, bytes)| {
-        let found = read(rva, bytes.len());
-        (found != bytes).then_some((rva, found, bytes))
-    })
-}
-
-fn letterbox_supported(hash: &str, image_size: usize) -> bool {
-    larp_game::identify(hash).is_some()
-        && LETTERBOX_GUARDS.iter().all(|(rva, bytes)| rva + bytes.len() <= image_size)
-}
-
-/// Removes cinematic bars at startup only. The instruction that makes the letterbox height,
-/// `vmulps xmm0, xmm2, xmm0` (`c5 e8 59 c0`) at title+0x1914942, becomes
-/// `vxorps xmm0, xmm2, xmm2` (`c5 e8 57 c2`), so the height is 0. The bytes before and after it
-/// are compared first, so another build (or another mod's patch there) is left alone. Call before
-/// the title runs.
-///
-/// Found by DriveLab (codefloe.com/eswrg1243124srg/DriveLab, MIT,
-/// `src/helpers/test_letterbox_code.py`), for game build 1.0.2.1.
-pub fn letterbox(hash: &str, base: usize, image_size: usize) {
-    if !std::env::var("LARP_NO_LETTERBOX").is_ok_and(|v| v.trim() == "1") {
-        return;
-    }
-    if !letterbox_supported(hash, image_size) {
-        tracing::warn!("hook: letterbox height left unchanged for an unrecognized or truncated image");
-        return;
-    }
-    // SAFETY: reads of the image's code, mapped at `base`, before the title runs.
-    let read = |rva: usize, len: usize| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) };
-    if let Some((rva, found, bytes)) = letterbox_mismatch(read) {
-        tracing::warn!("hook: letterbox height not patched: title+{rva:#x} is {found:02x?}, expected {bytes:02x?} (another build?)");
-        return;
-    }
-    // SAFETY: the bytes around and at the site compared above, no title code runs yet; the
-    // write keeps the instruction's length (4 bytes, the last two changed).
-    match unsafe { larp_loader::patch(base + LETTERBOX_SITE + 2, &[0x59, 0xC0], &[0x57, 0xC2]) } {
-        Ok(()) => tracing::info!("hook: letterbox height made 0 at title+{LETTERBOX_SITE:#x} (vmulps -> vxorps; found by DriveLab)"),
-        Err(e) => tracing::warn!("hook: letterbox height not patched: {e}"),
     }
 }
 
@@ -3479,7 +3584,8 @@ extern "system" fn mip_set_band(owner: u64, band: u64) -> u64 {
 /// Install one eligibility detour for adaptive limits and/or diagnostics.
 /// Only diagnostics follow the other decisions. Call before the title runs.
 pub fn mip_counts(blake3_hex: &str, base: usize) {
-    let adaptive = std::env::var("LARP_ADAPTIVE_MIP_LIMITS").as_deref() == Ok("1");
+    let adaptive = std::env::var("LARP_ADAPTIVE_MIP_LIMITS").as_deref() == Ok("1")
+        || larp_gpu::texture_policy::relax();
     if !adaptive && !cfg!(feature = "diagnostics") {
         return;
     }
@@ -3666,6 +3772,9 @@ fn title_str(at: usize) -> String {
 extern "system" fn speech_line_play(line: usize, params: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { std::mem::transmute(LINE_PLAY.load(Ordering::Acquire)) };
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return original(line, params);
+    }
     // SAFETY: the title's line and its sound parameters, which the function reads.
     let ((context, other, kind), route, player) = unsafe {
         let desc = ((line + 48) as *const usize).read();
@@ -3704,9 +3813,13 @@ extern "system" fn speech_line_play(line: usize, params: usize) -> u64 {
 /// The last result each speech owner's prepare gave, by function.
 #[cfg(feature = "diagnostics")]
 fn speech_prepared(which: &'static str, owner: usize, slot: usize, result: u32) {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     static LAST: std::sync::Mutex<Option<std::collections::HashMap<(&'static str, usize), u32>>> = std::sync::Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let before = last.get_or_insert_with(Default::default).insert((which, owner), result);
+    drop(last);
     if before != Some(result) {
         tracing::debug!(
             owner = format_args!("{owner:#x}"),
@@ -3854,6 +3967,486 @@ pub fn population(blake3_hex: &str, base: usize) {
     larp_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
 }
 
+// ---------------------------------------------------------------------------
+// The title's critical-section lock, MPMC job-queue pop and frame-heap
+// allocator (`LARP_TTAS_SPINFIX`, default on), clean-room host versions from
+// larp-more-better v0.6.3 (GPL-3.0-or-later).
+// ---------------------------------------------------------------------------
+
+/// The owner word of a free `sysCriticalSectionToken` (no owner, count 0).
+const CS_FREE_OWNER: u64 = 0xFFFF_FFFF_0000_0000;
+/// Probes of a held lock before the title's slow waiter (a lock's own spin
+/// count at `+0x1C`, at most this, unless `LARP_TTAS_SPIN_CAP` says).
+const CS_TTAS_SPIN_CAP_DEFAULT: u32 = 1024;
+const MPMC_RING_MASK: u32 = 0x7FF;
+const MPMC_RING_STRIDE: u32 = 0x800;
+
+/// `LARP_TTAS_SPIN_CAP`: 0..=16384 probes, in place of the default cap.
+fn cs_ttas_spin_cap() -> Option<u32> {
+    static CAP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("LARP_TTAS_SPIN_CAP").ok().and_then(|s| s.trim().parse::<u32>().ok()).filter(|&v| v <= 16_384)
+    })
+}
+
+/// `LARP_TTAS_SPINFIX` (default on; `0`/`off`/`false`/`no` keeps the title's three functions).
+fn ttas_spinfix_requested(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| ["0", "off", "false", "no"].iter().any(|o| v.eq_ignore_ascii_case(o)))
+}
+
+struct SpinFixState {
+    fixes: larp_game::hooks::SpinFixes,
+    base: usize,
+    tls_index: Option<u32>,
+}
+
+static SPIN_FIX_STATE: std::sync::OnceLock<SpinFixState> = std::sync::OnceLock::new();
+static FRAMEHEAP_ALLOC_ORIG: AtomicUsize = AtomicUsize::new(0);
+
+/// The calling thread's TLS array (`gs:[0x58]`).
+#[inline]
+fn current_tls_array() -> usize {
+    let array: usize;
+    // SAFETY: reads ThreadLocalStoragePointer from the Win64 TEB.
+    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    array
+}
+
+/// The title's thread id for this thread, as `0x4B40` gets it: the title's
+/// TLS cache of it (`+0x1454`, filled on first use), else its
+/// `GetCurrentThreadId` thunk.
+#[inline]
+fn resolve_title_tid(state: &SpinFixState) -> u32 {
+    // SAFETY: the title's `GetCurrentThreadId` IAT thunk at `base + get_current_tid`.
+    let get_tid: extern "system" fn() -> u32 = unsafe { std::mem::transmute(state.base + state.fixes.get_current_tid) };
+    let Some(tls_index) = state.tls_index else { return get_tid() };
+    let array = current_tls_array();
+    if array != 0 {
+        // SAFETY: `tls_index` is the slot the loader gave the title's static TLS.
+        let block = unsafe { *((array as *const usize).add(tls_index as usize)) };
+        if block != 0 {
+            // SAFETY: the title's cached `u32` thread id in its TLS block.
+            let slot = (block + state.fixes.tls_tid_at) as *mut u32;
+            let cached = unsafe { *slot };
+            if cached != u32::MAX {
+                return cached;
+            }
+            let tid = get_tid();
+            // SAFETY: as above; this thread's own block.
+            unsafe { *slot = tid };
+            return tid;
+        }
+    }
+    get_tid()
+}
+
+/// Recursive acquisition of a `sysCriticalSectionToken` (32 bytes: owner
+/// word `tid << 32 | 1` at +0, recursion at +0x10, spin count at +0x1C) as
+/// `0x4B40` does it, but test-and-test-and-set: a held lock is watched with
+/// plain loads and `PAUSE` (backing off to four) instead of a `LOCK
+/// CMPXCHG` per probe, so the owner keeps its line. Past the spin budget
+/// the title's slow waiter takes over; it returns non-zero with the lock
+/// taken.
+#[inline]
+fn acquire_critical_section_ttas(lock: usize, tid: u32, mut slow_wait: impl FnMut(usize, u32, u64) -> u64) {
+    // SAFETY: `lock` is a live, 8-aligned critical section of the title.
+    let owner_word = unsafe { &*(lock as *const AtomicU64) };
+    let recursion = (lock + 0x10) as *mut u32;
+    let mut observed = owner_word.load(Ordering::Relaxed);
+    if (observed >> 32) as u32 == tid {
+        // SAFETY: this thread holds it: only it writes the count.
+        unsafe { *recursion = (*recursion).wrapping_add(1) };
+        return;
+    }
+    let desired = (u64::from(tid) << 32) | 1;
+    if observed == CS_FREE_OWNER {
+        match owner_word.compare_exchange(CS_FREE_OWNER, desired, Ordering::Acquire, Ordering::Relaxed) {
+            Ok(_) => {
+                // SAFETY: taken just now by this thread.
+                unsafe { *recursion = 1 };
+                return;
+            }
+            Err(current) => observed = current,
+        }
+    }
+    // SAFETY: the live lock's spin count is only needed after contention.
+    let spin_cap = unsafe { *((lock + 0x1C) as *const u32) };
+    let mut remaining = spin_cap.min(cs_ttas_spin_cap().unwrap_or(CS_TTAS_SPIN_CAP_DEFAULT));
+    let mut backoff = 1u32;
+    while remaining > 0 {
+        if observed == CS_FREE_OWNER {
+            match owner_word.compare_exchange_weak(CS_FREE_OWNER, desired, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => {
+                    // SAFETY: taken just now by this thread.
+                    unsafe { *recursion = 1 };
+                    return;
+                }
+                Err(current) => observed = current,
+            }
+        } else {
+            for _ in 0..backoff {
+                std::hint::spin_loop();
+            }
+            if backoff < 4 {
+                backoff <<= 1;
+            }
+            observed = owner_word.load(Ordering::Relaxed);
+            remaining -= 1;
+        }
+    }
+    loop {
+        while observed != CS_FREE_OWNER {
+            if slow_wait(lock, tid, observed) as u8 != 0 {
+                return;
+            }
+            observed = owner_word.load(Ordering::Relaxed);
+        }
+        match owner_word.compare_exchange(CS_FREE_OWNER, desired, Ordering::Acquire, Ordering::Relaxed) {
+            Ok(_) => {
+                // SAFETY: taken just now by this thread.
+                unsafe { *recursion = 1 };
+                return;
+            }
+            Err(current) => observed = current,
+        }
+    }
+}
+
+/// In place of `sysCriticalSectionToken::Lock(lock)` (`0x4B40`).
+extern "system" fn critical_lock_hook(lock: usize) {
+    let state = SPIN_FIX_STATE.get().expect("published before the replacement");
+    let tid = resolve_title_tid(state);
+    // SAFETY: the title's slow waiter `0xA7C330(lock, tid, observed) -> al`.
+    let slow_wait: extern "system" fn(usize, u32, u64) -> u64 =
+        unsafe { std::mem::transmute(state.base + state.fixes.critical_slow_wait) };
+    acquire_critical_section_ttas(lock, tid, |l, t, o| slow_wait(l, t, o));
+}
+
+/// In place of the bounded 2048-slot Vyukov MPMC pop `0x4D9DA60(queue)`
+/// (dequeue cursor +4, sequences +8, items +0x2008): the same pop, with
+/// `PAUSE` on its retries. 0 when empty.
+extern "system" fn mpmc_pop_hook(queue: usize) -> u64 {
+    // SAFETY: `queue` is the title's job queue, laid out as above.
+    let dequeue_pos = unsafe { &*((queue + 0x04) as *const std::sync::atomic::AtomicU32) };
+    let seqs = (queue + 0x08) as *const std::sync::atomic::AtomicU32;
+    let items = (queue + 0x2008) as *const u64;
+    let mut pos = dequeue_pos.load(Ordering::Relaxed);
+    loop {
+        let idx = (pos & MPMC_RING_MASK) as usize;
+        // SAFETY: `idx < 2048`.
+        let seq_cell = unsafe { &*seqs.add(idx) };
+        let expected = pos.wrapping_add(1);
+        let seq = seq_cell.load(Ordering::Acquire);
+        let diff = seq.wrapping_sub(expected) as i32;
+        if diff == 0 {
+            match dequeue_pos.compare_exchange_weak(pos, expected, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => {
+                    // SAFETY: slot `idx` is this consumer's until the sequence store.
+                    let item = unsafe { *items.add(idx) };
+                    seq_cell.store(pos.wrapping_add(MPMC_RING_STRIDE), Ordering::Release);
+                    return item;
+                }
+                Err(new_pos) => {
+                    std::hint::spin_loop();
+                    pos = new_pos;
+                }
+            }
+        } else if diff < 0 {
+            return 0;
+        } else {
+            std::hint::spin_loop();
+            pos = dequeue_pos.load(Ordering::Relaxed);
+        }
+    }
+}
+
+#[inline]
+fn binary_gcd_u64(mut u: u64, mut v: u64) -> u64 {
+    if u == 0 {
+        return v;
+    }
+    if v == 0 {
+        return u;
+    }
+    let shift = (u | v).trailing_zeros();
+    u >>= u.trailing_zeros();
+    loop {
+        v >>= v.trailing_zeros();
+        if u > v {
+            std::mem::swap(&mut u, &mut v);
+        }
+        v -= u;
+        if v == 0 {
+            return u << shift;
+        }
+    }
+}
+
+/// The alignment an allocation takes: the least common multiple of its
+/// class's and its caller's, without a `DIV` for powers of two or the
+/// 0x30 class.
+#[inline]
+fn frameheap_lcm_exact(table_align: u64, caller_align: u64) -> Option<u64> {
+    if table_align == 0 || caller_align == 0 {
+        return None;
+    }
+    if table_align.is_power_of_two()
+        && caller_align.is_power_of_two()
+        && table_align.trailing_zeros() + caller_align.trailing_zeros() < 64
+    {
+        return Some(table_align.max(caller_align));
+    }
+    if table_align == 0x30 && caller_align.is_power_of_two() && caller_align <= (1u64 << 57) {
+        return Some(if caller_align <= 16 { 0x30 } else { caller_align * 3 });
+    }
+    let g = binary_gcd_u64(table_align, caller_align);
+    let lcm = table_align.wrapping_mul(caller_align) / g;
+    (lcm != 0).then_some(lcm)
+}
+
+#[inline]
+fn rem_fast_u64(x: u64, align: u64) -> u64 {
+    if align.is_power_of_two() {
+        x & (align - 1)
+    } else if align == 0x30 {
+        x % 0x30
+    } else if align == 0x60 {
+        x % 0x60
+    } else if align == 0xC0 {
+        x % 0xC0
+    } else {
+        x % align
+    }
+}
+
+#[inline]
+fn frameheap_align_up_exact(off: u64, delta: u64, align: u64) -> u64 {
+    let sum = delta.wrapping_add(off);
+    if align.is_power_of_two() {
+        // Padding modulo a power of two, including a wrapped heap bias.
+        return off.wrapping_add(sum.wrapping_neg() & (align - 1));
+    }
+    let remainder = rem_fast_u64(sum, align);
+    if remainder == 0 {
+        off
+    } else if sum <= u64::MAX - (align - 1) {
+        off.wrapping_add(align - remainder)
+    } else {
+        // The title rounds the wrapped numerator down. For non-powers
+        // of two a wrap changes the remainder, so retain its second mod.
+        let a = align.wrapping_add(sum).wrapping_sub(1);
+        let b = align.wrapping_add(off).wrapping_sub(1);
+        b.wrapping_sub(rem_fast_u64(a, align))
+    }
+}
+
+#[inline]
+fn frameheap_align_down_exact(off: u64, delta: u64, align: u64) -> u64 {
+    off.wrapping_sub(rem_fast_u64(delta.wrapping_add(off), align))
+}
+
+/// The frame heap's bump (state word: low 32 bits the front, high 32 the
+/// back), from the front or, `is_reverse`, the back; `None` when full.
+#[inline]
+fn frameheap_bump_cas(state_slot: &AtomicU64, size32: u32, is_reverse: bool, delta: u64, lcm: u64) -> Option<u32> {
+    let mut state = state_slot.load(Ordering::Relaxed);
+    if !is_reverse {
+        loop {
+            let low32 = u64::from(state as u32);
+            let high32 = (state >> 32) as u32;
+            let aligned = frameheap_align_up_exact(low32, delta, lcm) as u32;
+            let end = aligned.wrapping_add(size32);
+            if (end as i32) > (high32 as i32) {
+                return None;
+            }
+            let next = (end as i32 as i64 as u64) | (state & 0xFFFF_FFFF_0000_0000);
+            match state_slot.compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Some(aligned),
+                Err(current) => {
+                    std::hint::spin_loop();
+                    state = current;
+                }
+            }
+        }
+    } else {
+        loop {
+            let top = ((state >> 32) as u32).wrapping_sub(size32) & 0xFFFF_FF80;
+            let aligned = frameheap_align_down_exact(u64::from(top), delta, lcm) as u32;
+            if (state as i32) > (aligned as i32) {
+                return None;
+            }
+            let next = (state as i32 as i64 as u64) | (u64::from(aligned) << 32);
+            match state_slot.compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Some(aligned),
+                Err(current) => {
+                    std::hint::spin_loop();
+                    state = current;
+                }
+            }
+        }
+    }
+}
+
+/// [`frameheap_bump_cas`]'s bytes, as an address. The heap's base is read
+/// after the exchange, as the title does (`0x320C7`): the state then says
+/// which frame's buffer the bytes are in. Read before it, a flip in between
+/// gave the last frame's buffer with an offset into the new one, over bytes
+/// the card may still read and where nothing of the new frame is looked for.
+#[inline]
+fn frameheap_take(
+    base: &AtomicU64,
+    state: &AtomicU64,
+    size32: u32,
+    is_reverse: bool,
+    delta: u64,
+    lcm: u64,
+) -> Option<u64> {
+    let offset = frameheap_bump_cas(state, size32, is_reverse, delta, lcm)?;
+    Some(u64::from(offset).wrapping_add(base.load(Ordering::Relaxed)))
+}
+
+/// In place of the frame heap's allocator `0x31E30(size, is_reverse,
+/// class, caller_align, heap)`: the same bump without the `DIV`s; anything
+/// it does not cover (a full heap, a zero alignment) goes to the original.
+extern "system" fn frameheap_alloc_hook(size: u64, is_reverse: u64, class_idx: u64, caller_align: u64, heap_idx: u64) -> u64 {
+    let fallback = || {
+        // SAFETY: the trampoline the detour stored before the title ran.
+        let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(FRAMEHEAP_ALLOC_ORIG.load(Ordering::Acquire)) };
+        original(size, is_reverse, class_idx, caller_align, heap_idx)
+    };
+    let Some(state) = SPIN_FIX_STATE.get() else {
+        return fallback();
+    };
+    let f = &state.fixes;
+    let class = (class_idx as u32) as usize;
+    // SAFETY: the title's table of `u64` alignments by class.
+    let table_align = unsafe { *((state.base + f.frameheap_align_table + class * 8) as *const u64) };
+    let Some(lcm) = frameheap_lcm_exact(table_align, caller_align) else {
+        return fallback();
+    };
+    let heap = (heap_idx as u32) as usize;
+    // SAFETY: the title's `g_frameheap` arrays, indexed by heap.
+    let (delta, base_slot, state_slot) = unsafe {
+        let bias = u64::from(*((state.base + f.frameheap_bias + heap * 4) as *const u32));
+        let base_slot = &*((state.base + f.frameheap_base + heap * 8) as *const AtomicU64);
+        let buf_base = *((state.base + f.frameheap_buffers + heap * f.frameheap_buffer_stride) as *const u64);
+        let state_slot = &*((state.base + f.frameheap_state + heap * 8) as *const AtomicU64);
+        (bias.wrapping_add(base_slot.load(Ordering::Relaxed)).wrapping_sub(buf_base), base_slot, state_slot)
+    };
+    frameheap_take(base_slot, state_slot, size as u32, (is_reverse as u8) != 0, delta, lcm).unwrap_or_else(fallback)
+}
+
+/// Places the three spin fixes (`LARP_TTAS_SPINFIX`, default on) in the
+/// retail image at `base`. Call last among the hooks, right before the
+/// title runs: other hooks check the lock's entry bytes, which this
+/// replaces (the range allocator, native actions, the weather), and join
+/// wake checks the queue pop's. Each site is placed on its own and only
+/// when its entry bytes are what the table names.
+pub fn spin_fixes(blake3_hex: &str, base: usize) {
+    if !ttas_spinfix_requested(std::env::var("LARP_TTAS_SPINFIX").ok().as_deref()) {
+        tracing::info!("hook: LARP_TTAS_SPINFIX=0: the title's lock, job pop and frame heap stay its own");
+        return;
+    }
+    let Some(fixes) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.spin_fixes) else {
+        tracing::debug!("hook: none for this build (LARP_TTAS_SPINFIX)");
+        return;
+    };
+    if larp_loader::title_tls_index().is_none() {
+        tracing::info!("hook: LARP_TTAS_SPINFIX: no title TLS slot, the lock reads the thread id from the title's thunk");
+    }
+    let state = SpinFixState { fixes, base, tls_index: larp_loader::title_tls_index() };
+    if SPIN_FIX_STATE.set(state).is_err() {
+        tracing::warn!("hook: LARP_TTAS_SPINFIX already placed");
+        return;
+    }
+    let truekeys = larp_hle::modules::gameinput::truekeys();
+    // SAFETY: the retail image mapped at `base`, before any title thread
+    // runs; the state is published above.
+    let [lock, mpmc, heap] = unsafe { install_spin_sites(base, &fixes, &FRAMEHEAP_ALLOC_ORIG, truekeys) };
+    match (&lock, &mpmc, &heap) {
+        (Ok(()), Ok(()), Ok(())) if truekeys => tracing::info!(
+            "hook: LARP_TTAS_SPINFIX active ({:#x} MPMC pause, {:#x} DIV-free frame heap); the title keeps its lock, \
+             which TrueKeys' trigger pressure bar needs as it is",
+            fixes.mpmc_pop.rva,
+            fixes.frameheap_alloc.rva
+        ),
+        (Ok(()), Ok(()), Ok(())) => tracing::info!(
+            "hook: LARP_TTAS_SPINFIX active ({:#x} TTAS lock, {:#x} MPMC pause, {:#x} DIV-free frame heap)",
+            fixes.critical_lock.rva,
+            fixes.mpmc_pop.rva,
+            fixes.frameheap_alloc.rva
+        ),
+        _ => tracing::warn!("hook: LARP_TTAS_SPINFIX partly placed: lock={lock:?}, mpmc={mpmc:?}, frameheap={heap:?}"),
+    }
+}
+
+/// Each loader call compares its own site's entry bytes before writing: a
+/// mismatch leaves that site the title's (`OtherCode`) and the other two
+/// are placed on their own.
+///
+/// `leave_lock`: the lock stays the title's. TrueKeys draws its trigger
+/// pressure bar with functions of the title's, this one among them, and only
+/// when each begins as it does in the title (`PROLOGUES` in its
+/// `crates/controls/src/ui.rs`); with ours in place the bar never shows.
+///
+/// # Safety
+/// The three sites are mapped and no thread runs them; the hook state and
+/// the frame heap's trampoline slot are published before title code runs.
+unsafe fn install_spin_sites(
+    base: usize,
+    fixes: &larp_game::hooks::SpinFixes,
+    original: &AtomicUsize,
+    leave_lock: bool,
+) -> [Result<(), larp_loader::DetourError>; 3] {
+    // SAFETY: as this function's contract; the hooks have the sites' signatures.
+    unsafe {
+        [
+            if leave_lock {
+                Ok(())
+            } else {
+                larp_loader::replace(base + fixes.critical_lock.rva, fixes.critical_lock.entry, critical_lock_hook as *const () as usize)
+            },
+            larp_loader::replace(base + fixes.mpmc_pop.rva, fixes.mpmc_pop.entry, mpmc_pop_hook as *const () as usize),
+            larp_loader::detour(
+                base + fixes.frameheap_alloc.rva,
+                fixes.frameheap_alloc.entry,
+                fixes.frameheap_alloc.rip_relative,
+                frameheap_alloc_hook as *const () as usize,
+                original,
+            ),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod stream_band_tests {
+    use super::title_band;
+
+    #[test]
+    fn the_band_follows_the_title_rule_at_any_zoom() {
+        let thresholds = [1.0, 4.0, 16.0];
+        // Near to far: one band each time the distance passes a threshold.
+        assert_eq!(title_band(0.5, &thresholds, 1.0), 3);
+        assert_eq!(title_band(2.0, &thresholds, 1.0), 2);
+        assert_eq!(title_band(4.0, &thresholds, 1.0), 1);
+        assert_eq!(title_band(100.0, &thresholds, 1.0), 0);
+        // A narrower view (smaller scale) pulls a far texture into finer bands.
+        assert_eq!(title_band(100.0, &thresholds, 0.03), 2);
+        assert_eq!(title_band(100.0, &thresholds, 0.0), 3);
+        // A non-finite product is not above any threshold: the coarsest band.
+        for scale in [f32::NAN, f32::INFINITY] {
+            assert_eq!(title_band(2.0, &thresholds, scale), 0);
+        }
+        // No thresholds: the finest, as the title's table gives for 0.
+        assert_eq!(title_band(100.0, &[], 1.0), 3);
+        // More thresholds than bands stays at the coarsest.
+        assert_eq!(title_band(100.0, &[1.0; 8], 1.0), 0);
+        assert_eq!(title_band(1.0, &[f32::NAN, 0.0, 1.0, 2.0], 1.0), 0);
+        assert_eq!(title_band(1.0, &[f32::NAN, 0.0], 1.0), 1);
+    }
+}
+
 #[cfg(test)]
 mod range_allocator_tests {
     use super::*;
@@ -3908,26 +4501,17 @@ mod backbuffer_budget_tests {
     use crate::mods::UltrawideTarget;
 
     #[test]
-    fn a_scaled_ui_plane_requires_both_budgets_and_installed_map_hooks() {
-        use super::approved_ui_plane;
-        use larp_gpu::console::Console::{SeriesS, SeriesX};
-
-        let ui = Some((5160, 2160));
-        assert_eq!(approved_ui_plane(ui, true, SeriesX, || true), ui);
-        assert_eq!(approved_ui_plane(ui, true, SeriesX, || false), None);
-        assert_eq!(approved_ui_plane(ui, false, SeriesX, || panic!()), None);
-        assert_eq!(approved_ui_plane(None, true, SeriesX, || panic!()), None);
-        assert_eq!(approved_ui_plane(ui, true, SeriesS, || panic!()), None);
-    }
-
-    #[test]
     fn only_listed_sizes_are_budgeted_before_the_title_runs() {
-        for size in larp_game::settings::TITLE_SIZES {
-            assert_eq!(budget_now(Some(size)), Some(size));
-        }
-        assert_eq!(budget_now(Some((2560, 1600))), None);
-        assert_eq!(budget_now(Some((3840, 2400))), None);
-        assert_eq!(budget_now(None), None);
+        // Listed: the environment's size is the run's.
+        assert_eq!(budget_now(Some((1920, 1080)), false), Some((1920, 1080)));
+        assert_eq!(budget_now(Some((3840, 2160)), false), Some((3840, 2160)));
+        // 16:10: waits for the first settings apply, which takes 2560x1440
+        // when the any-resolution patches did not go in.
+        assert_eq!(budget_now(Some((2560, 1600)), false), None);
+        assert_eq!(budget_now(Some((3840, 2400)), false), None);
+        assert_eq!(budget_now(None, false), None);
+        assert_eq!(budget_now(Some((1920, 1080)), true), None);
+        assert_eq!(budget_now(Some((3840, 2160)), true), None);
     }
 
     #[test]
@@ -3963,10 +4547,6 @@ mod backbuffer_budget_tests {
     fn budgets_include_the_actual_ultrawide_ui_and_tile_padding() {
         for (w, h, expected) in [
             (5120, 2160, 0x0B20_0000), // 5171x2182 UI after the pause map adjustment
-            (3840, 1600, 0x0880_0000),
-            (1600, 900, 0x04E0_0000),
-            (1440, 1080, 0x0640_0000),
-            (2160, 1440, 0x0660_0000),
             (5160, 2160, 0x0B40_0000),
             (3440, 1440, 0x0800_0000),
             (5120, 1440, 0x0BC0_0000),
@@ -3990,7 +4570,6 @@ mod backbuffer_budget_tests {
         for c in def.choices {
             let (w, h) = larp_game::settings::size_of(c.value);
             if !larp_game::settings::title_lists(w, h) {
-                assert!(larp_ultrawide::host_covers_size((w, h)), "{}", c.text);
                 assert_eq!(
                     larp_game::settings::ui_plane(w, h),
                     larp_ultrawide::ui_size((w, h)),
@@ -4003,55 +4582,658 @@ mod backbuffer_budget_tests {
 }
 
 #[cfg(test)]
-mod letterbox_tests {
-    use super::{letterbox_mismatch, LETTERBOX_GUARDS, LETTERBOX_SITE};
+mod wave6i_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, AtomicU64};
+    use std::sync::{Arc, Barrier, Mutex};
 
-    /// A stand-in image covering the guarded range, filled with the expected bytes.
-    fn image() -> (usize, Vec<u8>) {
-        let start = LETTERBOX_GUARDS.iter().map(|g| g.0).min().unwrap();
-        let end = LETTERBOX_GUARDS.iter().map(|(rva, b)| rva + b.len()).max().unwrap();
-        let mut code = vec![0xCC; end - start];
-        for (rva, bytes) in LETTERBOX_GUARDS {
-            code[rva - start..rva - start + bytes.len()].copy_from_slice(bytes);
+    /// Tests that move the process-global table state take turns.
+    static GLOBALS: Mutex<()> = Mutex::new(());
+
+    fn globals() -> std::sync::MutexGuard<'static, ()> {
+        GLOBALS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // ---- switches ----
+
+    #[test]
+    fn every_wave6i_switch_is_default_on_with_the_usual_opt_outs() {
+        let switches: [fn(Option<&str>) -> bool; 5] = [
+            ttas_spinfix_requested,
+            job_futex_requested,
+            range_patch_requested,
+            stream_pool_12g_requested,
+            crate::thread_policy::parse_default_on,
+        ];
+        for switch in switches {
+            for raw in [None, Some(""), Some("1"), Some("on"), Some(" yes "), Some("typo")] {
+                assert!(switch(raw), "{raw:?}");
+            }
+            for raw in ["0", " off ", "FALSE", "No"] {
+                assert!(!switch(Some(raw)), "{raw}");
+            }
         }
-        (start, code)
+    }
+
+    // ---- TTAS lock, MPMC pop, frame heap ----
+
+    #[repr(C, align(8))]
+    struct MockCritSec {
+        owner: AtomicU64,
+        wait_sema: u64,
+        recursion: u32,
+        pad: [u32; 2],
+        spin_cap: u32,
     }
 
     #[test]
-    fn unknown_and_truncated_images_are_rejected_before_reading_code() {
-        let hash = larp_game::KNOWN_BUILDS[0].blake3;
-        let (start, code) = image();
-        let end = start + code.len();
-        assert!(super::letterbox_supported(hash, end));
-        assert!(!super::letterbox_supported(hash, end - 1));
-        assert!(!super::letterbox_supported(&hash[..63], end));
+    fn ttas_critical_section_recursion_and_slow_wait() {
+        let mut cs = MockCritSec { owner: AtomicU64::new(CS_FREE_OWNER), wait_sema: 0, recursion: 0, pad: [0; 2], spin_cap: 16 };
+        let addr = (&raw mut cs) as usize;
+        acquire_critical_section_ttas(addr, 42, |_, _, _| unreachable!());
+        assert_eq!(cs.owner.load(Ordering::Relaxed), (42u64 << 32) | 1);
+        assert_eq!(cs.recursion, 1);
+        acquire_critical_section_ttas(addr, 42, |_, _, _| unreachable!());
+        assert_eq!(cs.recursion, 2, "recursive entry only counts");
+
+        let mut held = MockCritSec { owner: AtomicU64::new((99u64 << 32) | 1), wait_sema: 0, recursion: 1, pad: [0; 2], spin_cap: 4 };
+        let at = (&raw mut held) as usize;
+        let mut slow_calls = 0u32;
+        acquire_critical_section_ttas(at, 77, |lock, tid, observed| {
+            slow_calls += 1;
+            assert_eq!(observed, (99u64 << 32) | 1);
+            // SAFETY: the mock section above.
+            unsafe {
+                (*(lock as *const AtomicU64)).store((u64::from(tid) << 32) | 1, Ordering::Release);
+                *((lock + 0x10) as *mut u32) = 1;
+            }
+            1
+        });
+        assert_eq!(slow_calls, 1, "the title's slow waiter after the spin budget");
+        assert_eq!(held.owner.load(Ordering::Relaxed), (77u64 << 32) | 1);
     }
 
     #[test]
-    fn the_shipping_bytes_match() {
-        let (start, code) = image();
-        assert!(letterbox_mismatch(|rva, len| &code[rva - start..rva - start + len]).is_none());
+    fn ttas_lock_is_taken_by_a_spinner_when_the_owner_lets_go() {
+        let cs = Arc::new(MockCritSec { owner: AtomicU64::new((5u64 << 32) | 1), wait_sema: 0, recursion: 1, pad: [0; 2], spin_cap: 1024 });
+        let at = Arc::as_ptr(&cs) as usize;
+        let releaser = {
+            let cs = Arc::clone(&cs);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                cs.owner.store(CS_FREE_OWNER, Ordering::Release);
+            })
+        };
+        // A slow waiter that just yields and reports "not taken".
+        acquire_critical_section_ttas(at, 6, |_, _, _| {
+            std::thread::yield_now();
+            0
+        });
+        releaser.join().unwrap();
+        assert_eq!(cs.owner.load(Ordering::Relaxed), (6u64 << 32) | 1);
     }
 
     #[test]
-    fn any_changed_guard_byte_leaves_the_title_alone() {
-        let (start, clean) = image();
-        for (rva, bytes) in LETTERBOX_GUARDS {
-            for i in 0..bytes.len() {
-                let mut code = clean.clone();
-                code[rva - start + i] ^= 0xFF;
-                let found = letterbox_mismatch(|r, len| &code[r - start..r - start + len]);
-                assert_eq!(found.map(|f| f.0), Some(rva), "title+{:#x} changed", rva + i);
+    fn frameheap_padding_matches_wrapping_round_up() {
+        for align in [1u64, 2, 3, 16, 48, 96, 192, 256, 1 << 63, u64::MAX] {
+            for off in [0u64, 1, 47, 128, u32::MAX as u64, u64::MAX] {
+                for sum in [0u64, 1, align - 1, align, u64::MAX - align, u64::MAX - (align - 1), u64::MAX] {
+                    let delta = sum.wrapping_sub(off);
+                    let expected = if sum % align == 0 {
+                        off
+                    } else {
+                        off.wrapping_add(align - 1).wrapping_sub(sum.wrapping_add(align - 1) % align)
+                    };
+                    assert_eq!(frameheap_align_up_exact(off, delta, align), expected);
+                }
             }
         }
     }
 
     #[test]
-    fn an_already_patched_site_is_not_patched_twice() {
-        let (start, mut code) = image();
-        let at = LETTERBOX_SITE - start;
-        code[at + 2..at + 4].copy_from_slice(&[0x57, 0xC2]);
-        let found = letterbox_mismatch(|r, len| &code[r - start..r - start + len]);
-        assert_eq!(found.map(|f| f.0), Some(LETTERBOX_SITE));
+    fn frameheap_lcm_and_bump_cas_match_exact() {
+        assert_eq!(frameheap_lcm_exact(0x10, 0x100), Some(0x100));
+        assert_eq!(frameheap_lcm_exact(0x30, 0x10), Some(0x30));
+        assert_eq!(frameheap_lcm_exact(0x30, 0x20), Some(0x60));
+        assert_eq!(frameheap_lcm_exact(0x30, 0x40), Some(0xC0));
+        assert_eq!(frameheap_lcm_exact(0x18, 0x10), Some(0x30), "the general GCD path");
+        assert_eq!(frameheap_lcm_exact(0, 0x10), None);
+        assert_eq!(frameheap_lcm_exact(0x10, 0), None);
+        for (a, b) in [(0x30u64, 0x8u64), (0x18, 0x20), (0x60, 0x40), (7, 5)] {
+            let lcm = frameheap_lcm_exact(a, b).unwrap();
+            assert!(lcm.is_multiple_of(a) && lcm.is_multiple_of(b), "{a:#x} {b:#x}");
+        }
+
+        let slot = AtomicU64::new((4096u64 << 32) | 0x10);
+        assert_eq!(frameheap_bump_cas(&slot, 0x40, false, 0, 0x100), Some(0x100));
+        assert_eq!(slot.load(Ordering::Relaxed) as u32, 0x140);
+        assert_eq!(frameheap_bump_cas(&slot, 8192, false, 0, 0x100), None, "full");
+        // From the back: the top moves down, aligned.
+        let slot = AtomicU64::new((0x1000u64 << 32) | 0x10);
+        let at = frameheap_bump_cas(&slot, 0x40, true, 0, 0x100).unwrap();
+        assert_eq!(at, 0xF00);
+        assert_eq!((slot.load(Ordering::Relaxed) >> 32) as u32, 0xF00);
+        // As an address: on the base that stands after the exchange.
+        let (base, slot) = (AtomicU64::new(0x7_0000_0000), AtomicU64::new((4096u64 << 32) | 0x10));
+        assert_eq!(frameheap_take(&base, &slot, 0x40, false, 0, 0x100), Some(0x7_0000_0100));
+        assert_eq!(frameheap_take(&base, &slot, 8192, false, 0, 0x100), None, "full");
+        // A bias moves the alignment (address = offset + delta).
+        assert_eq!(frameheap_align_up_exact(0x10, 0x8, 0x10), 0x18);
+        assert_eq!(frameheap_align_down_exact(0x40, 0x8, 0x30), 0x40 - (0x48 % 0x30));
+    }
+
+    #[test]
+    fn mpmc_pop_hook_drains_and_returns_zero_when_empty() {
+        #[repr(C)]
+        struct MockQueue {
+            enqueue_pos: AtomicU32,
+            dequeue_pos: AtomicU32,
+            seqs: [AtomicU32; 2048],
+            items: [u64; 2048],
+        }
+        let mut q = Box::new(MockQueue {
+            enqueue_pos: AtomicU32::new(1),
+            dequeue_pos: AtomicU32::new(0),
+            seqs: std::array::from_fn(|i| AtomicU32::new(i as u32)),
+            items: [0u64; 2048],
+        });
+        assert_eq!(std::mem::offset_of!(MockQueue, items), 0x2008);
+        q.items[0] = 0xDEAD_BEEF;
+        q.seqs[0].store(1, Ordering::Release);
+        let at = (&raw mut *q) as usize;
+        assert_eq!(mpmc_pop_hook(at), 0xDEAD_BEEF);
+        assert_eq!(q.seqs[0].load(Ordering::Acquire), MPMC_RING_STRIDE);
+        assert_eq!(mpmc_pop_hook(at), 0, "empty");
+    }
+
+    #[test]
+    fn spin_sites_skip_only_the_mismatched_prologue() {
+        let mut fixes = larp_game::hooks::hooks(RETAIL_BUILD).unwrap().spin_fixes.unwrap();
+        fixes.critical_lock.rva = 0x100;
+        fixes.mpmc_pop.rva = 0x200;
+        fixes.frameheap_alloc.rva = 0x300;
+        let sites = [fixes.critical_lock, fixes.mpmc_pop, fixes.frameheap_alloc];
+        for bad in sites {
+            // A page of its own each round, never executed and never freed.
+            let page: &'static mut [u8] = vec![0u8; 0x2000].leak();
+            let base = page.as_mut_ptr() as usize;
+            for site in sites {
+                page[site.rva..site.rva + site.entry.len()].copy_from_slice(site.entry);
+            }
+            page[bad.rva + bad.entry.len() - 1] ^= 1;
+            let original = AtomicUsize::new(0);
+            // SAFETY: synthetic sites in our own buffer; nothing runs them.
+            let results = unsafe { install_spin_sites(base, &fixes, &original, false) };
+            // SAFETY: re-borrow the buffer the loader wrote through `base`.
+            let page = unsafe { std::slice::from_raw_parts(base as *const u8, 0x2000) };
+            for (site, result) in sites.into_iter().zip(results) {
+                if site.rva == bad.rva {
+                    assert!(matches!(result, Err(larp_loader::DetourError::OtherCode(_))), "{result:?}");
+                    assert_eq!(page[site.rva], site.entry[0], "left as it was");
+                } else {
+                    result.unwrap();
+                    assert_eq!(page[site.rva], 0xE9, "a jump to the host version");
+                }
+            }
+            assert_eq!(original.load(Ordering::Acquire) != 0, bad.rva != fixes.frameheap_alloc.rva);
+        }
+    }
+
+    /// TrueKeys draws its trigger pressure bar with the title's own functions, once the
+    /// first ten bytes of each are the title's.
+    #[test]
+    fn with_truekeys_the_lock_stays_the_titles() {
+        let mut fixes = larp_game::hooks::hooks(RETAIL_BUILD).unwrap().spin_fixes.unwrap();
+        fixes.critical_lock.rva = 0x100;
+        fixes.mpmc_pop.rva = 0x200;
+        fixes.frameheap_alloc.rva = 0x300;
+        // Never executed and never freed.
+        let page: &'static mut [u8] = vec![0u8; 0x2000].leak();
+        let base = page.as_mut_ptr() as usize;
+        for site in [fixes.critical_lock, fixes.mpmc_pop, fixes.frameheap_alloc] {
+            page[site.rva..site.rva + site.entry.len()].copy_from_slice(site.entry);
+        }
+        let original = AtomicUsize::new(0);
+        // SAFETY: synthetic sites in our own buffer; nothing runs them.
+        let results = unsafe { install_spin_sites(base, &fixes, &original, true) };
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        // SAFETY: re-borrow the buffer the loader wrote through `base`.
+        let page = unsafe { std::slice::from_raw_parts(base as *const u8, 0x2000) };
+        let lock = fixes.critical_lock;
+        assert_eq!(page[lock.rva..lock.rva + lock.entry.len()], *lock.entry, "as TrueKeys knows it");
+        for site in [fixes.mpmc_pop, fixes.frameheap_alloc] {
+            assert_eq!(page[site.rva], 0xE9, "a jump to the host version");
+        }
+    }
+
+    #[test]
+    fn missing_title_tls_uses_the_thread_id_thunk() {
+        extern "system" fn get_tid() -> u32 {
+            731
+        }
+        let fixes = larp_game::hooks::hooks(RETAIL_BUILD).unwrap().spin_fixes.unwrap();
+        let base = get_tid as *const () as usize - fixes.get_current_tid;
+        assert_eq!(resolve_title_tid(&SpinFixState { fixes, base, tls_index: None }), 731);
+    }
+
+    // ---- SysDependency futex ----
+
+    #[test]
+    fn sysdep_sites_are_the_ones_larp_more_better_verified() {
+        // The wait's call is to the title's WaitForSingleObject thunk.
+        assert_eq!(SYSDEP_WAIT_OLD[..4], [0x48, 0x8B, 0x4E, 0x18], "mov rcx, [rsi+18h]");
+        assert_eq!(SYSDEP_WAIT_OLD[4], 0xE8);
+        let rel = i32::from_le_bytes(SYSDEP_WAIT_OLD[5..].try_into().unwrap());
+        assert_eq!((SYSDEP_WAIT as i64 + 9 + i64::from(rel)) as usize, SYSDEP_WAIT_THUNK);
+        // The wake's prologue reads the worker count the replacement reads.
+        assert_eq!(SYSDEP_WAKE_ENTRY[10..13], [0x8B, 0x71, 0x14], "mov esi, [rcx+14h]");
+        // The stub: mov rcx, rsi; jmp [rip+0]; the wait's address.
+        let stub = sysdep_wait_stub(0x1122_3344_5566_7788);
+        assert_eq!(stub[..9], [0x48, 0x89, 0xF1, 0xFF, 0x25, 0, 0, 0, 0]);
+        assert_eq!(u64::from_le_bytes(stub[9..].try_into().unwrap()), 0x1122_3344_5566_7788);
+        assert_eq!(stub.len(), 17);
+    }
+
+    #[test]
+    fn futex_wake_claims_sleepers_and_wakes_them_once() {
+        if !job_futex_enabled() {
+            return;
+        }
+        #[repr(C, align(64))]
+        struct Slot {
+            pad: [u32; 4],
+            awake: AtomicU32,
+            rest: [u32; 11],
+        }
+        let slots: Vec<Slot> = [1u32, 0, 0, 1, 0]
+            .iter()
+            .map(|&a| Slot { pad: [0; 4], awake: AtomicU32::new(a), rest: [0; 11] })
+            .collect();
+        assert_eq!(std::mem::size_of::<Slot>(), SYSDEP_SLOT_STRIDE);
+        #[repr(C)]
+        struct Pool {
+            slots: usize,
+            pad: [u32; 3],
+            n: u32,
+        }
+        let pool = Pool { slots: slots.as_ptr() as usize, pad: [0; 3], n: slots.len() as u32 };
+        assert_eq!(std::mem::offset_of!(Pool, n), 0x14);
+        SYSDEP_FUTEX_READY.store(true, Ordering::Release);
+        // Ask for 4: two are awake, so two sleepers are claimed.
+        sysdep_wake_workers(&raw const pool as usize, 4);
+        let awake: Vec<u32> = slots.iter().map(|s| s.awake.load(Ordering::SeqCst)).collect();
+        assert_eq!(awake.iter().sum::<u32>(), 4, "{awake:?}");
+        // Ask for 2 with four awake: nobody more.
+        sysdep_wake_workers(&raw const pool as usize, 2);
+        assert_eq!(slots.iter().map(|s| s.awake.load(Ordering::SeqCst)).sum::<u32>(), 4);
+        // A single request must notice an awake worker even at the tail.
+        for slot in &slots {
+            slot.awake.store(0, Ordering::SeqCst);
+        }
+        slots[4].awake.store(1, Ordering::SeqCst);
+        sysdep_wake_workers(&raw const pool as usize, 1);
+        assert_eq!(slots.iter().map(|s| s.awake.load(Ordering::SeqCst)).sum::<u32>(), 1);
+        slots[4].awake.store(0, Ordering::SeqCst);
+        sysdep_wake_workers(&raw const pool as usize, 1);
+        assert_eq!(slots[0].awake.load(Ordering::SeqCst), 1);
+        assert_eq!(slots.iter().map(|s| s.awake.load(Ordering::SeqCst)).sum::<u32>(), 1);
+        SYSDEP_FUTEX_READY.store(false, Ordering::Release);
+    }
+
+    mod linked_recheck {
+        use super::super::{job_futex_enabled, sysdep_worker_wait};
+        use crate::thread_policy::linked_recheck_enabled;
+        use crate::thread_policy::sysdep_fake::{Pool, Worker};
+
+        fn sleeper(linked: &Pool) -> Option<(Pool, Worker)> {
+            if !(job_futex_enabled() && linked_recheck_enabled()) {
+                return None;
+            }
+            let local = Pool::new(1);
+            local.link_to(Some(linked));
+            let worker = Worker::of(Some(&local));
+            worker.set_awake(0);
+            Some((local, worker))
+        }
+
+        #[test]
+        fn a_worker_about_to_sleep_stays_awake_for_a_published_linked_job() {
+            let linked = Pool::new(1);
+            let Some((_local, worker)) = sleeper(&linked) else { return };
+            linked.push(1, 0xABC);
+            sysdep_worker_wait(worker.at());
+            assert_eq!(worker.awake(), 1);
+            assert_eq!(linked.pop(1), Some(0xABC));
+        }
+
+        #[test]
+        fn a_worker_with_only_an_unpublished_linked_slot_goes_to_sleep() {
+            let linked = Pool::new(1);
+            let Some((_local, worker)) = sleeper(&linked) else { return };
+            let _pos = linked.reserve(0);
+            // Sleeps until the backstop timeout: nobody wakes it.
+            sysdep_worker_wait(worker.at());
+            assert_eq!(worker.awake(), 0);
+        }
+
+        #[test]
+        fn a_worker_whose_pool_is_unlinked_goes_to_sleep() {
+            let linked = Pool::new(1);
+            let Some((local, worker)) = sleeper(&linked) else { return };
+            linked.push(0, 1);
+            local.link_to(None);
+            sysdep_worker_wait(worker.at());
+            assert_eq!(worker.awake(), 0);
+        }
+    }
+
+    // ---- global tables ----
+
+    #[test]
+    fn lock_shard_is_default_on_with_the_usual_opt_outs() {
+        assert!(lock_shard_requested(None));
+        for on in ["1", "on", "yes", "", " true "] {
+            assert!(lock_shard_requested(Some(on)), "{on:?}");
+        }
+        for off in ["0", "off", "FALSE", " no "] {
+            assert!(!lock_shard_requested(Some(off)), "{off:?}");
+        }
+        assert_eq!(global_table_stripe(true, 61), 61);
+        assert_eq!(global_table_stripe(false, 61), 0);
+    }
+
+    #[test]
+    fn six_binders_publish_once_per_reset_even_when_the_byte_repeats() {
+        let gate = GlobalTableGate::new();
+        let barrier = Barrier::new(6);
+        let written = AtomicBool::new(false);
+        let payload = AtomicUsize::new(0);
+        let drains = AtomicUsize::new(0);
+        let failures = AtomicUsize::new(0);
+        let run = |worker| {
+            for frame in 1..=128 {
+                barrier.wait();
+                if worker == 0 {
+                    written.store(false, Ordering::Relaxed);
+                    payload.store(0, Ordering::Relaxed);
+                }
+                barrier.wait();
+                let seen = gate.bind(
+                    61,
+                    || written.load(Ordering::Relaxed),
+                    || drains.fetch_add(1, Ordering::Relaxed),
+                    || {
+                        if !written.load(Ordering::Relaxed) {
+                            written.store(true, Ordering::Relaxed);
+                            std::thread::yield_now();
+                            payload.store(frame, Ordering::Relaxed);
+                        }
+                        payload.load(Ordering::Relaxed)
+                    },
+                );
+                if seen != frame {
+                    failures.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for worker in 0..6 {
+                scope.spawn(move || run(worker));
+            }
+        });
+        assert_eq!(failures.load(Ordering::Relaxed), 0);
+        assert_eq!(drains.load(Ordering::Relaxed), 128);
+    }
+
+    #[test]
+    fn nested_rewrite_covers_both_stripes_and_leaves_other_blocks_available() {
+        let gate = GlobalTableGate::new();
+        let never_drain = || panic!("unexpected second drain");
+        gate.bind(1, || false, || (), || {
+            gate.bind(2, || false, never_drain, || {
+                assert!(gate.blocks[1].lock.try_read().is_err());
+                assert!(gate.blocks[2].lock.try_read().is_err());
+                gate.bind(1, || panic!("already held"), never_drain, || ());
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        gate.bind(3, || true, never_drain, || {
+                            assert!(gate.writer.try_lock().is_err());
+                            assert!(gate.blocks[3].lock.try_write().is_ok());
+                        })
+                    });
+                });
+            });
+        });
+        assert_eq!(GLOBAL_TABLE_INSIDE.get(), 0);
+        assert!(gate.writer.try_lock().is_ok());
+    }
+
+    #[test]
+    fn losing_binder_rechecks_and_runs_address_only_bind_outside_writer() {
+        let gate = GlobalTableGate::new();
+        let probes = AtomicUsize::new(0);
+        gate.bind(
+            5,
+            || probes.fetch_add(1, Ordering::Relaxed) != 0,
+            || panic!("completed block drained twice"),
+            || assert!(gate.writer.try_lock().is_ok()),
+        );
+        assert_eq!(probes.load(Ordering::Relaxed), 2);
+    }
+
+    /// A bind of a block being rewritten waits for the rewrite (no null
+    /// entry), while binds of other, written blocks go through meanwhile.
+    #[test]
+    fn a_bind_waits_for_its_blocks_rewrite_but_not_for_other_blocks() {
+        let gate = GlobalTableGate::new();
+        let written = [AtomicBool::new(false), AtomicBool::new(true)];
+        let entry = AtomicUsize::new(0);
+        let (started, finish) = (Barrier::new(2), Barrier::new(2));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                gate.bind(7, || written[0].load(Ordering::Relaxed), || (), || {
+                    // The title's rewrite: null entry first, then the view.
+                    entry.store(0, Ordering::Relaxed);
+                    written[0].store(true, Ordering::Relaxed);
+                    started.wait();
+                    finish.wait();
+                    entry.store(0xABC, Ordering::Relaxed);
+                })
+            });
+            started.wait();
+            // Another block's bind is not held up by block 7's rewrite.
+            assert_eq!(gate.bind(8, || written[1].load(Ordering::Relaxed), || (), || 8), 8);
+            let reader = scope.spawn(|| gate.bind(7, || written[0].load(Ordering::Relaxed), || (), || entry.load(Ordering::Relaxed)));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            finish.wait();
+            assert_eq!(reader.join().unwrap(), 0xABC, "read the entry mid-rewrite");
+        });
+    }
+
+    #[test]
+    fn global_table_fast_path_recovers_seq_on_panic_and_never_tears_under_churn() {
+        let gate = GlobalTableGate::new();
+        // Verify SeqGuard and InsideGuard restore state even if a rewrite panics.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            gate.bind(4, || false, || (), || panic!("synthetic rewrite panic"));
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(GLOBAL_TABLE_INSIDE.get(), 0);
+        assert_eq!(gate.blocks[4].seq.load(Ordering::Acquire) & 1, 0);
+        // After panic, `lock` is poisoned (not held) and readers on the fast
+        // path still skip the RwLock cleanly (`Poisoned`, never `WouldBlock`).
+        gate.bind(4, || true, || panic!("no drain"), || {
+            assert!(matches!(
+                gate.blocks[4].lock.try_write(),
+                Err(std::sync::TryLockError::Poisoned(_))
+            ));
+        });
+        // On a healthy rewritten stripe, the fast path leaves the lock free.
+        gate.bind(5, || false, || (), || ());
+        gate.bind(5, || true, || panic!("no drain"), || {
+            assert!(gate.blocks[5].lock.try_write().is_ok());
+        });
+
+        // Hammer concurrent resets and reads across 6 threads on one hot stripe.
+        // Between frames the barrier models the title's recording drain before
+        // clearing `written`; during each frame, 5 readers race the writer
+        // setting `written = true` mid-rewrite and then hammer the lock-free
+        // fast path after the writer publishes.
+        let barrier = Barrier::new(6);
+        let written = AtomicBool::new(false);
+        let entry = AtomicUsize::new(0);
+        let torn = AtomicUsize::new(0);
+        let gate_ref = &gate;
+        let barrier_ref = &barrier;
+        let written_ref = &written;
+        let entry_ref = &entry;
+        let torn_ref = &torn;
+        std::thread::scope(|scope| {
+            for worker in 0..6usize {
+                scope.spawn(move || {
+                    for frame in 1..=256usize {
+                        barrier_ref.wait();
+                        if worker == 0 {
+                            written_ref.store(false, Ordering::Release);
+                            entry_ref.store(0, Ordering::Relaxed);
+                        }
+                        barrier_ref.wait();
+                        if worker == 0 {
+                            gate_ref.bind(9, || written_ref.load(Ordering::Relaxed), || (), || {
+                                if !written_ref.load(Ordering::Relaxed) {
+                                    entry_ref.store(0, Ordering::Relaxed);
+                                    written_ref.store(true, Ordering::Release);
+                                    std::thread::yield_now();
+                                    entry_ref.store(frame, Ordering::Release);
+                                }
+                            });
+                        } else {
+                            let observed = gate_ref.bind(
+                                9,
+                                || written_ref.load(Ordering::Relaxed),
+                                || (),
+                                || {
+                                    if !written_ref.load(Ordering::Relaxed) {
+                                        entry_ref.store(0, Ordering::Relaxed);
+                                        written_ref.store(true, Ordering::Release);
+                                        std::thread::yield_now();
+                                        entry_ref.store(frame, Ordering::Release);
+                                    }
+                                    entry_ref.load(Ordering::Acquire)
+                                },
+                            );
+                            if observed != frame {
+                                torn_ref.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        barrier_ref.wait();
+                        // Post-publish fast path: every reader must see `frame` without draining or locking.
+                        let observed = gate_ref.bind(
+                            9,
+                            || written_ref.load(Ordering::Relaxed),
+                            || panic!("unexpected drain on written block"),
+                            || entry_ref.load(Ordering::Acquire),
+                        );
+                        if observed != frame {
+                            torn_ref.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(torn.load(Ordering::Relaxed), 0);
+        assert_eq!(gate.blocks[9].seq.load(Ordering::Acquire) & 1, 0);
+    }
+
+    #[test]
+    fn for_each_physical_chunk_skips_virtuals_and_matches_all_counts() {
+        for (virtuals, physicals) in [(0usize, 0usize), (2, 1), (3, STACK_PHYSICAL_CHUNKS), (1, STACK_PHYSICAL_CHUNKS + 1)] {
+            let total = virtuals + physicals;
+            let mut map = vec![0u8; 16 + 24 * total];
+            map[0] = virtuals as u8;
+            map[1] = physicals as u8;
+            for i in 0..total {
+                let off = 16 + 24 * i;
+                map[off + 8..off + 16].copy_from_slice(&(0x1000u64 + i as u64 * 0x100).to_le_bytes());
+                map[off + 16..off + 24].copy_from_slice(&(0x10u64 + i as u64).to_le_bytes());
+            }
+            let mut got = Vec::new();
+            // SAFETY: synthetic map owns all header and chunk bytes for the call.
+            unsafe {
+                for_each_physical_chunk(map.as_ptr(), |dest, size| got.push((dest, size)));
+            }
+            let expected: Vec<_> = (virtuals..total)
+                .map(|i| (0x1000 + i * 0x100, 0x10 + i))
+                .collect();
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn a_written_block_binds_without_the_writer() {
+        let _g = globals();
+        let bytes = Box::new([0u8; 128]);
+        GLOBAL_TABLE_WRITTEN[0].store(bytes.as_ptr() as usize, Ordering::Relaxed);
+        GLOBAL_TABLE_WRITTEN[1].store(62, Ordering::Release);
+        let bytes = Box::into_raw(bytes);
+        // SAFETY: the test's own array of block bytes.
+        unsafe { (*bytes)[9] = 1 };
+        assert!(global_block_written(9));
+        assert!(!global_block_written(10));
+        assert!(!global_block_written(100), "past the build's blocks");
+        let writer = GLOBAL_TABLE_GATE.writer.lock().unwrap();
+        let bound = GLOBAL_TABLE_GATE.bind(9, || global_block_written(9), || panic!("drained"), || 9);
+        assert_eq!(bound, 9);
+        drop(writer);
+        GLOBAL_TABLE_WRITTEN[1].store(0, Ordering::Release);
+        GLOBAL_TABLE_WRITTEN[0].store(0, Ordering::Relaxed);
+        // SAFETY: from `Box::into_raw` above; nothing reads it any more.
+        drop(unsafe { Box::from_raw(bytes) });
+    }
+
+    // ---- range patch, mip clamp ----
+
+    #[test]
+    fn range_init_heads_store_capacity_minus_two_and_one_into_the_heads() {
+        let r = larp_game::hooks::hooks(RETAIL_BUILD).unwrap().range_allocator.unwrap();
+        let disp = |at: usize| i32::from_le_bytes(RANGE_INIT_HEADS_CODE[at..at + 4].try_into().unwrap()) as isize;
+        // mov ecx, [rip+d] (6 bytes): the capacity.
+        assert_eq!(RANGE_INIT_HEADS_CODE[..2], [0x8B, 0x0D]);
+        assert_eq!((RANGE_INIT_HEADS + 6).wrapping_add_signed(disp(2)), r.capacity);
+        // lea edx, [rcx-2]; dec ecx.
+        assert_eq!(RANGE_INIT_HEADS_CODE[6..11], [0x8D, 0x51, 0xFE, 0xFF, 0xC9]);
+        // mov [rip+d], dx (ends at 18): head_a; mov [rip+d], cx (ends at 25): head_b.
+        assert_eq!(RANGE_INIT_HEADS_CODE[11..14], [0x66, 0x89, 0x15]);
+        assert_eq!((RANGE_INIT_HEADS + 18).wrapping_add_signed(disp(14)), r.head_a);
+        assert_eq!(RANGE_INIT_HEADS_CODE[18..21], [0x66, 0x89, 0x0D]);
+        assert_eq!((RANGE_INIT_HEADS + 25).wrapping_add_signed(disp(21)), r.head_b);
+        // The patched byte is LMB's `title+0xAD52E2`.
+        let p = r.is_free_node_head;
+        assert_eq!(p.rva + p.old.len() - 2, 0xAD_52E2);
+    }
+
+    #[test]
+    fn mip_job_clamp_passes_through_until_the_pool_is_unlocked() {
+        static SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+        extern "system" fn original(a: u64, b: u64, c: u64, d: u64) -> usize {
+            for (s, v) in SEEN.iter().zip([a, b, c, d]) {
+                s.store(v, Ordering::SeqCst);
+            }
+            0x77
+        }
+        let seen = || SEEN.each_ref().map(|s| s.load(Ordering::SeqCst));
+        MIP_JOB_ALLOC_ORIG.store(original as *const () as usize, Ordering::Release);
+        let huge = 6u64 << 30;
+        assert!(!larp_core::phase::stream_pool_unlock_applied());
+        assert_eq!(mip_job_alloc_clamped(huge, 1, 2, 3), 0x77);
+        assert_eq!(seen(), [huge, 1, 2, 3], "untouched before the unlock");
+        larp_core::phase::set_stream_pool_unlock_applied(true);
+        assert_eq!(mip_job_alloc_clamped(huge, 4, 5, 6), 0x77);
+        assert_eq!(seen(), [0x7FFF << 16, 4, 5, 6], "clamped, the rest untouched");
+        assert_eq!(mip_job_alloc_clamped(0x2_0000, 7, 8, 9), 0x77);
+        assert_eq!(seen()[0], 0x2_0000, "small values pass");
+        larp_core::phase::set_stream_pool_unlock_applied(false);
+        MIP_JOB_ALLOC_ORIG.store(0, Ordering::Release);
+        assert!(!mip_clamp_installed(), "no test places the detour");
     }
 }

@@ -1,3 +1,5 @@
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
+// Performance changes adapted from VODKA v0.7.7 (2b49376), GPL-3.0-or-later.
 //! Builds libopus (the reference library of Xiph.Org, BSD-3-Clause; its COPYING beside its sources) from the source
 //! folder `LARP_OPUS_SRC` names, by default `third-party/opus-1.5.2` of this workspace (the sources this build
 //! compiles, their headers and their licence, as Xiph.Org released them). The float build, as its own CMake makes it, without its DNN parts (no deep PLC, no DRED,
@@ -106,11 +108,9 @@ fn main() {
             .define("USE_ALLOCA", None)
             .define("HAVE_LRINTF", None)
             .define("HAVE_LRINT", None)
+            .define("ENABLE_HARDENING", None)
             .warnings(false)
             .opt_level(2);
-        if !release {
-            b.define("ENABLE_HARDENING", None);
-        }
         if release && x86 && msvc && b.get_compiler().is_like_clang_cl() {
             b.flag("/clang:-fno-math-errno");
         }

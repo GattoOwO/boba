@@ -7,8 +7,9 @@ use std::ptr;
 
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, DEFAULT_CHARSET, DeleteDC, DeleteObject, FIXED, FW_BOLD,
-    GGI_MARK_NONEXISTING_GLYPHS, GGO_NATIVE, GGO_UNHINTED, GLYPHMETRICS, GetGlyphIndicesW,
-    GetGlyphOutlineW, GetTextFaceW, HDC, HFONT, MAT2, SelectObject, TT_PRIM_LINE, TT_PRIM_QSPLINE,
+    GGI_MARK_NONEXISTING_GLYPHS, GGO_NATIVE, GGO_UNHINTED, GLYPHMETRICS,
+    GetGlyphIndicesW, GetGlyphOutlineW, GetTextFaceW, HDC, HFONT, MAT2, SelectObject, TT_PRIM_LINE,
+    TT_PRIM_QSPLINE,
 };
 
 use larp_formats::gfx::{Contour, Edge};
@@ -78,10 +79,11 @@ impl Font {
     /// GDI then draws with a face of its own choosing.
     fn open(face: Face) -> Option<Self> {
         let names = face.names();
+        let weight = FW_BOLD;
         names
             .iter()
-            .find_map(|name| Self::open_named(name).filter(|font| font.is_named(name)))
-            .or_else(|| Self::open_named(names[0]))
+            .find_map(|name| Self::open_named(name, weight).filter(|font| font.is_named(name)))
+            .or_else(|| Self::open_named(names[0], weight))
     }
 
     /// Whether GDI gave this font the face `name` asked for.
@@ -95,7 +97,7 @@ impl Font {
             .eq_ignore_ascii_case(name)
     }
 
-    fn open_named(name: &str) -> Option<Self> {
+    fn open_named(name: &str, weight: u32) -> Option<Self> {
         let face: Vec<u16> = name.encode_utf16().chain([0]).collect();
         // SAFETY: plain GDI calls; `face` is NUL-terminated and outlives the
         // call that reads it.
@@ -109,7 +111,7 @@ impl Font {
                 0,
                 0,
                 0,
-                FW_BOLD.cast_signed(),
+                weight.cast_signed(),
                 0,
                 0,
                 0,

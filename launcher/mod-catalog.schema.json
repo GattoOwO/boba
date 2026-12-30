@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Tequila mod catalog",
+  "description": "A list of mods that Tequila's Marketplace can read. See MOD-CATALOG.md.",
+  "type": "object",
+  "required": ["mods"],
+  "properties": {
+    "name": { "type": "string" },
+    "next": { "type": "string", "format": "uri-reference" },
+    "mods": { "type": "array", "items": { "$ref": "#/$defs/mod" } }
+  },
+  "$defs": {
+    "texts": { "type": "array", "items": { "type": "string" } },
+    "urls": { "type": "array", "items": { "type": "string", "format": "uri-reference" } },
+    "file": {
+      "type": "object",
+      "properties": {
+        "version": { "type": "string" },
+        "download_url": { "type": "string", "format": "uri-reference" },
+        "file_name": { "type": "string" },
+        "sha256": { "type": "string", "pattern": "^[0-9A-Fa-f]{64}$" },
+        "size": { "type": "integer", "minimum": 1 },
+        "updated_at": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}" }
+      }
+    },
+    "mod": {
+      "allOf": [{ "$ref": "#/$defs/file" }],
+      "type": "object",
+      "required": ["id", "title"],
+      "properties": {
+        "id": { "type": ["string", "integer"] },
+        "title": { "type": "string", "minLength": 1 },
+        "author": { "type": "string" },
+        "summary": { "type": "string" },
+        "description": { "type": "string" },
+        "categories": { "$ref": "#/$defs/texts" },
+        "tags": { "$ref": "#/$defs/texts" },
+        "requires": { "$ref": "#/$defs/texts" },
+        "thumbnails": { "$ref": "#/$defs/urls" },
+        "screenshots": { "$ref": "#/$defs/urls" },
+        "license": { "type": "string" },
+        "homepage": { "type": "string", "format": "uri-reference" },
+        "downloads": { "type": "integer", "minimum": 0 },
+        "rating": { "type": "number", "minimum": 0, "maximum": 10 },
+        "adult": { "type": "boolean" },
+        "versions": {
+          "type": "array",
+          "items": {
+            "allOf": [{ "$ref": "#/$defs/file" }],
+            "required": ["version"],
+            "properties": {
+              "variant": { "type": "string" },
+              "changelog": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -2,11 +2,10 @@
 .SYNOPSIS
 Downloads and verifies the Windows x64 runtimes from their publishers.
 .PARAMETER Destination
-Directory containing vodka.exe. Defaults to the parent of the scripts directory.
+Directory containing boba.exe. Defaults to the parent of the scripts directory.
 .PARAMETER Components
-Runtimes to install as an array or comma-separated list.
-Defaults to D3D12, DLSS, Streamline, MFG, FSR, XeSS, and SDL3.
-Use DLSSRR, DLSSLATEWARP, and DLSSINT8 to install the optional DLSS runtimes.
+Runtimes to install. Defaults to D3D12, DLSS, Streamline, MFG, FSR, and SDL3.
+Use DLSSRR, DLSSINT8, or VIrage to install the optional DLSS or benchmark runtimes.
 .EXAMPLE
 .\scripts\get-runtimes.ps1 -Components D3D12,DLSS,Streamline,MFG,SDL3
 .EXAMPLE
@@ -16,11 +15,8 @@ Use DLSSRR, DLSSLATEWARP, and DLSSINT8 to install the optional DLSS runtimes.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [string]$Destination,
-    [ArgumentCompleter({
-        param($command, $parameter, $word)
-        'D3D12', 'DLSS', 'DLSSRR', 'DLSSLATEWARP', 'DLSSINT8', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3' -like "$word*"
-    })]
+    [string]$Destination = (Join-Path $PSScriptRoot '..'),
+    [ValidateSet('D3D12', 'DLSS', 'DLSSRR', 'DLSSINT8', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3', 'VIrage')]
     [string[]]$Components = @('D3D12', 'DLSS', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3'),
     [switch]$Help
 )
@@ -72,15 +68,6 @@ $runtimes = @{
             (New-RuntimeFile 'nvngx_dlssd.dll' 'b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee')
         )
     }
-    DLSSLATEWARP = @{
-        Label = 'NVIDIA Reflex 2 Frame Warp 310.7'
-        Folder = 'dlss'
-        Signer = 'NVIDIA Corporation'
-        Base = 'https://github.com/skuza-oss/vodka-runtimes/releases/download/latewarp-310.7'
-        Files = @(
-            (New-RuntimeFile 'nvngx_latewarp.dll' '4cd075c1602458f731480db39c8c84965fb15c36e77c5ecc3304a6c199a893d2')
-        )
-    }
     DLSSINT8 = @{
         Label = 'DLSS INT8 Accelerator 0.4.3-bugfix2'
         Folder = 'dlss-int8'
@@ -90,6 +77,7 @@ $runtimes = @{
             (New-RuntimeFile 'dlssg_sm86.dll' '898190fe1521027cd6b3a2a881a2558a993be7dbf9c94ec90c6128e36f634a56' 'version.dll')
             (New-RuntimeFile 'dlssg_sm86/backend/sm86_backend.dll' '2e73ff16db16cf75bd9aecfdbe918520c112db4595572602bab0be311e472fdb')
             (New-RuntimeFile 'dlssg_sm86/kernels/fg_kernels.dll' '1b98a185873edefbfac0fbc2874b1da85289b84c963d340f87c7cc5e7eaff7b3')
+            (New-RuntimeFile 'dlssg_sm86/xefg/xefg_kernels.dll' '00bf4d9a07ba9e855c9af2cdf76037c55ed14ab42a19e7f78917413ca846e73f')
             (New-RuntimeFile 'dlssg_sm86/runtime/nvngx_dlssg.dll' 'cadee1aa6db3907babdc3285da2aebc4553d92b89c38ba3eae8abd8bba1bea72')
             (New-RuntimeFile 'dlssg_sm86/sr/nvngx_dlss.dll' '858ccff96360c3098db9264cd6f13d04a027e09b6ce7ad5bbc297570e824b4f2')
             (New-RuntimeFile 'dlssg_sm86/sr/sr_kernels.dll' 'da77fb2ee39137145545511b68a179c85942b32615ddc615dcc4807a9c48801c')
@@ -118,12 +106,12 @@ $runtimes = @{
         )
     }
     MFG = @{
-        Label = 'Universal MFG-Unlocker 1.7.3 (dashdogy/MFG-Unlocker)'
+        Label = 'Universal MFG-Unlocker 1.8.2 (dashdogy/MFG-Unlocker)'
         Folder = 'mfg'
-        Archive = 'https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip'
-        ArchiveSha256 = '004A22747FD00AA0EA906B5D9A6F2F7EF35578631B7F3849DA73CBA811CD1222'
+        Archive = 'https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.8.2/MFGUnlocker-v1.8.2.zip'
+        ArchiveSha256 = 'B8CD74E4AED75478E0A93E81E66C26FCB3E4EE22EA4533E3D95DF4B2F16C1A35'
         Files = @(
-            (New-RuntimeFile 'MFGUnlocker.dll' 'AE31D1D40AD47C017E7A61C94B40EE828475EBC544BF4A84711C70B7FA46DB7C')
+            (New-RuntimeFile 'MFGUnlocker.dll' 'B61D7F8441A369B2B2C795B73ED4A17D2CA379ED26AB48F45BD31C50A442089A')
         )
     }
     FSR = @{
@@ -151,6 +139,24 @@ $runtimes = @{
             (New-RuntimeFile 'LICENSE.txt' '784BE42C39A4A4D03CF85D88E15E59D75828FCA773CE45B8DBFFFBD7EAF208DF' 'LICENSE.txt')
         )
     }
+    VIrage = @{
+        Label = 'VIrage Benchmark 1.0.0 (headless, VIrage-bench, GPL-3.0-or-later)'
+        Folder = 'benchmark'
+        Archive = 'https://github.com/VIrage-bench/VIrage/releases/download/v1.0.0/virage-v1.0.0-headless-win-x64.zip'
+        ArchiveSha256 = '6349C732B1658376436B6B7AD213A1A1CD4DF438BFDD2C5229542698DCDF62A0'
+        Files = @(
+            (New-RuntimeFile 'VIrage.asi' 'ea953503209a1b5439a56950408894ff0be76fbc5c580fc081c5ad9d2f63a5de' 'virage-v1.0.0-headless-win-x64/mods/VIrage.asi')
+            (New-RuntimeFile 'VIrage.ini' '70b32205be7cd9f186604aef0ec5001a4932542075fac8032e579d120fa5bafd' 'virage-v1.0.0-headless-win-x64/mods/VIrage.ini')
+            (New-RuntimeFile 'routes/city_30s_smoke.flight' '0a3a569ce6c033fee7fdc938b4fc492ec44fbb6452ea429e578697fdc0446144' 'virage-v1.0.0-headless-win-x64/mods/routes/city_30s_smoke.flight')
+            (New-RuntimeFile 'routes/city_60s.flight' '56bf9d6b83588e68d36684f6568f7396e42b35069b304ebcf4ade03675946fbb' 'virage-v1.0.0-headless-win-x64/mods/routes/city_60s.flight')
+            (New-RuntimeFile 'routes/city_60s_camera.flight' '5708de4a93ee5f671b8f7c61f3dbd3542f98de482ddda776e504e13e9857ac81' 'virage-v1.0.0-headless-win-x64/mods/routes/city_60s_camera.flight')
+            (New-RuntimeFile 'routes/city_60s_reverse.flight' '57f74de33bc9e59b72c8c89f75bca0094092908f48b20b5dbb9cf4ff3c7bc825' 'virage-v1.0.0-headless-win-x64/mods/routes/city_60s_reverse.flight')
+            (New-RuntimeFile 'routes/city_brickell_50kmh_60s.flight' '1879932d86826eb29dafc4885ddccafe11d7f471555af034e8636dfa0c9c81f8' 'virage-v1.0.0-headless-win-x64/mods/routes/city_brickell_50kmh_60s.flight')
+            (New-RuntimeFile 'routes/night_fog_60s.flight' '2716f2516b1d4d58278b041aae47e6b449e1fe1ec5846752ddc6c4465f74c720' 'virage-v1.0.0-headless-win-x64/mods/routes/night_fog_60s.flight')
+            (New-RuntimeFile 'routes/static_gpu_30s.flight' '480e1ef9f956259be6baff56842b1c714cec2a702974262862554c2d85ae1298' 'virage-v1.0.0-headless-win-x64/mods/routes/static_gpu_30s.flight')
+            (New-RuntimeFile 'LICENSE' '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986' 'virage-v1.0.0-headless-win-x64/LICENSE')
+        )
+    }
     SDL3 = @{
         Label = 'SDL3 3.4.20'
         Archive = 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20-win32-x64.zip'
@@ -166,16 +172,7 @@ function Get-VerificationError {
     param([string]$Path, [string]$Sha256, [string]$Signer)
 
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return 'file is missing' }
-    # Windows PowerShell can lose Get-FileHash when PowerShell 7 modules take precedence.
-    $sha = [Security.Cryptography.SHA256]::Create()
-    $stream = $null
-    try {
-        $stream = [IO.File]::OpenRead($Path)
-        $actual = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
-    } finally {
-        if ($stream) { $stream.Dispose() }
-        $sha.Dispose()
-    }
+    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash
     if ($actual -ne $Sha256) { return "SHA-256 is $actual, expected $Sha256" }
     if ($Signer -and [IO.Path]::GetExtension($Path) -eq '.dll') {
         $signature = Get-AuthenticodeSignature -LiteralPath $Path
@@ -197,36 +194,14 @@ function Save-UpstreamFile {
     }
 }
 
-# Adapted from NotAkshaltz's #1439 for #1434. Native -File passes comma lists
-# as one string. Validate the entire selection before checking any files.
-$selected = @()
-if (-not $Components.Count) { throw 'Specify at least one component.' }
-foreach ($token in ($Components -split ',')) {
-    $name = $token.Trim()
-    if (-not $name) { throw 'Empty component name in -Components.' }
-    if (-not $runtimes.ContainsKey($name)) {
-        throw "Unknown component '$name'. Choose from: $(($runtimes.Keys | Sort-Object) -join ', ')."
-    }
-    if ($selected -notcontains $name) { $selected += $name }
-}
-
-if (-not $PSBoundParameters.ContainsKey('Destination')) {
-    $Destination = Join-Path $PSScriptRoot '..'
-} elseif ([string]::IsNullOrWhiteSpace($Destination)) {
-    throw 'Specify a non-empty destination or omit -Destination to use the package directory.'
-}
 $Destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
 # PATH can hold more than one curl.exe (Windows' own and Git's): take the first.
 $curl = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 $previousTls = [Net.ServicePointManager]::SecurityProtocol
 try {
     [Net.ServicePointManager]::SecurityProtocol = $previousTls -bor [Net.SecurityProtocolType]::Tls12
-    if ($PSVersionTable.PSEdition -eq 'Desktop') {
-        # Use this host's Authenticode cmdlet even when PSModulePath lists PowerShell 7 first.
-        Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1')
-    }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    foreach ($component in $selected) {
+    foreach ($component in ($Components | Select-Object -Unique)) {
         $runtime = $runtimes[$component]
         $folder = if ($runtime.Folder) { Join-Path $Destination $runtime.Folder } else { $Destination }
         $missing = @($runtime.Files | Where-Object {

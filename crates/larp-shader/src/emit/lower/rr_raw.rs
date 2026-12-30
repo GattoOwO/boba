@@ -1,4 +1,3 @@
-// Ported from larp-more-better v0.8.1 (GPL-3.0-or-later); the raw reflections are Beer by Foxhound's.
 use super::*;
 use crate::emit::by_hash::raw_sites::*;
 
@@ -81,7 +80,7 @@ impl Lower<'_> {
         };
         *offset = byte;
         let before = self.capture.replace(Vec::new());
-        let result = self.smem(&load, (b, i));
+        let result = self.smem_lowered(&load, (b, i));
         let taken = std::mem::replace(&mut self.capture, before).unwrap_or_default();
         result?;
         match taken[..] {
@@ -447,6 +446,23 @@ mod tests {
     }
 
     #[test]
+    fn non_beer_programs_lower_identically_with_rr_raw_on_or_off() {
+        use super::super::int_image_load_tests::{emit_image_load_cs, vop2};
+        // An integer add feeding the fixture's store: an ordinary program
+        // that runs through the hooked integer lowering.
+        let program = || emit_image_load_cs(&[vop2(0x25, 0, 6, 256 + 5)]);
+        let stock = program();
+        for hash in [0, 0x4031_c6c0_5fa7_ec48, 0x0123_4567_89ab_cdef] {
+            let _hash = crate::emit::by_hash::enter_hash(hash);
+            assert_eq!(program(), stock, "rr_raw off, {hash:016x}");
+            for keep in [0x444, 0x744, 0x440] {
+                let raw = with_rr_raw(RrRaw { keep }, program);
+                assert_eq!(raw, stock, "rr_raw on, {hash:016x} keep {keep:#x}");
+            }
+        }
+    }
+
+    #[test]
     fn rr_raw_restoring_only_the_named_sites_reproduces_stock() {
         let dir = std::env::var_os("LARP_CORPUS_DXBC_DIR")
             .map(std::path::PathBuf::from)
@@ -489,6 +505,7 @@ mod tests {
             ),
         ];
         crate::with_translation_setting(&TEST_HOST_WAVE32, Some(true), || {
+            {
                 for (h, offsets) in sites {
                     let bytes = std::fs::read(dir.join(format!("{h:016x}.dxbc"))).unwrap();
                     let stock = translate(&bytes).unwrap();
@@ -510,6 +527,7 @@ mod tests {
                         assert!(restored(shifted).is_err(), "missed material compare");
                     }
                 }
+            }
         });
     }
 }

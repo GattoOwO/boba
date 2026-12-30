@@ -1,5 +1,3 @@
-// Ported from larp-more-better v0.8.1 (GPL-3.0-or-later); the raw reflections are Beer by Foxhound's.
-#![allow(dead_code)] // Beer RR's hooked title route is not carried over; its state machine is shared.
 pub(crate) mod distance;
 pub(crate) mod energy;
 pub(crate) mod guides;
@@ -8,11 +6,7 @@ pub(crate) mod indirect;
 pub(crate) mod layers;
 pub mod state;
 
-pub use state::{
-    ArmReport, TitleMode, TitleSwitch, arm, armed, ask, configured, decline, frame_token, issue_token, on_stand_down, overdue, overdue_from_now,
-    requested, running, status, stood_down, wanted,
-};
-pub(crate) use state::ever_armed;
+pub use state::{ArmReport, TitleMode, arm, armed, ask_beer, frame_token, issue_token, requested, status, title_asked, wanted};
 
 use crate::descriptor::View;
 use crate::host::HostList;
@@ -37,8 +31,6 @@ const SCALES: Slot = (0, 176);
 const EXPOSURE: Slot = (0, 688);
 const DEPTH: Slot = (0, 752);
 const RAYS: Slot = (1, 136);
-/// The ray words where the cull program reads them and writes them back.
-const CULL_RAYS: Slot = (1, 72);
 const SAMPLES: Slot = (1, 48);
 const MATERIAL: Slot = (1, 96);
 const OUTPUTS: [Slot; 2] = [(1, 120), (1, 136)];
@@ -68,8 +60,6 @@ struct Traced {
 }
 
 struct BootView {
-    /// The frame that last used it.
-    used: u64,
     generation: u64,
     depth: ID3D12Resource,
     render: [u32; 2],
@@ -108,8 +98,12 @@ struct Seen {
 }
 
 impl Seen {
+    /// The previous frame can present between a prepass and its cull, which moves the sequence on by
+    /// one. The words still belong to this frame: every prepass replaces the pending ones.
     fn take_boot_prepass_rays(&mut self, frame: BootFrame) -> Option<(BootFrame, Arc<HostTexture>, [u32; 2])> {
-        if self.boot_prepass_rays.as_ref().is_some_and(|(pending, _, _)| *pending == frame) {
+        if self.boot_prepass_rays.as_ref().is_some_and(|(pending, _, _)| {
+            pending.generation == frame.generation && matches!(frame.sequence.checked_sub(pending.sequence), Some(0 | 1))
+        }) {
             self.boot_prepass_rays.take()
         } else {
             None
@@ -127,8 +121,6 @@ static SEEN: Mutex<Seen> = Mutex::new(Seen {
 });
 static PREPARED: AtomicBool = AtomicBool::new(false);
 static EVAL_RAW: AtomicBool = AtomicBool::new(false);
-/// What could not be made at this render size ([`made_once`]).
-static UNMADE: Mutex<Vec<(&'static str, [u32; 2], i32)>> = Mutex::new(Vec::new());
 static OTHER_VIEWS: AtomicU64 = AtomicU64::new(0);
 static BLOCKS: AtomicU64 = AtomicU64::new(0);
 
@@ -159,125 +151,11 @@ fn blocked_output(why: &'static str, (table, dword): Slot, detail: &'static str)
     }
 }
 
-/// How the title's program a pass of ours runs behind has the first subresource of a texture bound.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Binding {
-    /// It reads it.
-    Read,
-    /// It writes it.
-    Write,
-    /// Its bindings do not tell ([`binding_of`]): it was seen in an earlier program, the program does
-    /// not use the view, the view is of another part of the texture, or another view of the
-    /// program's uses it the other way.
-    None,
-}
-
-/// What a view says of the first subresource of its texture. `words`: the title's description,
-/// none for the view a null description makes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Part {
-    /// It is the one a shader sees at mip 0, slice 0 and plane 0.
-    First,
-    /// It is not in the view.
-    Other,
-    /// It may be.
-    Unknown,
-}
-
-fn part(unordered: bool, words: Option<&[u32; 10]>) -> Part {
-    let Some(words) = words else { return Part::First };
-    let of = |[mip, slice, plane]: [u32; 3], empty: bool| match (mip, slice, plane) {
-        _ if empty => Part::Unknown,
-        (0, 0, 0) => Part::First,
-        _ => Part::Other,
-    };
-    if unordered {
-        // SAFETY: the words are the title's description of such a view, which is no longer than they are.
-        let desc = unsafe { std::ptr::from_ref(words).cast::<D3D12_UNORDERED_ACCESS_VIEW_DESC>().read_unaligned() };
-        // SAFETY: the dimension tells which it is.
-        return match desc.ViewDimension {
-            D3D12_UAV_DIMENSION_TEXTURE2D => {
-                let t = unsafe { desc.Anonymous.Texture2D };
-                of([t.MipSlice, 0, t.PlaneSlice], false)
-            }
-            D3D12_UAV_DIMENSION_TEXTURE2DARRAY => {
-                let t = unsafe { desc.Anonymous.Texture2DArray };
-                of([t.MipSlice, t.FirstArraySlice, t.PlaneSlice], t.ArraySize == 0)
-            }
-            _ => Part::Unknown,
-        };
-    }
-    // SAFETY: as above.
-    let desc = unsafe { std::ptr::from_ref(words).cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>().read_unaligned() };
-    // SAFETY: as above.
-    match desc.ViewDimension {
-        D3D12_SRV_DIMENSION_TEXTURE2D => {
-            let t = unsafe { desc.Anonymous.Texture2D };
-            of([t.MostDetailedMip, 0, t.PlaneSlice], t.MipLevels == 0)
-        }
-        D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
-            let t = unsafe { desc.Anonymous.Texture2DArray };
-            of([t.MostDetailedMip, t.FirstArraySlice, t.PlaneSlice], t.MipLevels == 0 || t.ArraySize == 0)
-        }
-        _ => Part::Unknown,
-    }
-}
-
-thread_local! {
-    /// The views of the program at hand that are not of another part of their texture: the texture,
-    /// whether to write it, and what they are of. Empty outside [`behind_program`].
-    static USED: std::cell::RefCell<Vec<(usize, bool, Part)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Runs `run`, what a pass of ours does behind a title program that uses the views `views` and no
-/// other. What it had them for tells the layouts it left ([`binding_of`]).
-pub(crate) fn behind_program<T>(views: impl Iterator<Item = View>, run: impl FnOnce() -> T) -> T {
-    let used = views.filter_map(|view| {
-        let (resource, unordered, words) = match view {
-            View::Shader(resource, words) => (resource, false, words),
-            View::Unordered(resource, _, words) => (resource, true, words),
-            _ => return None,
-        };
-        let part = part(unordered, words.as_ref());
-        (resource != 0 && part != Part::Other).then_some((resource, unordered, part))
-    });
-    let mut before = USED.replace(used.collect());
-    let result = run();
-    USED.with_borrow_mut(|now| std::mem::swap(now, &mut before));
-    result
-}
-
-/// What the binding of a view of title texture `title` tells of its first subresource: only that
-/// the program at hand used it so, by a view of its own of that very part, and no view of its that
-/// may be of it the other way. A descriptor that merely lies in its tables tells nothing, and of
-/// two views that disagree it is not known which one it used.
-fn binding_of(title: This, unordered: bool, words: Option<&[u32; 10]>) -> Binding {
-    let title = title as usize;
-    let told = part(unordered, words) == Part::First && USED.with_borrow(|used| {
-        used.contains(&(title, unordered, Part::First))
-            && !used.iter().any(|&(resource, other, _)| resource == title && other != unordered)
-    });
-    match (told, unordered) {
-        (false, _) => Binding::None,
-        (true, true) => Binding::Write,
-        (true, false) => Binding::Read,
-    }
-}
-
-/// The texture `take` gives, if it is one no other texture shares memory with ([`state::reads`]).
-fn own_memory<T>(take: impl FnOnce() -> Option<T>) -> Option<T> {
-    let taken = take()?;
-    state::reads().then_some(taken)
-}
-
 #[derive(Clone)]
 struct Bound {
     copy: Arc<HostTexture>,
     words: Option<[u32; 10]>,
     title: This,
-    /// Through a view to write it, not one to read it.
-    unordered: bool,
-    binding: Binding,
 }
 
 impl Bound {
@@ -304,21 +182,33 @@ impl Bound {
         energy::PackedTarget { resource: self.resource(), format: self.format() }
     }
 
-    /// As what a pass of ours reads: mip 0, slice 0 and plane 0 of what the title's program had.
-    ///
-    /// `alias`: another texture has the memory in the title ([`crate::resource::alias_of`]). A
-    /// program that read this one then read the copy the layer made of that other one ahead of it,
-    /// and so does the pass: its own binding tells the copy's layout, and nothing tells the other's.
-    /// What a program wrote through such a view is not where the title looks for it.
-    fn into_input(self, alias: bool) -> Result<Self, &'static str> {
-        if part(self.unordered, self.words.as_ref()) != Part::First {
-            return Err("a raw reflection input is not mip zero, slice zero and plane zero of its texture");
-        }
-        if alias && self.unordered {
-            return Err("a raw reflection input was written through an alias");
+    fn into_input(
+        mut self,
+        host_copy: impl FnOnce(This) -> Option<Arc<HostTexture>>,
+    ) -> Result<Self, &'static str> {
+        require_own(&self.copy)?;
+        if let Some(producer) = crate::resource::alias_of(self.title) {
+            let copy = host_copy(producer).ok_or("raw reflection alias has no live source")?;
+            require_own(&copy)?;
+            use crate::resource::family;
+            let view = self.format().0 as u32;
+            let format = unsafe { copy.texture.GetDesc() }.Format.0 as u32;
+            // A typed producer needs an explicit cast list even for its own format family.
+            let typeless = family(format) == format && family(format + 1) == format;
+            if view != format && !copy.casts().contains(&view) && !(typeless && family(view) == format) {
+                return Err("raw reflection alias view format is incompatible with its producer");
+            }
+            self.copy = copy;
+            self.title = producer;
         }
         Ok(self)
     }
+}
+
+pub(super) const SHARED_BINDING: &str = "a raw reflection binding lies in shared pool memory";
+
+pub(super) fn require_own(copy: &HostTexture) -> Result<(), &'static str> {
+    if copy.pooled() { Err(SHARED_BINDING) } else { Ok(()) }
 }
 
 fn bound(lookup: Lookup<'_>, slot: Slot) -> Option<Bound> {
@@ -326,40 +216,17 @@ fn bound(lookup: Lookup<'_>, slot: Slot) -> Option<Bound> {
 }
 
 fn texture(view: View) -> Option<Bound> {
-    let (resource, words, unordered) = match view {
-        View::Shader(resource, words) => (resource, words, false),
-        View::Unordered(resource, _, words) => (resource, words, true),
+    let (resource, words) = match view {
+        View::Shader(resource, words) => (resource, words),
+        View::Unordered(resource, _, words) => (resource, words),
         _ => return None,
     };
     let title = resource as This;
-    let copy = own_memory(|| crate::resource::host_copy(title))?;
-    note_shared(&copy);
-    let binding = binding_of(title, unordered, words.as_ref());
-    Some(Bound { copy, words, title, unordered, binding })
-}
-
-/// Says once per format and size that a texture the raw chain uses is one of the alias pool's
-/// tiled members: unless `LARP_ALIAS_OWN` has its format, others may write over its memory.
-fn note_shared(copy: &HostTexture) {
-    use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
-    static SAID: std::sync::Mutex<Vec<(i32, u64, u32)>> = std::sync::Mutex::new(Vec::new());
-    // SAFETY: a live texture; its description never changes.
-    let desc = unsafe { copy.texture.GetDesc() };
-    if desc.Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE {
-        return;
-    }
-    let key = (desc.Format.0, desc.Width, desc.Height);
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if !said.contains(&key) {
-        said.push(key);
-        tracing::info!(format = key.0, width = key.1, height = key.2, "LARP_RR_RAW_POOLED");
-    }
+    Some(Bound { copy: crate::resource::host_copy(title)?, words, title })
 }
 
 fn input(lookup: Lookup<'_>, slot: Slot, missing: &'static str) -> Result<Bound, &'static str> {
-    let bound = bound(lookup, slot).ok_or(missing)?;
-    let alias = crate::resource::alias_of(bound.title).is_some();
-    bound.into_input(alias)
+    bound(lookup, slot).ok_or(missing)?.into_input(crate::resource::host_copy)
 }
 
 fn output(list: &HostList, lookup: Lookup<'_>, slot: Slot, transition: bool) -> Result<(Bound, u32), &'static str> {
@@ -372,6 +239,7 @@ fn opaque_output(list: &HostList, lookup: Lookup<'_>, index: usize) -> Result<Bo
     let slot = OUTPUTS[index];
     let why = OUTPUT_REFUSALS[index];
     output(list, lookup, slot, false).map(|(target, _)| target).map_err(|detail| {
+        if detail == SHARED_BINDING { return detail; }
         blocked_output(why, slot, detail);
         why
     })
@@ -392,6 +260,7 @@ fn output_view(
         _ => return Err("descriptor is not a texture UAV"),
     }
     let target = resolve(view).ok_or("UAV has no host texture")?;
+    require_own(&target.copy)?;
     if crate::resource::alias_of(target.title).is_some() {
         return Err("UAV resolves to a separate alias copy");
     }
@@ -406,15 +275,22 @@ fn output_view(
         return Err("host texture lacks ALLOW_UNORDERED_ACCESS");
     }
     if let Some(words) = target.words.as_ref() {
-        // The dimension is the second word of the description.
-        if words[1] != D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32 {
+        let view = unsafe { std::ptr::from_ref(words).cast::<D3D12_UNORDERED_ACCESS_VIEW_DESC>().read_unaligned() };
+        if view.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D {
             return Err("UAV dimension is not Texture2D");
         }
-        if part(true, Some(words)) != Part::First {
+        let part = unsafe { view.Anonymous.Texture2D };
+        if part.MipSlice != 0 || part.PlaneSlice != 0 {
             return Err("UAV does not select mip and plane zero");
         }
     }
-    let layout = list.layout_behind(&target.copy, target.binding).ok_or("UAV layout is untracked")?;
+    let layout = if transition {
+        surfaces::ordered_layout0(list, &target.copy)
+            .or_else(|| list.guide_layout_of_now(&target.copy, 0))
+            .ok_or("UAV layout is untracked")?
+    } else {
+        list.guide_layout_of_now(&target.copy, 0).ok_or("UAV layout is untracked")?
+    };
     if layout == crate::barriers::LAYOUT_UNDEFINED {
         return Err("UAV layout is UNDEFINED");
     }
@@ -484,8 +360,9 @@ pub(crate) fn resolve_gpu_constant_slice<const N: usize>(
     let end = address.checked_add(len)?;
     let taken = crate::regions::touches_taken(usize::try_from(address).ok()?, N);
     let shadow = match view {
-        View::Constant(..) => crate::shadow::find(address, len),
-        _ => crate::descriptor::host::try_buffer_copy(&view).ok().flatten()
+        View::Constant(..) if taken => crate::shadow::find_ahead(address, len),
+        View::Constant(..) => crate::shadow::peek_existing(address, len),
+        _ => crate::descriptor::host::buffer_copy(&view)
             .filter(|(_, base, bytes)| *base == address && *bytes >= len)
             .map(|(copy, _, _)| copy.shared()),
     };
@@ -527,35 +404,14 @@ fn snapshot_water_bias(list: &HostList, source: energy::BufferSlice<'_>) -> Opti
         D3D12_RESOURCE_STATE_COMMON,
     ).ok()?;
     crate::barriers::flush(list);
-    // The title's buffer may be one no shader writes: only COMMON access is legal for every kind.
-    use crate::barriers::{ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, Buffer, SYNC_ALL, SYNC_COPY};
-    let read = Buffer::whole([SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_SOURCE], source.resource);
-    crate::barriers::record_buffers(list, &[read]);
+    crate::barriers::card_copy_before(list, Some(source.resource), &buffer, false);
     // SAFETY: the validated source range and the dedicated destination are kept by the list.
     unsafe { list.list.CopyBufferRegion(&buffer, 0, source.resource, source.offset, size) };
-    let back = Buffer::whole([SYNC_COPY, SYNC_ALL], [ACCESS_COPY_SOURCE, ACCESS_COMMON], source.resource);
-    let made = Buffer::whole([SYNC_COPY, SYNC_ALL], [ACCESS_COPY_DEST, ACCESS_COMMON], &buffer);
-    crate::barriers::record_buffers(list, &[back, made]);
+    crate::barriers::card_copy_after(list, Some(source.resource), &buffer);
     list.mark_work();
     list.keep(source.resource);
     list.keep(&buffer);
     Some(buffer)
-}
-
-/// Makes a texture of the raw reflections' own. One that could not be made is not tried again
-/// before they start over ([`clear`]): a card short of memory is not asked at every frame.
-pub(crate) fn made_once<T>(
-    what: &'static str,
-    size: [u32; 2],
-    format: DXGI_FORMAT,
-    make: impl FnOnce() -> Result<T, &'static str>,
-) -> Result<T, &'static str> {
-    let unmade = || UNMADE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let key = (what, size, format.0);
-    if unmade().contains(&key) {
-        return Err("a raw reflection texture could not be made at this render size");
-    }
-    make().inspect_err(|_| unmade().push(key))
 }
 
 fn stable_texture(extent: [u32; 2], format: DXGI_FORMAT) -> Result<ID3D12Resource, &'static str> {
@@ -572,7 +428,7 @@ fn stable_texture(extent: [u32; 2], format: DXGI_FORMAT) -> Result<ID3D12Resourc
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         ..Default::default()
     };
-    let mut resource: Option<ID3D12Resource> = None;
+    let mut resource = None;
     // SAFETY: the descriptor describes a single-sampled texture with a typed format.
     unsafe {
         host.device.CreateCommittedResource(
@@ -580,28 +436,22 @@ fn stable_texture(extent: [u32; 2], format: DXGI_FORMAT) -> Result<ID3D12Resourc
         )
     }
     .map_err(|_| "creating a raw reflection texture failed")?;
-    let resource = resource.ok_or("creating a raw reflection texture returned no resource")?;
-    crate::hostmem::committed(crate::hostmem::Pool::RayReconstruction, &heap, &resource);
-    Ok(resource)
+    resource.ok_or("creating a raw reflection texture returned no resource")
 }
 
 /// Leaves the reserved texture in its read state between submitted lists.
 fn copy_to_stable(
     list: &HostList,
-    (copy, binding): (&Arc<HostTexture>, Binding),
+    copy: &Arc<HostTexture>,
     target: &ID3D12Resource,
     extent: [u32; 2],
     format: DXGI_FORMAT,
 ) -> Result<(), &'static str> {
     hit::list2(&list.list)?;
-    // SAFETY: an open list.
-    if unsafe { list.list.GetType() } != D3D12_COMMAND_LIST_TYPE_DIRECT {
-        return Err("raw reflection rays were made on a compute list");
-    }
     let resource = &copy.texture;
     energy::check_texture(resource, extent, format)?;
     crate::barriers::flush(list);
-    let layout = list.layout_behind(copy, binding)
+    let layout = list.guide_layout_of_now(copy, 0)
         .filter(|layout| *layout != crate::barriers::LAYOUT_UNDEFINED)
         .ok_or("raw reflection copy source layout is unknown")?;
     let bracket = (!crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE))
@@ -643,7 +493,7 @@ fn boot_rays(frame: BootFrame, extent: [u32; 2]) -> Result<ID3D12Resource, &'sta
     {
         return Ok(rays.clone());
     }
-    let rays = made_once("rays", extent, DXGI_FORMAT_R32_UINT, || stable_texture(extent, DXGI_FORMAT_R32_UINT))?;
+    let rays = stable_texture(extent, DXGI_FORMAT_R32_UINT)?;
     seen.boot_rays = Some((frame.generation, extent, rays.clone()));
     Ok(rays)
 }
@@ -665,11 +515,14 @@ fn frame_value(lookup: Lookup<'_>) -> Option<u32> {
 }
 
 fn live_render() -> Result<[u32; 2], &'static str> {
-    crate::dlss::raw_render().ok_or("no live render size")
+    if state::boot_mode() {
+        return crate::dlss::raw_render().ok_or("no live render size");
+    }
+    crate::dlss::live_sizes().map(|(render, _)| render).ok_or("no live render size")
 }
 
 fn trace_grid(render: [u32; 2]) -> [u32; 2] {
-    if armed() { render } else { render.map(|n| n.div_ceil(2)) }
+    if crate::rrhit::full_res_reflections() { render } else { render.map(|n| n.div_ceil(2)) }
 }
 
 fn asked() -> bool {
@@ -732,17 +585,13 @@ pub(crate) fn dispatched(list: &HostList, program: u64, lookup: Lookup<'_>, boot
     let Some(role) = state::role_of(program) else {
         return false;
     };
-    if boot.is_some() && !state::reads() {
-        return false;
-    }
     if surfaces::captures(program)
         && let Some(key) = surface_capture_frame(boot, lookup)
     {
         if indirect::condition().is_some() {
+            // A zero-count indirect dispatch does not produce readable guides.
             surfaces::note_predicated_capture();
-        }
-        // Behind a count of zero the snapshots are left empty; the hooked route has none.
-        if indirect::condition().is_none() || boot.is_some() {
+        } else {
             surfaces::note(list, key, program, lookup, || {
                 let (slot, dwords) = surfaces::FRAME;
                 match resolve_gpu_constant_slice::<{ surfaces::BIAS_BYTES }>(list, lookup(slot, dwords))? {
@@ -798,7 +647,7 @@ fn boot_dispatched(list: &HostList, frame: BootFrame, role: Role, lookup: Lookup
         Role::Prepass => {
             if let Err(why) = live_render().and_then(|render| remember_boot_prepass(frame, render, lookup)) {
                 blocked(why);
-                state::boot_refused(list, frame, why);
+                state::boot_refused(frame, why);
             }
             return false;
         }
@@ -806,18 +655,14 @@ fn boot_dispatched(list: &HostList, frame: BootFrame, role: Role, lookup: Lookup
             let pending = seen().take_boot_prepass_rays(frame);
             if let Some((_, rays, grid)) = pending {
                 let save = || {
-                    let bound = input(lookup, CULL_RAYS, "the culled ray words are not bound")?;
-                    if !Arc::ptr_eq(&bound.copy, &rays) {
-                        return Err("the culled ray words are not the ones of the prepass");
-                    }
                     let target = boot_rays(frame, grid)?;
-                    copy_to_stable(list, (&rays, bound.binding), &target, grid, DXGI_FORMAT_R32_UINT)
+                    copy_to_stable(list, &rays, &target, grid, DXGI_FORMAT_R32_UINT)
                 };
                 match save() {
                     Ok(()) => state::boot_producer(list, frame, Producer::Rays),
                     Err(why) => {
                         blocked(why);
-                        state::boot_refused(list, frame, why);
+                        state::boot_refused(frame, why);
                     }
                 }
             }
@@ -829,11 +674,7 @@ fn boot_dispatched(list: &HostList, frame: BootFrame, role: Role, lookup: Lookup
             boot_layer(list, frame, layer, layer_bindings(list, lookup))
         }
         Role::ComputeTrace => {
-            // Behind a dispatch the card may have found empty, its targets may still hold an older
-            // frame's. The stamp is written immediately, which no predicate holds back.
-            if indirect::condition().is_none() {
-                boot_trace(list, frame, lookup, COMPUTE_TRACE, None);
-            }
+            boot_trace(list, frame, lookup, COMPUTE_TRACE, None);
             return false;
         }
         Role::Sibling | Role::ComputeForm => return false,
@@ -846,6 +687,9 @@ fn boot_dispatched(list: &HostList, frame: BootFrame, role: Role, lookup: Lookup
     if let Err(why) = recorded {
         if !OUTPUT_REFUSALS.contains(&why) {
             blocked(why);
+        }
+        if role != Role::Resolve && why == SHARED_BINDING {
+            state::boot_refused(frame, why);
         }
         return false;
     }
@@ -866,8 +710,7 @@ fn rays_seen(lookup: Lookup<'_>) {
         return;
     }
     if let Some(rays) = bound(lookup, RAYS) {
-        let alias = crate::resource::alias_of(rays.title).is_some();
-        let rays = rays.into_input(alias).map(|binding| binding.copy);
+        let rays = rays.into_input(crate::resource::host_copy).map(|binding| binding.copy);
         seen().rays.put(token, rays);
     }
 }
@@ -911,6 +754,7 @@ fn boot_opaque_rays(
     hit::list2(&list.list)?;
     let pending = seen().take_boot_prepass_rays(frame);
     if let Some((_, rays, _)) = pending {
+        require_own(&rays)?;
         state::boot_producer(list, frame, Producer::Rays);
         Ok((rays.texture.clone(), Some(rays)))
     } else {
@@ -932,25 +776,19 @@ impl Drop for Readable<'_> {
 /// Brackets reads of already validated own-memory inputs.
 fn readable<'a, 'tex>(
     list: &'a HostList,
-    reads: impl IntoIterator<Item = (&'tex Arc<HostTexture>, Binding)>,
+    reads: impl IntoIterator<Item = &'tex Arc<HostTexture>>,
 ) -> Result<Readable<'a>, &'static str> {
     crate::barriers::flush(list);
-    // One texture may be read through several bindings. Each that tells a layout has to tell the same.
-    let mut all: Vec<(&Arc<HostTexture>, Option<Binding>)> = Vec::new();
-    for (copy, binding) in reads {
-        let told = Some(binding).filter(|&binding| binding != Binding::None);
-        match all.iter_mut().find(|(other, _)| Arc::ptr_eq(other, copy)) {
-            None => all.push((copy, Some(binding))),
-            Some((_, first)) if told.is_none() || *first == told => {}
-            Some((_, first)) if *first == Some(Binding::None) => *first = told,
-            // Neither is believed.
-            Some((_, first)) => *first = None,
-        }
-    }
+    let mut done: Vec<*const HostTexture> = Vec::new();
     let (mut to, mut back) = (Vec::new(), Vec::new());
-    for (copy, binding) in all {
-        match list.layout_behind(copy, binding.unwrap_or(Binding::None)) {
-            None | Some(crate::barriers::LAYOUT_UNDEFINED) => return Err("a raw reflection input has no defined layout"),
+    for copy in reads {
+        if done.contains(&Arc::as_ptr(copy)) {
+            continue;
+        }
+        done.push(Arc::as_ptr(copy));
+        match list.guide_layout_of_now(copy, 0) {
+            None => {}
+            Some(crate::barriers::LAYOUT_UNDEFINED) => return Err("a raw reflection input has no defined layout"),
             Some(layout) if crate::barriers::holds(layout, crate::barriers::ACCESS_SHADER_RESOURCE) => {}
             Some(layout) => {
                 let [enter, leave] =
@@ -968,10 +806,8 @@ fn readable<'a, 'tex>(
 }
 
 fn record_energy(list: &HostList, token: Token, opaque: &Opaque, boot: Option<BootFrame>) -> Result<(), &'static str> {
-    let reads = [&opaque.samples, &opaque.material, &opaque.exposure].map(|read| (&read.copy, read.binding));
-    // The rays were bound to an earlier program: only this list's own barrier tells their layout.
-    let rays = opaque.title_rays.iter().map(|rays| (rays, Binding::None));
-    let _readable = readable(list, reads.into_iter().chain(rays))?;
+    let reads = [&opaque.samples.copy, &opaque.material.copy, &opaque.exposure.copy];
+    let _readable = readable(list, reads.into_iter().chain(&opaque.title_rays))?;
     let fault = state::fault();
     let ray_grid = trace_grid(opaque.extent);
     let readback = energy::record(
@@ -1018,7 +854,7 @@ fn boot_opaque(
 ) -> Result<(), &'static str> {
     let result = bindings().and_then(|opaque| record_energy(list, frame.token, &opaque, Some(frame)));
     if let Err(why) = result {
-        state::boot_refused(list, frame, why);
+        state::boot_refused(frame, why);
     }
     result
 }
@@ -1066,6 +902,7 @@ fn layer_outputs(
     results: [Result<(Bound, u32), &'static str>; 2],
 ) -> Result<[(Bound, u32); 2], &'static str> {
     match results {
+        [Err(SHARED_BINDING), _] | [_, Err(SHARED_BINDING)] => Err(SHARED_BINDING),
         [Ok(first), Ok(second)] => Ok([first, second]),
         [Ok(only), Err(_)] | [Err(_), Ok(only)] => Ok([only.clone(), only]),
         [Err(first), Err(second)] => {
@@ -1116,7 +953,7 @@ fn record_layer(list: &HostList, layer: layers::Layer, token: Token, layered: &L
         token.knobs.keep,
         tint(state::fault()),
     )?;
-    let _readable = readable(list, [&layered.samples, &layered.owners].map(|read| (&read.copy, read.binding)))?;
+    let _readable = readable(list, [&layered.samples.copy, &layered.owners.copy])?;
     let (to, back): (Vec<_>, Vec<_>) = layered.outputs.iter().enumerate().filter_map(|(i, (target, layout))| {
         let same = i == 1 && first.resource() == second.resource();
         (!same && !crate::barriers::holds(*layout, crate::barriers::ACCESS_UNORDERED_ACCESS))
@@ -1178,49 +1015,22 @@ fn with_boot_view<T>(
     }) {
         Some(index) => index,
         None => {
-            // The title moves its depth to another texture now and then: the views of those it
-            // left go. Lists under way keep what they use.
-            seen.boot_views.retain(|view| in_use(view.used, frame.sequence));
             if seen.boot_views.len() >= 4 {
                 return Err("too many raw reflection depth routes");
             }
             let host = crate::host::host().ok_or("no host device for raw reflection trace")?;
-            let view = made_once("trace", grid, DXGI_FORMAT_R16G16_FLOAT, || Ok(BootView {
-                used: frame.sequence,
+            seen.boot_views.push(BootView {
                 generation: frame.generation, depth: depth.clone(), render, grid,
                 distance: stable_texture(grid, DXGI_FORMAT_R16G16_FLOAT)?,
                 owners: stable_texture(grid, DXGI_FORMAT_R32_UINT)?,
                 stamp: hit::boot_stamp(&host.device)?,
                 clock: hit::clock()?,
                 captures: Vec::new(),
-            }))?;
-            seen.boot_views.push(view);
+            });
             seen.boot_views.len() - 1
         }
     };
-    let view = &mut seen.boot_views[index];
-    view.used = view.used.max(frame.sequence);
-    Ok(f(view))
-}
-
-/// Whether what frame `used` used last may still be read for frame `now`.
-fn in_use(used: u64, now: u64) -> bool {
-    used.saturating_add(8) >= now
-}
-
-/// Lets the textures of depths the title left go: all but those a frame under way may still read,
-/// and one, the last used, for when the title comes back from a menu.
-fn retire_views(seen: &mut Seen, now: u64) {
-    retire(&mut seen.boot_views, |view| view.used, now);
-}
-
-fn retire<T>(views: &mut Vec<T>, used: impl Fn(&T) -> u64, now: u64) {
-    let last = views.iter().enumerate().max_by_key(|(at, view)| (used(view), *at)).map(|(at, _)| at);
-    let mut at = 0;
-    views.retain(|view| {
-        at += 1;
-        Some(at - 1) == last || in_use(used(view), now)
-    });
+    Ok(f(&mut seen.boot_views[index]))
 }
 
 fn matches_viewport(render: [u32; 2], viewport: [f32; 4]) -> bool {
@@ -1236,9 +1046,6 @@ fn boot_trace(
     slots: [Slot; 3],
     viewport: Option<[f32; 4]>,
 ) {
-    if !state::reads() {
-        return;
-    }
     let capture = || {
         let render = live_render()?;
         if viewport.is_some_and(|viewport| !matches_viewport(render, viewport)) {
@@ -1246,6 +1053,7 @@ fn boot_trace(
         }
         let grid = trace_grid(render);
         let depth = bound(lookup, DEPTH).ok_or("the trace depth is not bound")?;
+        require_own(&depth.copy)?;
         distance::depth_view(depth.resource(), render)?;
         let distance = input(lookup, slots[0], "the trace distance is not bound")?;
         let owners = input(lookup, slots[1], "the trace owners are not bound")?;
@@ -1266,8 +1074,8 @@ fn boot_trace(
         // The GPU may execute this producer before an evaluate that recorded first.
         let view = hit::View { frame: frame.sequence, depth_serial: depth.resource().as_raw() as u64, render };
         let written = (|| {
-            copy_to_stable(list, (&distance.copy, distance.binding), &hit, grid, DXGI_FORMAT_R16G16_FLOAT)?;
-            copy_to_stable(list, (&owners.copy, owners.binding), &words, grid, DXGI_FORMAT_R32_UINT)?;
+            copy_to_stable(list, &distance.copy, &hit, grid, DXGI_FORMAT_R16G16_FLOAT)?;
+            copy_to_stable(list, &owners.copy, &words, grid, DXGI_FORMAT_R32_UINT)?;
             hit::mark_boot(list, &stamp, &clock, camera, view, state::fault() == Some(Fault::Stamp))?;
             list.hold(Box::new(depth.copy.clone()));
             Ok::<(), &'static str>(())
@@ -1287,6 +1095,9 @@ fn boot_trace(
     if let Err(why) = capture() {
         // A secondary draw with a missing descriptor cannot revoke a valid primary capture.
         blocked(why);
+        if why == SHARED_BINDING {
+            state::boot_refused(frame, why);
+        }
     }
 }
 
@@ -1297,14 +1108,10 @@ pub(crate) fn boot_trace_camera(
     jitter: [f32; 2],
 ) -> Option<hit::Camera> {
     let seen = seen();
-    let view = seen.boot_views.iter()
-        .find(|view| view.generation == frame.generation && view.depth == *depth && view.render == render)?;
-    // A trace translated before the present of the frame ahead of it goes by that one's number; the
-    // jitter tells whose it is.
-    [frame.sequence, frame.sequence.saturating_sub(1)].into_iter().find_map(|sequence| {
-        let camera = view.captures.iter().find(|capture| capture.frame.sequence == sequence)?.camera?;
-        hit::jitter_matches(camera.jitter_pixels(render), jitter).then_some(camera)
-    })
+    let camera = seen.boot_views.iter()
+        .find(|view| view.generation == frame.generation && view.depth == *depth && view.render == render)?
+        .captures.iter().find(|capture| capture.frame == frame)?.camera?;
+    hit::jitter_matches(camera.jitter_pixels(render), jitter).then_some(camera)
 }
 
 pub(crate) fn boot_hit_trace(
@@ -1349,6 +1156,9 @@ fn traced(
     let owners = bound(lookup, slots[1]).ok_or("the trace owners are not bound")?;
     let camera = constants::<480>(lookup(slots[2].0, slots[2].1)).ok_or("the trace view constants are unreadable")?;
     let depth = bound(lookup, DEPTH).ok_or("the trace depth is not bound")?;
+    for binding in [&distance, &owners, &depth] {
+        require_own(&binding.copy)?;
+    }
     let frame = state::frame_of(token);
     let depth_serial = depth.resource().as_raw() as u64;
     let view = match viewport {
@@ -1413,6 +1223,9 @@ fn prepare() {
         return;
     }
     PREPARED.store(true, Relaxed);
+    if !crate::rt::own_compaction() {
+        state::note_own_compaction_off();
+    }
     let made = |pass: HostPass, result: Result<(), &'static str>| {
         if let Err(why) = result {
             tracing::warn!("LARP_RR_RAW_HOST_PASS pass={} refused=\"{why}\"", pass.name());
@@ -1423,13 +1236,28 @@ fn prepare() {
     made(HostPass::Water, layers::prepare());
     made(HostPass::Alpha, layers::prepare());
     made(HostPass::Distance, distance::prepare().and_then(|()| hit::prepare()));
-    if let Err(why) = indirect::warm() {
-        tracing::warn!("LARP_RR_RAW_INDIRECT refused=\"{why}\"");
-    }
     if state::words_asked()
         && let Err(why) = energy::prepare_counts()
     {
         tracing::warn!("LARP_RR_RAW_WORDS refused=\"{why}\"");
+    }
+    guides_ahead();
+}
+
+/// Makes the programs that put water and glass into the guides, on a thread of its own. They are first used when either comes into view, in the
+/// middle of recording a frame: compiled only then, that frame waits for them. If one is wanted while it is being made, only the rest is waited for.
+fn guides_ahead() {
+    let begun = crate::pipeline::worker_builder().name("larp-rr-guides".into()).spawn(|| {
+        let begun = std::time::Instant::now();
+        for (what, made) in [("water", guides::water::prepare as fn() -> _), ("glass", guides::glass::prepare)] {
+            if let Err(why) = made() {
+                tracing::warn!("LARP_RR_RAW_GUIDES {what} refused=\"{why}\"");
+            }
+        }
+        tracing::debug!(ms = begun.elapsed().as_millis() as u64, "Beer RR: the programs for water and glass are made");
+    });
+    if let Err(e) = begun {
+        tracing::warn!("Beer RR: no thread to make the programs for water and glass on: {e}");
     }
 }
 
@@ -1485,9 +1313,7 @@ fn present_armed(list: &HostList) {
     prepare();
     poll_stamps();
     poll_words();
-    state::judge();
     let present = crate::queue::presented();
-    retire_views(&mut seen(), present);
     if present.is_multiple_of(120) {
         let counts = surfaces::counts();
         tracing::info!(
@@ -1522,21 +1348,6 @@ fn present_with(armed: bool, run: impl FnOnce()) {
 /// The present-time work of an armed boot: host passes are prepared once, late reports are read and the clock of the next frame is written.
 pub(crate) fn present(list: &HostList) {
     present_with(armed(), || present_armed(list));
-    if state::finish() && !crate::rr::asked() {
-        // Kept on for the raw reflections alone.
-        crate::rr::release_guides();
-    }
-}
-
-/// The title begins its frame reset: where raw reflections are to end, they end here, ahead of
-/// all it makes again. True if they did.
-pub(crate) fn frame_reset() -> bool {
-    let ended = state::frame_reset();
-    if ended {
-        drop_held();
-        crate::rr::release_guides();
-    }
-    ended
 }
 
 /// The token an upscaler evaluate runs under: the one the opaque resolve of this frame ran under.
@@ -1584,15 +1395,12 @@ fn hit_chain(
         })
         .map(|traced| (traced.distance.clone(), traced.owners.clone()))
         .ok_or("the trace of this frame is no longer held")?;
-    let _readable = readable(list, [&copies.0, &copies.1].map(|copy| (copy, Binding::None)))?;
-    let key = Some(surfaces::FrameKey::Legacy(frame));
-    record_surface_chain(list, &trace, depth, diffuse_albedo, targets, jitter, token, u64::from(token.serial), key)
+    let _readable = readable(list, [&copies.0, &copies.1])?;
+    record_surface_chain(list, &trace, depth, diffuse_albedo, targets, jitter, token, Some(surfaces::FrameKey::Legacy(frame)))
 }
 
 /// Records the optional layers with the matched trace's frame key and keeps their
-/// title-resource transitions active until all guide passes have been recorded. `serial`: what the
-/// card reports on these distances by ([`state::stamped`]).
-#[allow(clippy::too_many_arguments)]
+/// title-resource transitions active until all guide passes have been recorded.
 pub(crate) fn record_surface_chain(
     list: &HostList,
     trace: &hit::Matched,
@@ -1601,18 +1409,16 @@ pub(crate) fn record_surface_chain(
     targets: guides::Targets<'_>,
     jitter: [f32; 2],
     token: Token,
-    serial: u64,
     key: Option<surfaces::FrameKey>,
 ) -> Result<(), &'static str> {
     let render = trace.view.render;
     let surface_guides = token.raw && token.knobs.guides;
-    let held = key.filter(|_| surface_guides)
-        .map(|key| surfaces::take_for_eval(key, &surfaces::Place::of(list))).unwrap_or_default();
+    let held = key.filter(|_| surface_guides).map(surfaces::take_for_eval).unwrap_or_default();
     let policy = if surface_guides { surfaces::GuidePolicy::Surfaces } else { surfaces::GuidePolicy::Off };
     let mut layers = held.layers(list, surfaces::Scene { depth, render, grid: trace.grid, diffuse_albedo, policy });
     let inputs = ChainInputs { water: layers.water.take(), glass: layers.glass.take(), motion: None };
     let (water, glass) = (inputs.water.is_some(), inputs.glass.is_some());
-    let result = record_chain(list, trace, depth, targets, render, jitter, serial, inputs);
+    let result = record_chain(list, trace, depth, targets, render, jitter, token.serial, inputs);
     drop(layers);
     result.map(|_| surfaces::note_recorded(water, glass))
 }
@@ -1631,7 +1437,7 @@ fn record_chain<'a>(
     targets: guides::Targets<'a>,
     render: [u32; 2],
     jitter: [f32; 2],
-    serial: u64,
+    serial: u16,
     inputs: ChainInputs<'a>,
 ) -> Result<guides::ChainOutput<'a>, &'static str> {
     guides::record_chain(list, guides::Chain {
@@ -1662,19 +1468,14 @@ pub(crate) fn guide_hit(
     written.is_ok()
 }
 
-/// Drops what the chain holds of the title's resources, on the teardown of ray reconstruction and
-/// before the title's targets are made again at another size.
+/// Drops what the chain holds of the title's resources, on the teardown of ray reconstruction.
 pub(crate) fn clear() {
+    surfaces::clear();
     if !armed() {
         return;
     }
     poll_stamps();
     state::reset_boot_generation();
-    drop_held();
-}
-
-fn drop_held() {
-    surfaces::clear();
     hit::clear();
     guides::clear();
     let mut seen = seen();
@@ -1684,9 +1485,6 @@ fn drop_held() {
     seen.boot_views.clear();
     seen.traces.clear();
     seen.readbacks.clear();
-    drop(seen);
-    crate::rr::release_raw_picture();
-    UNMADE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
     EVAL_RAW.store(false, Relaxed);
 }
 
@@ -1695,65 +1493,217 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rrraw_resolve_output_takes_what_the_program_writes_and_refuses_views_and_counters() {
+    fn rrraw_resolve_output_accepts_uav_layouts_and_refuses_srv_layouts_and_counters() {
         let host = crate::host::host().unwrap();
         let list = host.new_list().unwrap();
         let mut fixture = energy::tests::Fixture::on_device(host.device.clone());
         let texture = fixture.texture([4, 4], DXGI_FORMAT_R32_UINT, 4, &[0; 64], energy::GUIDES_READ, true);
         let read_only = stable_texture([4, 4], DXGI_FORMAT_R32_UINT).unwrap();
-        let bind = |texture: &ID3D12Resource, binding| Bound {
-            // What the texture was left in last, by whichever list, is no answer.
-            copy: Arc::new(HostTexture::new_for_test(texture.clone(), crate::barriers::LAYOUT_COMMON)),
-            words: None, title: std::ptr::null(), unordered: binding == Binding::Write, binding,
-        };
-        let written = |_| Some(bind(&texture, Binding::Write));
-        for transition in [false, true] {
-            assert_eq!(output_view(&list, View::Unordered(1, 0, None), written, transition).map(|(_, layout)| layout),
-                Ok(crate::barriers::LAYOUT_UNORDERED_ACCESS));
+        for (layout, opaque) in [
+            (D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, true),
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS, true),
+            (D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, false),
+            (D3D12_BARRIER_LAYOUT_COMMON, false),
+            (D3D12_BARRIER_LAYOUT_UNDEFINED, false),
+        ] {
+            let resolve = |_| Some(Bound {
+                copy: Arc::new(HostTexture::new_for_test(texture.clone(), layout.0 as u32)),
+                words: None, title: std::ptr::null(),
+            });
+            assert_eq!(output_view(&list, View::Unordered(1, 0, None), resolve, false).is_ok(), opaque);
+            assert_eq!(output_view(&list, View::Unordered(1, 0, None), resolve, true).map(|(_, layout)| layout),
+                if layout == D3D12_BARRIER_LAYOUT_UNDEFINED { Err("UAV layout is UNDEFINED") } else { Ok(layout.0 as u32) });
+            assert_eq!(output_view(&list, View::Shader(1, None), resolve, true).err(), Some("descriptor is an SRV"));
+            assert_eq!(output_view(&list, View::Unordered(1, 2, None), resolve, true).err(), Some("UAV has a counter"));
         }
-        assert_eq!(output_view(&list, View::Unordered(1, 0, None), |_| Some(bind(&texture, Binding::None)), true).err(),
-            Some("UAV layout is untracked"));
-        assert_eq!(output_view(&list, View::Shader(1, None), written, true).err(), Some("descriptor is an SRV"));
-        assert_eq!(output_view(&list, View::Unordered(1, 2, None), written, true).err(), Some("UAV has a counter"));
+        let forged = |_| Some(Bound {
+            copy: Arc::new(HostTexture::new_for_test(read_only, crate::barriers::LAYOUT_COMMON)),
+            words: None, title: std::ptr::null(),
+        });
         assert_eq!(
-            output_view(&list, View::Unordered(1, 0, None), |_| Some(bind(&read_only, Binding::Write)), true).err(),
+            output_view(&list, View::Unordered(1, 0, None), forged, true).err(),
             Some("host texture lacks ALLOW_UNORDERED_ACCESS")
         );
         list.close();
     }
 
     #[test]
-    fn a_layout_comes_from_the_list_and_its_program_never_from_another_list() {
-        use crate::barriers::{ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, LAYOUT_COMMON,
-            LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE, LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS, holds};
-        const ALL: [u32; 6] = [u32::MAX, 0, 0, 0, 0, 0];
+    fn rrraw_layer_prefers_local_then_ordered_then_tracked_uav_layout() {
+        use crate::barriers::{ACCESS_SHADER_RESOURCE, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, around};
+        let shader_resource = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32;
         let host = crate::host::host().unwrap();
+        let list = host.new_list().unwrap();
         let mut fixture = energy::tests::Fixture::on_device(host.device.clone());
         let texture = fixture.texture([4, 4], DXGI_FORMAT_R32_UINT, 4, &[0; 64], energy::GUIDES_READ, true);
-        let copy = Arc::new(HostTexture::new_for_test(texture, LAYOUT_COMMON));
-        // Three lists of a frame: `earlier` runs first and `later` last. They are translated the
-        // other way round, and `later` is even submitted before `now` asks.
-        let [earlier, now, later, canceled] = std::array::from_fn(|_| host.new_list().unwrap());
-        later.stated(&copy, ALL, LAYOUT_COPY_DEST, false);
-        canceled.stated(&copy, ALL, LAYOUT_COPY_SOURCE, false);
-        later.close();
-        host.wait_for_test(&[&later]);
-        let ask = |list: &HostList| [Binding::Read, Binding::Write, Binding::None].map(|how| list.layout_behind(&copy, how));
-        let [read, write, unbound] = ask(&now);
-        assert!([ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE].iter().all(|&access| holds(read.unwrap(), access)));
-        assert!(holds(write.unwrap(), ACCESS_UNORDERED_ACCESS));
-        assert_eq!(unbound, None, "nothing on this list tells, so the pass declines");
-        earlier.stated(&copy, ALL, LAYOUT_SHADER_RESOURCE, false);
-        assert_eq!(ask(&now), [read, write, unbound], "an earlier list translated late changes nothing");
-        assert_eq!(ask(&earlier), [Some(LAYOUT_SHADER_RESOURCE); 3]);
-        // The list's own last barrier wins over what the binding says.
-        now.stated(&copy, ALL, LAYOUT_SHADER_RESOURCE, false);
-        now.stated(&copy, ALL, LAYOUT_UNORDERED_ACCESS, true);
-        assert_eq!(ask(&now), [Some(LAYOUT_UNORDERED_ACCESS); 3]);
-        [earlier, now, canceled].iter().for_each(|list| list.close());
+        let copy = Arc::new(HostTexture::new_for_test(texture, shader_resource));
+        let layout = || {
+            output_view(&list, View::Unordered(1, 0, None), |_| Some(Bound {
+                copy: copy.clone(), words: None, title: std::ptr::null(),
+            }), true)
+        };
+        assert_eq!(layout().unwrap().1, shader_resource);
+        let prefix = Arc::new(vec![(copy.clone(), Some(LAYOUT_UNORDERED_ACCESS))]);
+        let key = surfaces::FrameKey::Legacy(1);
+        surfaces::submitted(key, prefix.clone(), || {
+            let packed = layout().unwrap();
+            assert_eq!(packed.1, LAYOUT_UNORDERED_ACCESS);
+            let [a, b] = layer_outputs([Err("descriptor is an SRV"), Ok(packed)]).unwrap();
+            assert!(Arc::ptr_eq(&a.0.copy, &b.0.copy), "write only the packed UAV");
+        });
+
+        let [mut barrier, _] = around(&copy.texture, [0; 6], shader_resource, ACCESS_SHADER_RESOURCE);
+        barrier.layout = [LAYOUT_UNORDERED_ACCESS, shader_resource];
+        list.stated_all(std::slice::from_ref(&copy), &[barrier], &[(0, false)], false);
+        assert_eq!(layout().unwrap().1, shader_resource);
+        surfaces::submitted(key, prefix.clone(), || assert_eq!(layout().unwrap().1, shader_resource));
+
+        barrier.layout = [shader_resource, LAYOUT_UNDEFINED];
+        list.stated_all(std::slice::from_ref(&copy), &[barrier], &[(0, false)], false);
+        surfaces::submitted(key, prefix, || assert_eq!(layout().err(), Some("UAV layout is UNDEFINED")));
+        list.close();
     }
 
     #[test]
+    fn a_pooled_layer_output_refuses_even_with_one_usable_output() {
+        let host = crate::host::host().unwrap();
+        let list = host.new_list().unwrap();
+        let mut fixture = energy::tests::Fixture::on_device(host.device.clone());
+        let resource = fixture.texture([4, 4], DXGI_FORMAT_R32_UINT, 4, &[0; 64], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+        let target = |pooled| Bound {
+            copy: Arc::new(if pooled {
+                HostTexture::new_pooled_for_test(resource.clone(), crate::barriers::LAYOUT_UNORDERED_ACCESS)
+            } else {
+                HostTexture::new_for_test(resource.clone(), crate::barriers::LAYOUT_UNORDERED_ACCESS)
+            }),
+            words: None, title: std::ptr::null(),
+        };
+        for pooled_slot in LAYER_OUTPUTS {
+            let outputs = LAYER_OUTPUTS.map(|slot| {
+                output_view(&list, View::Unordered(1, 0, None), |_| Some(target(slot == pooled_slot)), true)
+            });
+            assert_eq!(layer_outputs(outputs).err(), Some(SHARED_BINDING));
+        }
+        assert!(list.untouched());
+        list.close();
+    }
+
+    #[test]
+    fn rrraw_resolves_placed_input_to_live_producer_and_refuses_shared_backing() {
+        use crate::resource::{Memory, placed_view_for_test, release_paging_test_texture, texture_at_address_for_test};
+
+        let extent = [64, 48];
+        let memory = Memory::zeroed(1 << 16, 1 << 16).expect("title memory");
+        let format = DXGI_FORMAT_R32_UINT.0 as u32;
+        let producer = texture_at_address_for_test(memory.address(), format, 4, extent);
+        let alias = placed_view_for_test(memory.address(), format, extent);
+        assert_eq!(crate::resource::alias_of(alias), Some(producer));
+
+        let producer_copy = crate::resource::host_copy(producer).unwrap();
+        let input = texture(View::Shader(alias as usize, None)).unwrap();
+        assert!(!Arc::ptr_eq(&input.copy, &producer_copy));
+        let resolved = input.clone().into_input(crate::resource::host_copy).unwrap();
+        assert!(Arc::ptr_eq(&resolved.copy, &producer_copy));
+        assert_eq!(resolved.title, producer);
+
+        let pooled = Arc::new(HostTexture::new_pooled_for_test(
+            producer_copy.texture.clone(), crate::barriers::LAYOUT_UNORDERED_ACCESS,
+        ));
+        assert_eq!(input.into_input(|title| {
+            assert_eq!(title, producer);
+            Some(pooled)
+        }).err(), Some(SHARED_BINDING));
+        release_paging_test_texture(producer);
+        // The title's placed view is retained in its address cache.
+        std::mem::forget(memory);
+    }
+
+    #[test]
+    fn rrraw_refuses_an_alias_view_the_typed_producer_cannot_cast() {
+        use crate::resource::{Memory, placed_view_for_test, release_paging_test_texture, texture_at_address_for_test};
+        let extent = [64, 48];
+        let memory = Memory::zeroed(1 << 16, 1 << 16).unwrap();
+        let producer = texture_at_address_for_test(memory.address(), DXGI_FORMAT_R32_UINT.0 as u32, 4, extent);
+        for format in [DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT] {
+            let alias = placed_view_for_test(memory.address(), format.0 as u32, extent);
+            assert_eq!(crate::resource::alias_of(alias), Some(producer));
+            let mut words = [0; 10];
+            words[0] = format.0 as u32;
+            assert_eq!(
+                input(&|_, _| Some(View::Shader(alias as usize, Some(words))), SAMPLES, "missing").err(),
+                Some("raw reflection alias view format is incompatible with its producer")
+            );
+        }
+        release_paging_test_texture(producer);
+        // The placed views remain in the address cache.
+        std::mem::forget(memory);
+    }
+
+    #[test]
+    fn rrraw_boot_copies_once_after_cull_and_resolve_uses_live_rays_if_cull_is_skipped() {
+        const CASE: &str = "LARP_TEST_RR_RAW_BOOT_RAYS";
+        if std::env::var_os(CASE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CASE, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+
+        use crate::resource::{Memory, release_paging_test_texture, texture_at_address_for_test};
+        let render = [128, 96];
+        let grid = trace_grid(render);
+        let memory = Memory::zeroed(1 << 16, 1 << 16).unwrap();
+        let producer = texture_at_address_for_test(memory.address(), DXGI_FORMAT_R32_UINT.0 as u32, 4, grid);
+        let source = crate::resource::host_copy(producer).unwrap();
+        let lookup = |table, word| ((table, word) == RAYS).then_some(View::Unordered(producer as usize, 0, None));
+        let frame = BootFrame { generation: state::boot_generation(), sequence: 1, id: 1, token: Token::STOCK };
+        let next = BootFrame { sequence: 2, id: 2, ..frame };
+        let later = BootFrame { sequence: 3, id: 3, ..frame };
+        let host = crate::host::host().unwrap();
+
+        remember_boot_prepass(frame, render, &lookup).unwrap();
+        assert!(seen().boot_rays.is_none(), "Prepass keeps only the pending title source");
+        let other = host.new_list().unwrap();
+        assert!(!boot_dispatched(&other, later, Role::Cull, &forbidden));
+        assert!(other.untouched(), "Cull on another frame leaves the pending source alone");
+        let stale = BootFrame { generation: frame.generation + 1, ..next };
+        assert!(seen().take_boot_prepass_rays(stale).is_none(), "another generation leaves it alone too");
+
+        let cull = host.new_list().unwrap();
+        assert!(!boot_dispatched(&cull, frame, Role::Cull, &forbidden));
+        assert!(!cull.untouched(), "the matching Cull records the copy");
+        assert!(seen().boot_prepass_rays.is_none());
+        let (snapshot, title) = boot_opaque_rays(&cull, frame, render).unwrap();
+        assert_ne!(snapshot, source.texture);
+        assert!(title.is_none());
+        assert!(!boot_dispatched(&other, frame, Role::Cull, &forbidden));
+        assert!(other.untouched(), "the second Cull records no work");
+
+        remember_boot_prepass(next, render, &lookup).unwrap();
+        let (live, title) = boot_opaque_rays(&other, next, render).unwrap();
+        assert_eq!(live, source.texture);
+        assert!(Arc::ptr_eq(&title.unwrap(), &source));
+        assert!(seen().boot_prepass_rays.is_none(), "Resolve consumes the pending source");
+        assert!(!boot_dispatched(&other, next, Role::Cull, &forbidden));
+        assert!(other.untouched(), "Resolve avoids a snapshot when Cull was skipped");
+
+        remember_boot_prepass(frame, render, &lookup).unwrap();
+        let presented = host.new_list().unwrap();
+        assert!(!boot_dispatched(&presented, next, Role::Cull, &forbidden));
+        assert!(!presented.untouched(), "a present between Prepass and Cull does not lose the copy");
+        assert!(seen().boot_prepass_rays.is_none());
+        presented.close();
+        cull.close();
+        other.close();
+        release_paging_test_texture(producer);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated D3D12 device"]
     fn rrraw_gpu_water_bias_uses_a_dedicated_snapshot() {
         let host = crate::host::host().unwrap();
         let list = host.new_list().unwrap();
@@ -1784,254 +1734,13 @@ mod tests {
         crate::barriers::record_buffers(&list, &[barrier]);
         unsafe { list.list.CopyBufferRegion(&readback, 0, &snapshot, bias_at, 4) };
         list.close();
-        host.wait_for_test(&[&list]);
+        host.wait_for_t4_test(&[&list]);
         let mut mapped = std::ptr::null_mut();
         unsafe {
             readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 4 }), Some(&mut mapped)).unwrap();
             assert_eq!(mapped.cast::<u32>().read_unaligned(), 0.375f32.to_bits());
             readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
         }
-    }
-
-    #[test]
-    fn rr_raw_views_of_a_depth_the_title_left_make_room() {
-        assert!(in_use(100, 100) && in_use(100, 108));
-        assert!(!in_use(100, 109));
-        assert!(in_use(101, 100), "one used by a later frame already");
-        // At a present: four that the same frame used last, and an older one.
-        let mut views = vec![("old", 99), ("a", 100), ("b", 100), ("c", 100), ("d", 100)];
-        let mut left = |now| {
-            retire(&mut views, |view| view.1, now);
-            views.iter().map(|view| view.0).collect::<Vec<_>>()
-        };
-        assert_eq!(left(107), ["old", "a", "b", "c", "d"]);
-        assert_eq!(left(108), ["a", "b", "c", "d"], "the card may still read them");
-        for now in 109..5000 {
-            assert_eq!(left(now), ["d"], "one for when the title comes back, however long a menu is shown");
-        }
-        retire(&mut Vec::<u64>::new(), |&used| used, 5000);
-    }
-
-    /// The title's description of a view of one mip, slice and plane, as its words.
-    fn words(unordered: bool, array: bool, [mip, slice, plane]: [u32; 3]) -> Option<[u32; 10]> {
-        let mut words = [0u32; 10];
-        // SAFETY: neither description is longer than the words, and all of both is plain numbers.
-        unsafe {
-            if unordered {
-                words.as_mut_ptr().cast::<D3D12_UNORDERED_ACCESS_VIEW_DESC>().write_unaligned(D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: DXGI_FORMAT_R32_UINT,
-                    ViewDimension: if array { D3D12_UAV_DIMENSION_TEXTURE2DARRAY } else { D3D12_UAV_DIMENSION_TEXTURE2D },
-                    Anonymous: if array {
-                        D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                            Texture2DArray: D3D12_TEX2D_ARRAY_UAV { MipSlice: mip, FirstArraySlice: slice, ArraySize: 1, PlaneSlice: plane },
-                        }
-                    } else {
-                        D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: mip, PlaneSlice: plane } }
-                    },
-                });
-            } else {
-                words.as_mut_ptr().cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>().write_unaligned(D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: DXGI_FORMAT_R32_UINT,
-                    ViewDimension: if array { D3D12_SRV_DIMENSION_TEXTURE2DARRAY } else { D3D12_SRV_DIMENSION_TEXTURE2D },
-                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: if array {
-                        D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
-                                MostDetailedMip: mip, MipLevels: 1, FirstArraySlice: slice, ArraySize: 1, PlaneSlice: plane,
-                                ResourceMinLODClamp: 0.0,
-                            },
-                        }
-                    } else {
-                        D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: mip, MipLevels: 1, PlaneSlice: plane, ResourceMinLODClamp: 0.0 },
-                        }
-                    },
-                });
-            }
-        }
-        Some(words)
-    }
-
-    #[test]
-    fn a_binding_tells_only_of_the_first_subresource_and_only_if_no_other_disagrees() {
-        const TITLE: usize = 0x1000;
-        let title = TITLE as This;
-        let told = |unordered: bool| if unordered { Binding::Write } else { Binding::Read };
-        let read = |words| View::Shader(TITLE, words);
-        let write = |words| View::Unordered(TITLE, 0, words);
-        for unordered in [false, true] {
-            // Behind a program that uses the very view asked for.
-            let of = |words: Option<[u32; 10]>| {
-                let view = if unordered { write(words) } else { read(words) };
-                behind_program([view].into_iter(), || binding_of(title, unordered, words.as_ref()))
-            };
-            assert_eq!(of(None), told(unordered), "the view a null description makes");
-            for array in [false, true] {
-                assert_eq!(of(words(unordered, array, [0; 3])), told(unordered));
-                for other in [[1, 0, 0], [0, 0, 1]].into_iter().chain(array.then_some([0, 1, 0])) {
-                    assert_eq!(part(unordered, words(unordered, array, other).as_ref()), Part::Other, "{other:?}");
-                    assert_eq!(of(words(unordered, array, other)), Binding::None);
-                }
-            }
-            let mut unknown = words(unordered, false, [0; 3]).unwrap();
-            unknown[1] = 0;
-            assert_eq!(of(Some(unknown)), Binding::None);
-            let sure_beside_it = behind_program(
-                [if unordered { read(Some(unknown)) } else { write(Some(unknown)) }, if unordered { write(None) } else { read(None) }]
-                    .into_iter(),
-                || binding_of(title, unordered, None),
-            );
-            assert_eq!(sure_beside_it, if part(!unordered, Some(&unknown)) == Part::Unknown { Binding::None } else { told(unordered) });
-        }
-
-        let both = || [binding_of(title, false, None), binding_of(title, true, None)];
-        let (reads, writes, unsure) =
-            ([Binding::Read, Binding::None], [Binding::None, Binding::Write], [Binding::None; 2]);
-        for (views, expected) in [
-            (vec![read(None), write(None)], unsure),
-            (vec![write(None), read(None)], unsure),
-            (vec![read(None), read(None), View::Shader(TITLE + 1, None), write(words(true, false, [0; 3]))], unsure),
-            // Of the view it does not use nothing is known, whatever its tables hold.
-            (vec![read(None), read(None), View::Unordered(TITLE + 1, 0, None)], reads),
-            (vec![write(None), View::Shader(TITLE + 1, None)], writes),
-            (vec![View::Shader(TITLE + 1, None), View::Unordered(TITLE + 2, 0, None)], unsure),
-            (vec![], unsure),
-            // A mip chain the program writes one level of and reads another.
-            (vec![read(words(false, false, [1, 0, 0])), write(None)], writes),
-            (vec![read(None), write(words(true, false, [1, 0, 0]))], reads),
-            (vec![read(words(false, false, [1, 0, 0])), write(words(true, false, [1, 0, 0]))], unsure),
-        ] {
-            assert_eq!(behind_program(views.into_iter(), both), expected);
-            assert_eq!(both(), unsure, "and nothing of it is left for the next program");
-        }
-    }
-
-    #[test]
-    fn an_input_is_the_first_subresource_and_nothing_that_was_written_through_an_alias() {
-        let texture = stable_texture([4, 4], DXGI_FORMAT_R32_UINT).unwrap();
-        let copy = Arc::new(HostTexture::new_for_test(texture, crate::barriers::LAYOUT_COMMON));
-        const TITLE: usize = 0x1000;
-        let bound = |unordered, words: Option<[u32; 10]>| {
-            let view = if unordered { View::Unordered(TITLE, 0, words) } else { View::Shader(TITLE, words) };
-            let binding = behind_program([view].into_iter(), || binding_of(TITLE as This, unordered, words.as_ref()));
-            Bound { copy: copy.clone(), title: std::ptr::null(), unordered, binding, words }
-        };
-        for unordered in [false, true] {
-            assert!(bound(unordered, None).into_input(false).is_ok());
-            assert!(bound(unordered, words(unordered, false, [0; 3])).into_input(false).is_ok());
-            for other in [[1, 0, 0], [0, 0, 1]] {
-                assert!(bound(unordered, words(unordered, false, other)).into_input(false).is_err(), "{other:?}");
-            }
-        }
-        let read = bound(false, None).into_input(true).unwrap_or_else(|why| panic!("{why}"));
-        assert!(Arc::ptr_eq(&read.copy, &copy) && read.binding == Binding::Read);
-        assert_eq!(bound(true, None).into_input(true).err(), Some("a raw reflection input was written through an alias"));
-    }
-
-    #[test]
-    fn a_texture_read_through_bindings_that_disagree_needs_a_barrier_of_the_list() {
-        use crate::barriers::{LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS};
-        const ALL: [u32; 6] = [u32::MAX, 0, 0, 0, 0, 0];
-        let host = crate::host::host().unwrap();
-        let mut fixture = energy::tests::Fixture::on_device(host.device.clone());
-        let texture = fixture.texture([4, 4], DXGI_FORMAT_R32_UINT, 4, &[0; 64], energy::GUIDES_READ, true);
-        let copy = Arc::new(HostTexture::new_for_test(texture, LAYOUT_COMMON));
-        let list = host.new_list().unwrap();
-        let moved = |list: &HostList, bindings: &[Binding]| {
-            readable(list, bindings.iter().map(|&binding| (&copy, binding))).map(|held| held.back.len())
-        };
-        use Binding::{None as Nothing, Read, Write};
-        for (bindings, expected) in [
-            (&[Read][..], Some(0)), (&[Write], Some(1)), (&[Nothing], None),
-            (&[Read, Read], Some(0)), (&[Read, Nothing], Some(0)), (&[Nothing, Read], Some(0)), (&[Nothing, Write, Write], Some(1)),
-            (&[Read, Write], None), (&[Write, Read], None), (&[Read, Write, Read], None), (&[Nothing, Write, Read, Nothing], None),
-        ] {
-            assert_eq!(moved(&list, bindings).ok(), expected, "{bindings:?}");
-        }
-        // Written, read and written again on one list: its last barrier tells, whatever is bound.
-        for (layout, expected) in [(LAYOUT_UNORDERED_ACCESS, 1), (LAYOUT_SHADER_RESOURCE, 0), (LAYOUT_UNORDERED_ACCESS, 1)] {
-            list.stated(&copy, ALL, layout, false);
-            for bindings in [&[Read, Write][..], &[Write, Read], &[Nothing]] {
-                assert_eq!(moved(&list, bindings), Ok(expected), "{bindings:?} in {layout}");
-            }
-        }
-        list.close();
-    }
-
-    /// The rays of a trace the card had nothing to do for: the copy is skipped with it, the words
-    /// of before stay, and the count says so, which leaves the frame without rays of its own.
-    #[test]
-    fn a_copy_behind_a_count_of_zero_leaves_its_target_and_is_not_counted() {
-        use energy::tests::{Fixture, bytes_u32};
-        let host = crate::host::host().unwrap();
-        let list = host.new_list().unwrap();
-        let mut f = Fixture::on_device(host.device.clone());
-        let format = DXGI_FORMAT_R32_UINT;
-        let source = f.texture([2, 1], format, 4, &bytes_u32([33, 44]), energy::GUIDES_READ, false);
-        let target = f.texture([2, 1], format, 4, &bytes_u32([11, 22]), energy::GUIDES_READ, false);
-        let uploads = std::mem::replace(&mut f.list, list.list.clone());
-        let counts = indirect::tests::words(&list, &[0, 1, 1, 1, 1]);
-        let copy = Arc::new(HostTexture::new_for_test(source, crate::barriers::LAYOUT_SHADER_RESOURCE));
-        let mut seen = Vec::new();
-        let mut reads = Vec::new();
-        for offset in [0, 4] {
-            let asked = indirect::Asked { args: (&counts, 8), stride: 12, records: 1, count: Some((&counts, offset)) };
-            indirect::prepare(&list, &asked, true).unwrap().run(&list, || {
-                seen.push(indirect::condition().unwrap());
-                copy_to_stable(&list, (&copy, Binding::Read), &target, [2, 1], format).unwrap();
-            });
-            reads.push(f.read(&target, 4, energy::GUIDES_READ));
-        }
-        assert!(copy_to_stable(&list, (&copy, Binding::None), &target, [2, 1], format).is_err());
-        f.run_lists(&[&uploads, &f.list]);
-        assert_eq!(seen.iter().map(indirect::Count::nonempty).collect::<Vec<_>>(), [Some(false), Some(true)]);
-        let words: Vec<Vec<u32>> = reads.iter().map(|read| read.u32_words().to_vec()).collect();
-        assert_eq!(words, [[11, 22], [33, 44]]);
-    }
-
-    /// The streaming runs out of memory while a pass has looked at whether it may read, but has not
-    /// taken its texture yet.
-    #[test]
-    fn a_pass_that_was_let_in_takes_no_texture_that_may_share_memory() {
-        if !state::tests::alone("LARP_TEST_RR_RAW_PAUSED_READER", &[]) {
-            return;
-        }
-        state::tests::arm_beer();
-        let own = Arc::new(());
-        let held = own_memory(|| Some(own.clone())).expect("nothing shares memory yet");
-        let (at_the_door, waiting) = std::sync::mpsc::channel();
-        let (go_on, paused) = std::sync::mpsc::channel::<Arc<()>>();
-        let reader = std::thread::spawn(move || {
-            assert!(state::reads());
-            own_memory(|| {
-                at_the_door.send(()).unwrap();
-                // What it finds is what the pool published meanwhile.
-                paused.recv().ok()
-            }).is_none()
-        });
-        waiting.recv().unwrap();
-        state::refuse_reads("too little video memory for their textures");
-        go_on.send(Arc::new(())).unwrap();
-        assert!(reader.join().unwrap(), "it is not read");
-        assert!(own_memory(|| Some(())).is_none());
-        // One of before is its reader's until the card is done with it.
-        assert_eq!(Arc::strong_count(&held), 2);
-    }
-
-    #[test]
-    fn rr_raw_a_texture_that_could_not_be_made_is_not_asked_for_at_every_frame() {
-        let tries = std::cell::Cell::new(0);
-        let make = |size, works: bool| made_once("a test", size, DXGI_FORMAT_R32_UINT, || {
-            tries.set(tries.get() + 1);
-            if works { Ok(()) } else { Err("no memory") }
-        });
-        assert_eq!(make([4, 4], false), Err("no memory"));
-        for _ in 0..3 {
-            assert!(make([4, 4], true).is_err());
-        }
-        assert_eq!(tries.get(), 1);
-        assert_eq!((make([8, 8], true), make([8, 8], true)), (Ok(()), Ok(())), "what was made may be made again");
-        assert_eq!(tries.get(), 3);
     }
 
     fn forbidden(_: usize, _: u64) -> Option<View> {
@@ -2083,6 +1792,38 @@ mod tests {
         let mut count = 0;
         drain_stamps(|| Err((1, "lost")), |_, _, _| count += 1);
         assert_eq!(count, STAMP_POLLS);
+    }
+
+    #[test]
+    fn rr_raw_taken_constant_range_uses_live_gpu_backing_at_the_bound_offset() {
+        let host = crate::host::host().unwrap();
+        let list = host.new_list().unwrap();
+        let title = Box::new([0u32; 512]);
+        let address = title.as_ptr() as usize;
+        let len = size_of_val(&*title);
+        assert!(crate::regions::take(address, len));
+        crate::shadow::register(address, address as u64, len as u64);
+        struct Registered(usize);
+        impl Drop for Registered {
+            fn drop(&mut self) {
+                crate::regions::untake(self.0);
+                crate::shadow::unregister(self.0, self.0 as u64);
+            }
+        }
+        let _registration = Registered(address);
+        let view = || Some(View::Constant(address as u64 + 12, 0x340));
+        assert!(constants::<FRAME_BYTES>(view()).is_none());
+        let frame = resolve_gpu_constant_slice::<FRAME_BYTES>(&list, view()).unwrap();
+        assert!(matches!(frame.energy([0x190, 0x90, 0x74]), energy::Constants::Gpu(_)));
+        let slice = frame.gpu().unwrap();
+        let backing = crate::shadow::find_ahead(address as u64 + 12, FRAME_BYTES as u64).unwrap();
+        assert_eq!(slice.resource, &backing.buffer);
+        assert_eq!(slice.offset, backing.offset_in(address as u64 + 12).unwrap());
+        assert_eq!(slice.size, FRAME_BYTES as u32);
+        assert!(resolve_gpu_constant_slice::<FRAME_BYTES>(&list, Some(View::Constant(address as u64 + 1, 0x340))).is_none());
+        assert!(resolve_gpu_constant_slice::<FRAME_BYTES>(&list, Some(View::Constant(address as u64, 8))).is_none());
+        list.close();
+        list.release();
     }
 
     #[test]

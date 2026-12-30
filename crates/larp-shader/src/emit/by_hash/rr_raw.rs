@@ -1,4 +1,3 @@
-// Ported from larp-more-better v0.8.1 (GPL-3.0-or-later); the raw reflections are Beer by Foxhound's.
 use super::Feed;
 
 pub(in crate::emit) const OPAQUE: u64 = 0xfd83_93c7_f4e0_e3da;

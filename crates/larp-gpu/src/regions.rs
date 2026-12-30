@@ -18,9 +18,9 @@
 #![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 
 use std::collections::BTreeMap;
+use std::sync::RwLock;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, fence};
-use std::sync::{Mutex, OnceLock, RwLock};
 
 /// What is counted per reservation.
 #[derive(Clone, Copy)]
@@ -145,16 +145,42 @@ enum Owner {
 }
 
 /// The ranges the GPU owns, by start: (end, who made it the GPU's), paired
-/// with O(1)-maintained per-owner bounds published through a seqlock.
+/// with O(1)-maintained per-owner bounds, cache-hot sorted flat arrays (when
+/// disjoint), and a 64-bit taken-buffer bucket bitmap published via seqlock.
 struct OwnedTable {
     disjoint: bool,
     map: BTreeMap<usize, (usize, Owner)>,
+    /// Strictly disjoint, sorted `[start, end)` runs when `disjoint` is true.
+    pools_sorted: Vec<(usize, usize)>,
+    taken_sorted: Vec<(usize, usize)>,
     pool_count: usize,
     pool_min: usize,
     pool_max: usize,
     taken_count: usize,
     taken_min: usize,
     taken_max: usize,
+    taken_bucket_base: usize,
+    taken_bucket_shift: usize,
+    taken_bucket_bits: u64,
+}
+
+#[inline]
+fn sorted_contains(ranges: &[(usize, usize)], at: usize, end: usize) -> bool {
+    let idx = ranges.partition_point(|&(s, _)| s <= at);
+    idx > 0 && end <= ranges[idx - 1].1
+}
+
+#[inline]
+fn sorted_overlaps(ranges: &[(usize, usize)], at: usize, end: usize) -> bool {
+    let idx = ranges.partition_point(|&(s, _)| s < end);
+    idx > 0 && ranges[idx - 1].1 > at
+}
+
+#[inline]
+fn sorted_meeting_slice(ranges: &[(usize, usize)], at: usize, end: usize) -> &[(usize, usize)] {
+    let hi = ranges.partition_point(|&(s, _)| s < end);
+    let lo = ranges[..hi].partition_point(|&(_, e)| e <= at);
+    &ranges[lo..hi]
 }
 
 impl OwnedTable {
@@ -162,23 +188,67 @@ impl OwnedTable {
         Self {
             disjoint: true,
             map: BTreeMap::new(),
+            pools_sorted: Vec::new(),
+            taken_sorted: Vec::new(),
             pool_count: 0,
             pool_min: usize::MAX,
             pool_max: 0,
             taken_count: 0,
             taken_min: usize::MAX,
             taken_max: 0,
+            taken_bucket_base: 0,
+            taken_bucket_shift: 12,
+            taken_bucket_bits: 0,
         }
     }
 
+    fn rebuild_taken_buckets(&mut self) {
+        if !self.disjoint || self.taken_count <= 1 {
+            self.taken_bucket_base = 0;
+            self.taken_bucket_shift = 12;
+            self.taken_bucket_bits = 0;
+            return;
+        }
+        let span_hi = self.taken_max - 1;
+        let mut shift = 12usize;
+        while shift < (usize::BITS as usize - 1) && (span_hi >> shift) - (self.taken_min >> shift) >= 64 {
+            shift += 1;
+        }
+        let base = self.taken_min >> shift;
+        let mut bits = 0u64;
+        for &(s, e) in &self.taken_sorted {
+            let b0 = (s >> shift) - base;
+            let b1 = ((e - 1) >> shift) - base;
+            let width = b1 - b0 + 1;
+            let mask = if width == 64 { u64::MAX } else { ((1u64 << width) - 1) << b0 };
+            bits |= mask;
+        }
+        self.taken_bucket_base = base;
+        self.taken_bucket_shift = shift;
+        self.taken_bucket_bits = bits;
+    }
+
     fn insert_taken(&mut self, start: usize, end: usize) -> bool {
+        if self.disjoint {
+            if sorted_overlaps(&self.taken_sorted, start, end)
+                || sorted_overlaps(&self.pools_sorted, start, end)
+            {
+                return false;
+            }
+            self.map.insert(start, (end, Owner::Taken));
+            let idx = self.taken_sorted.partition_point(|&(s, _)| s < start);
+            self.taken_sorted.insert(idx, (start, end));
+            self.taken_count += 1;
+            self.taken_min = self.taken_min.min(start);
+            self.taken_max = self.taken_max.max(end);
+            self.rebuild_taken_buckets();
+            return true;
+        }
         if meeting(&self.map, start, end).next().is_some() {
             return false;
         }
         self.map.insert(start, (end, Owner::Taken));
-        self.taken_count += 1;
-        self.taken_min = self.taken_min.min(start);
-        self.taken_max = self.taken_max.max(end);
+        self.recompute_bounds();
         true
     }
 
@@ -191,34 +261,25 @@ impl OwnedTable {
             self.recompute_bounds();
             return Some(end);
         }
+        let idx = self.taken_sorted.partition_point(|&(s, _)| s < start);
+        debug_assert!(idx < self.taken_sorted.len() && self.taken_sorted[idx] == (start, end));
+        self.taken_sorted.remove(idx);
         self.taken_count -= 1;
         if self.taken_count == 0 {
             self.taken_min = usize::MAX;
             self.taken_max = 0;
         } else {
-            // Ranges in `map` are strictly disjoint (`start < end`), so both
-            // starts and ends increase monotonically in key order.
-            if start == self.taken_min {
-                self.taken_min = self
-                    .map
-                    .iter()
-                    .find(|(_, v)| v.1 == Owner::Taken)
-                    .map_or(usize::MAX, |(&s, _)| s);
-            }
-            if end == self.taken_max {
-                self.taken_max = self
-                    .map
-                    .iter()
-                    .rev()
-                    .find(|(_, v)| v.1 == Owner::Taken)
-                    .map_or(0, |(_, v)| v.0);
-            }
+            self.taken_min = self.taken_sorted[0].0;
+            self.taken_max = self.taken_sorted[self.taken_sorted.len() - 1].1;
         }
+        self.rebuild_taken_buckets();
         Some(end)
     }
 
     fn recompute_bounds(&mut self) {
         self.disjoint = true;
+        self.pools_sorted.clear();
+        self.taken_sorted.clear();
         self.pool_count = 0;
         self.pool_min = usize::MAX;
         self.pool_max = 0;
@@ -231,17 +292,24 @@ impl OwnedTable {
             prev_end = prev_end.max(end);
             match owner {
                 Owner::Pool => {
+                    self.pools_sorted.push((start, end));
                     self.pool_count += 1;
                     self.pool_min = self.pool_min.min(start);
                     self.pool_max = self.pool_max.max(end);
                 }
                 Owner::Taken => {
+                    self.taken_sorted.push((start, end));
                     self.taken_count += 1;
                     self.taken_min = self.taken_min.min(start);
                     self.taken_max = self.taken_max.max(end);
                 }
             }
         }
+        if !self.disjoint {
+            self.pools_sorted.clear();
+            self.taken_sorted.clear();
+        }
+        self.rebuild_taken_buckets();
     }
 }
 
@@ -254,16 +322,55 @@ struct OwnedSnapshot {
     taken_count: usize,
     taken_min: usize,
     taken_max: usize,
+    taken_bucket_base: usize,
+    taken_bucket_shift: usize,
+    taken_bucket_bits: u64,
 }
+
+impl OwnedSnapshot {
+    #[inline]
+    fn taken_bucket_mask(&self, at: usize, end: usize) -> Option<u64> {
+        let last = end.saturating_sub(1);
+        let b0 = at >> self.taken_bucket_shift;
+        let b1 = last >> self.taken_bucket_shift;
+        let base = self.taken_bucket_base;
+        let hi = base.saturating_add(64);
+        if b1 < base || b0 >= hi {
+            return None;
+        }
+        let lo_bit = b0.saturating_sub(base);
+        let hi_bit = b1.saturating_sub(base).min(63);
+        let width = hi_bit - lo_bit + 1;
+        Some(if width == 64 { u64::MAX } else { ((1u64 << width) - 1) << lo_bit })
+    }
+
+    #[inline]
+    fn taken_bucket_may_hit(&self, at: usize, end: usize) -> bool {
+        self.taken_bucket_mask(at, end)
+            .is_some_and(|mask| (self.taken_bucket_bits & mask) != 0)
+    }
+
+    #[inline]
+    fn taken_bucket_may_contain(&self, at: usize, end: usize) -> bool {
+        self.taken_bucket_mask(at, end)
+            .is_some_and(|mask| (self.taken_bucket_bits & mask) == mask)
+    }
+}
+
+// Bound writer work for highly fragmented tables. Small tables can
+// answer even occupied-bucket probes without touching the shared RwLock.
+const INLINE_TAKEN: usize = 32;
 
 /// Cache-line-isolated seqlock summary of [`OwnedTable`].
 ///
 /// Writers hold `OwnedIndex::table.write()`, so publishers are strictly
 /// serialized. Readers take zero locks and zero atomic RMWs for the common
-/// cases (single alias pool, zero/single taken buffer, or any query outside
-/// the live pool/taken bounding boxes). An address inside a multi-entry
-/// span, an overlapping table, or a concurrent publish can require the
-/// exact `table.read()` lookup.
+/// cases (single alias pool, zero/single taken buffer, any query outside
+/// the live pool/taken bounding boxes, or any query landing in an empty
+/// bucket of the 64-bit taken occupancy bitmap). An address inside an
+/// occupied bucket of a large table, an overlapping table, or a concurrent
+/// publish falls back to `table.read()` (binary search over sorted flat
+/// slices when disjoint).
 #[repr(align(64))]
 struct OwnedFast {
     seq: AtomicU64,
@@ -274,6 +381,10 @@ struct OwnedFast {
     taken_count: AtomicUsize,
     taken_min: AtomicUsize,
     taken_max: AtomicUsize,
+    taken_bucket_base: AtomicUsize,
+    taken_bucket_shift: AtomicUsize,
+    taken_bucket_bits: AtomicU64,
+    taken: [(AtomicUsize, AtomicUsize); INLINE_TAKEN],
 }
 
 impl OwnedFast {
@@ -287,6 +398,10 @@ impl OwnedFast {
             taken_count: AtomicUsize::new(0),
             taken_min: AtomicUsize::new(usize::MAX),
             taken_max: AtomicUsize::new(0),
+            taken_bucket_base: AtomicUsize::new(0),
+            taken_bucket_shift: AtomicUsize::new(12),
+            taken_bucket_bits: AtomicU64::new(0),
+            taken: [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; INLINE_TAKEN],
         }
     }
 
@@ -302,7 +417,33 @@ impl OwnedFast {
         self.taken_count.store(table.taken_count, Relaxed);
         self.taken_min.store(table.taken_min, Relaxed);
         self.taken_max.store(table.taken_max, Relaxed);
+        self.taken_bucket_base.store(table.taken_bucket_base, Relaxed);
+        self.taken_bucket_shift.store(table.taken_bucket_shift, Relaxed);
+        self.taken_bucket_bits.store(table.taken_bucket_bits, Relaxed);
+        if table.disjoint && table.taken_count <= INLINE_TAKEN {
+            for (slot, &(base, limit)) in self.taken.iter().zip(&table.taken_sorted) {
+                slot.0.store(base, Relaxed);
+                slot.1.store(limit, Relaxed);
+            }
+        }
         self.seq.store(s.wrapping_add(2), Release);
+    }
+
+    // Same predecessor queries as sorted_contains / sorted_overlaps.
+    // The snapshot bounds the slice even if a writer starts mid-search.
+    #[inline]
+    fn probe_taken(&self, snap: OwnedSnapshot, at: usize, end: usize, overlap: bool) -> Option<bool> {
+        let slots = self.taken.get(..snap.taken_count)?;
+        let i = slots.partition_point(|slot| {
+            let start = slot.0.load(Relaxed);
+            if overlap { start < end } else { start <= at }
+        });
+        let hit = i != 0 && {
+            let limit = slots[i - 1].1.load(Relaxed);
+            if overlap { limit > at } else { end <= limit }
+        };
+        fence(Acquire);
+        (self.seq.load(Acquire) == snap.seq).then_some(hit)
     }
 
     #[inline]
@@ -322,6 +463,9 @@ impl OwnedFast {
             taken_count: self.taken_count.load(Relaxed),
             taken_min: self.taken_min.load(Relaxed),
             taken_max: self.taken_max.load(Relaxed),
+            taken_bucket_base: self.taken_bucket_base.load(Relaxed),
+            taken_bucket_shift: self.taken_bucket_shift.load(Relaxed),
+            taken_bucket_bits: self.taken_bucket_bits.load(Relaxed),
         };
         // Boehm (2012) §4: `fence(Acquire)` pairs with the writer's `fence(Release)`
         // after the odd `seq` store so relaxed payload loads cannot sink past the
@@ -332,23 +476,6 @@ impl OwnedFast {
         }
         Some(snap)
     }
-}
-
-// In a disjoint table the last range starting before the query end
-// answers both containment and overlap. It stays the predecessor for
-// any end in (start, max(range_end, queried_end)], including the gap
-// already searched above it. No table references escape the read lock.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Predecessor {
-    seq: u64,
-    start: usize,
-    end: usize,
-    through: usize,
-    owner: Owner,
-}
-
-thread_local! {
-    static LAST_OWNED: std::cell::Cell<Option<Predecessor>> = const { std::cell::Cell::new(None) };
 }
 
 struct OwnedIndex {
@@ -373,36 +500,6 @@ impl OwnedIndex {
     }
 
     #[inline]
-    fn predecessor(&self, seq: u64, end: usize) -> Option<Predecessor> {
-        // Only the process-wide table shares this TLS slot. Independent
-        // indexes can have the same generation, even at a reused address.
-        if std::ptr::eq(self, &OWNED) {
-            LAST_OWNED.with(|last| self.predecessor_with(seq, end, last))
-        } else {
-            self.predecessor_with(seq, end, &std::cell::Cell::new(None))
-        }
-    }
-
-    #[inline]
-    fn predecessor_with(&self, seq: u64, end: usize, last: &std::cell::Cell<Option<Predecessor>>) -> Option<Predecessor> {
-        if let Some(p) = last.get()
-            && p.seq == seq && p.start < end && end <= p.through
-        {
-            return Some(p);
-        }
-        let table = self.read();
-        // A writer could have published a non-disjoint table after the
-        // snapshot. Let the original exact lookup handle a changed epoch.
-        if self.fast.seq.load(Relaxed) != seq {
-            return None;
-        }
-        let (&start, &(range_end, owner)) = table.map.range(..end).next_back()?;
-        let p = Predecessor { seq, start, end: range_end, through: end.max(range_end), owner };
-        last.set(Some(p));
-        Some(p)
-    }
-
-    #[inline]
     fn owned(&self, at: usize, len: usize) -> bool {
         let end = at.saturating_add(len.max(1));
         if let Some(snap) = self.fast.snapshot() {
@@ -413,15 +510,24 @@ impl OwnedIndex {
                 return true;
             }
             let maybe_pool = snap.pool_count > 1 && snap.pool_min <= at && end <= snap.pool_max;
-            let maybe_taken = snap.taken_count > 1 && snap.taken_min <= at && end <= snap.taken_max;
+            let maybe_taken = snap.taken_count > 1
+                && snap.taken_min <= at
+                && end <= snap.taken_max
+                && snap.taken_bucket_may_contain(at, end);
             if !maybe_pool && !maybe_taken {
                 return false;
             }
-            if let Some(p) = self.predecessor(snap.seq, end) {
-                return p.start <= at && end <= p.end;
+            if !maybe_pool && let Some(hit) = self.fast.probe_taken(snap, at, end, false) {
+                return hit;
             }
         }
-        self.read().map.range(..=at).next_back().is_some_and(|(_, v)| end <= v.0)
+        let table = self.read();
+        if table.disjoint {
+            sorted_contains(&table.pools_sorted, at, end)
+                || sorted_contains(&table.taken_sorted, at, end)
+        } else {
+            table.map.range(..=at).next_back().is_some_and(|(_, v)| end <= v.0)
+        }
     }
 
     #[inline]
@@ -435,15 +541,24 @@ impl OwnedIndex {
                 return true;
             }
             let maybe_pool = snap.pool_count > 1 && snap.pool_min < end && at < snap.pool_max;
-            let maybe_taken = snap.taken_count > 1 && snap.taken_min < end && at < snap.taken_max;
+            let maybe_taken = snap.taken_count > 1
+                && snap.taken_min < end
+                && at < snap.taken_max
+                && snap.taken_bucket_may_hit(at, end);
             if !maybe_pool && !maybe_taken {
                 return false;
             }
-            if let Some(p) = self.predecessor(snap.seq, end) {
-                return at < p.end;
+            if !maybe_pool && let Some(hit) = self.fast.probe_taken(snap, at, end, true) {
+                return hit;
             }
         }
-        meeting(&self.read().map, at, end).next().is_some()
+        let table = self.read();
+        if table.disjoint {
+            sorted_overlaps(&table.pools_sorted, at, end)
+                || sorted_overlaps(&table.taken_sorted, at, end)
+        } else {
+            meeting(&table.map, at, end).next().is_some()
+        }
     }
 
     #[inline]
@@ -456,17 +571,19 @@ impl OwnedIndex {
             if snap.taken_count == 1 {
                 return true;
             }
-            if let Some(p) = self.predecessor(snap.seq, end) {
-                if p.owner == Owner::Taken {
-                    return at < p.end;
-                }
-                // A query starting below the pool may also touch a taken range.
-                if p.start <= at {
-                    return false;
-                }
+            if !snap.taken_bucket_may_hit(at, end) {
+                return false;
+            }
+            if let Some(hit) = self.fast.probe_taken(snap, at, end, true) {
+                return hit;
             }
         }
-        meeting(&self.read().map, at, end).any(|r| r.2 == Owner::Taken)
+        let table = self.read();
+        if table.disjoint {
+            sorted_overlaps(&table.taken_sorted, at, end)
+        } else {
+            meeting(&table.map, at, end).any(|r| r.2 == Owner::Taken)
+        }
     }
 
     #[inline]
@@ -479,15 +596,23 @@ impl OwnedIndex {
             if snap.taken_count == 1 {
                 return true;
             }
-            if let Some(p) = self.predecessor(snap.seq, end) {
-                return p.owner == Owner::Taken && p.start <= at && end <= p.end;
+            if !snap.taken_bucket_may_contain(at, end) {
+                return false;
+            }
+            if let Some(hit) = self.fast.probe_taken(snap, at, end, false) {
+                return hit;
             }
         }
-        self.read()
-            .map
-            .range(..=at)
-            .next_back()
-            .is_some_and(|(_, v)| end <= v.0 && v.1 == Owner::Taken)
+        let table = self.read();
+        if table.disjoint {
+            sorted_contains(&table.taken_sorted, at, end)
+        } else {
+            table
+                .map
+                .range(..=at)
+                .next_back()
+                .is_some_and(|(_, v)| end <= v.0 && v.1 == Owner::Taken)
+        }
     }
 
     fn taken_meeting(&self, at: usize, len: usize) -> Vec<usize> {
@@ -499,11 +624,23 @@ impl OwnedIndex {
             if snap.taken_count == 1 {
                 return vec![snap.taken_min];
             }
+            if !snap.taken_bucket_may_hit(at, end) {
+                return Vec::new();
+            }
         }
-        meeting(&self.read().map, at, end)
-            .filter(|r| r.2 == Owner::Taken)
-            .map(|r| r.0)
-            .collect()
+        let table = self.read();
+        if table.disjoint {
+            sorted_meeting_slice(&table.taken_sorted, at, end)
+                .iter()
+                .rev()
+                .map(|&(s, _)| s)
+                .collect()
+        } else {
+            meeting(&table.map, at, end)
+                .filter(|r| r.2 == Owner::Taken)
+                .map(|r| r.0)
+                .collect()
+        }
     }
 
     /// The taken buffers sharing a byte with `[at, at + len)`, (start, end)
@@ -518,13 +655,21 @@ impl OwnedIndex {
             if snap.taken_count == 1 {
                 return vec![(snap.taken_min, snap.taken_max)];
             }
+            if !snap.taken_bucket_may_hit(at, end) {
+                return Vec::new();
+            }
         }
-        let mut out: Vec<(usize, usize)> = meeting(&self.read().map, at, end)
-            .filter(|r| r.2 == Owner::Taken)
-            .map(|r| (r.0, r.1))
-            .collect();
-        out.sort_unstable();
-        out
+        let table = self.read();
+        if table.disjoint {
+            sorted_meeting_slice(&table.taken_sorted, at, end).to_vec()
+        } else {
+            let mut out: Vec<(usize, usize)> = meeting(&table.map, at, end)
+                .filter(|r| r.2 == Owner::Taken)
+                .map(|r| (r.0, r.1))
+                .collect();
+            out.sort_unstable();
+            out
+        }
     }
 
     /// The taken-free gap holding `[address, address + len)`: `(lo, hi)` with
@@ -534,7 +679,32 @@ impl OwnedIndex {
     /// window of title memory covers it (issue #266).
     fn taken_gap(&self, address: usize, len: usize) -> Option<(usize, usize)> {
         let end = address.saturating_add(len.max(1));
-        let map = &self.read().map;
+        if let Some(snap) = self.fast.snapshot() {
+            if snap.taken_count == 0 {
+                return Some((0, usize::MAX));
+            }
+            if end <= snap.taken_min {
+                return Some((0, snap.taken_min));
+            }
+            if address >= snap.taken_max {
+                return Some((snap.taken_max, usize::MAX));
+            }
+            if snap.taken_count == 1 {
+                return None;
+            }
+        }
+        let table = self.read();
+        if table.disjoint {
+            let taken = &table.taken_sorted;
+            let idx = taken.partition_point(|&(s, _)| s < end);
+            if idx > 0 && taken[idx - 1].1 > address {
+                return None;
+            }
+            let lo = if idx > 0 { taken[idx - 1].1 } else { 0 };
+            let hi = if idx < taken.len() { taken[idx].0 } else { usize::MAX };
+            return Some((lo, hi));
+        }
+        let map = &table.map;
         if meeting(map, address, end).any(|r| r.2 == Owner::Taken) {
             return None;
         }
@@ -552,34 +722,6 @@ impl OwnedIndex {
         Some((lo, hi))
     }
 
-    // Placement changes and cuts both happen under the table's write lock.
-    // Read the counter under the same guard as the range, even on a fast hit.
-    fn pool_at(&self, address: usize, placements: &AtomicU64) -> Option<(u64, (usize, usize))> {
-        if let Some(snap) = self.fast.snapshot()
-            && (snap.pool_count == 0 || !(snap.pool_min <= address && address < snap.pool_max))
-        {
-            return None;
-        }
-        let table = self.read();
-        if table.disjoint && table.pool_count == 1 {
-            return (table.pool_min <= address && address < table.pool_max)
-                .then(|| (placements.load(Relaxed), (table.pool_min, table.pool_max)));
-        }
-        let (&start, &(end, owner)) = table.map.range(..=address).next_back()?;
-        (owner == Owner::Pool && address < end).then(|| (placements.load(Relaxed), (start, end)))
-    }
-
-    fn pool_snapshot(&self, placements: &AtomicU64) -> (u64, Vec<(usize, usize)>) {
-        let table = self.read();
-        let placement = placements.load(Relaxed);
-        let ranges = match table.pool_count {
-            0 => Vec::new(),
-            1 => vec![(table.pool_min, table.pool_max)],
-            _ => table.map.iter().filter(|(_, v)| v.1 == Owner::Pool).map(|(&s, v)| (s, v.0)).collect(),
-        };
-        (placement, ranges)
-    }
-
     fn pool_ranges(&self) -> Vec<(usize, usize)> {
         if let Some(snap) = self.fast.snapshot() {
             if snap.pool_count == 0 {
@@ -589,17 +731,41 @@ impl OwnedIndex {
                 return vec![(snap.pool_min, snap.pool_max)];
             }
         }
-        self.read()
-            .map
-            .iter()
-            .filter(|(_, v)| v.1 == Owner::Pool)
-            .map(|(&s, v)| (s, v.0))
-            .collect()
+        let table = self.read();
+        if table.disjoint {
+            table.pools_sorted.clone()
+        } else {
+            table
+                .map
+                .iter()
+                .filter(|(_, v)| v.1 == Owner::Pool)
+                .map(|(&s, v)| (s, v.0))
+                .collect()
+        }
     }
 
-    #[cfg(test)]
+    #[inline]
     fn pool_range_of(&self, address: usize) -> Option<(usize, usize)> {
-        self.pool_at(address, &POOL_PLACEMENTS).map(|(_, range)| range)
+        if let Some(snap) = self.fast.snapshot() {
+            if snap.pool_count == 0 || !(snap.pool_min <= address && address < snap.pool_max) {
+                return None;
+            }
+            if snap.pool_count == 1 {
+                return Some((snap.pool_min, snap.pool_max));
+            }
+        }
+        let table = self.read();
+        if table.disjoint {
+            let idx = table.pools_sorted.partition_point(|&(s, _)| s <= address);
+            (idx > 0 && address < table.pools_sorted[idx - 1].1).then(|| table.pools_sorted[idx - 1])
+        } else {
+            table
+                .map
+                .range(..=address)
+                .next_back()
+                .filter(|(_, v)| v.1 == Owner::Pool && address < v.0)
+                .map(|(&s, v)| (s, v.0))
+        }
     }
 }
 
@@ -754,6 +920,34 @@ impl<const INLINE: usize> RangeSnapshot<INLINE> {
         Some(hit)
     }
 
+    /// Whether `[at, end)` overlaps any published range, or `None` if a
+    /// concurrent publish or overflow requires the fallback `RwLock::read()`.
+    #[inline]
+    fn overlaps_range(&self, at: usize, end: usize) -> Option<bool> {
+        let s1 = self.seq.load(Acquire);
+        if s1 & 1 != 0 {
+            return None;
+        }
+        let count = self.count.load(Relaxed);
+        if count > INLINE {
+            return None;
+        }
+        let mut hit = false;
+        for i in 0..count {
+            let b = self.slots[i].0.load(Relaxed);
+            let e = self.slots[i].1.load(Relaxed);
+            if b < end && at < e {
+                hit = true;
+                break;
+            }
+        }
+        fence(Acquire);
+        if self.seq.load(Acquire) != s1 {
+            return None;
+        }
+        Some(hit)
+    }
+
     /// Copies the published ranges as `(u64, u64)`, or `None` on overflow /
     /// concurrent publish.
     fn copy_u64(&self) -> Option<Vec<(u64, u64)>> {
@@ -786,131 +980,80 @@ static EXEC_READ_FAST: RangeSnapshot<HEAP_INLINE> = RangeSnapshot::new();
 /// Lock-free snapshot of merged [`GRAPHICS_HEAP`] address runs.
 static GRAPHICS_HEAP_FAST: RangeSnapshot<HEAP_INLINE> = RangeSnapshot::new();
 
-struct Page<const N: usize> {
-    slots: [(AtomicUsize, AtomicUsize); N],
-    next: OnceLock<Box<Page<N>>>,
-}
+/// Lock-free snapshot of [`WC_HEAPS`] `(base, len)` reservations.
+static WC_HEAPS_FAST: RangeSnapshot<HEAP_INLINE> = RangeSnapshot::new();
 
-impl<const N: usize> Page<N> {
-    const fn new() -> Self {
-        assert!(N > 0);
-        Self {
-            slots: [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; N],
-            next: OnceLock::new(),
-        }
+/// Lock-free snapshot of [`COHERENT`] `(base, len)` reservations.
+static COHERENT_FAST: RangeSnapshot<HEAP_INLINE> = RangeSnapshot::new();
+
+/// Publishes `(base, len)` slices as `[start, end)` ranges into `snapshot`.
+fn publish_len_ranges<const INLINE: usize>(snapshot: &RangeSnapshot<INLINE>, ranges: &[(usize, usize)]) {
+    if ranges.len() > INLINE {
+        snapshot.publish(None);
+        return;
     }
-
-    fn published_next(&self) -> &Self {
-        self.next.get().expect("published reservation page missing")
+    let mut out = [(0usize, 0usize); INLINE];
+    for (i, &(base, len)) in ranges.iter().enumerate() {
+        out[i] = (base, base.saturating_add(len));
     }
-}
-
-/// Historical reservation labels only. Published slots and links never change,
-/// even if a later reservation in REGIONS relabels the same memory.
-struct RangeSet<const N: usize> {
-    writer: Mutex<()>,
-    published: AtomicUsize,
-    first: Page<N>,
-}
-
-impl<const N: usize> RangeSet<N> {
-    const fn new() -> Self {
-        Self { writer: Mutex::new(()), published: AtomicUsize::new(0), first: Page::new() }
-    }
-
-    /// Writers inherit the entire prefix through the mutex. Acquiring their
-    /// release count makes both endpoints and all links in that prefix visible.
-    /// A reader never visits a slot that a writer could still be filling.
-    #[inline]
-    fn ranges(&self) -> impl ExactSizeIterator<Item = (usize, usize)> + '_ {
-        let count = self.published.load(Acquire);
-        let mut page = &self.first;
-        (0..count).map(move |i| {
-            let index = i % N;
-            if index == 0 && i != 0 {
-                page = page.published_next();
-            }
-            let (base, end) = &page.slots[index];
-            (base.load(Relaxed), end.load(Relaxed))
-        })
-    }
-
-    fn add(&self, base: usize, len: usize) -> bool {
-        if len == 0 {
-            return false;
-        }
-        let Some(end) = base.checked_add(len) else {
-            return false;
-        };
-        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        let mut ranges = self.ranges();
-        let count = ranges.len();
-        if ranges.any(|(b, e)| b <= base && end <= e) {
-            return false;
-        }
-        let next = count.checked_add(1).expect("reservation count overflow");
-        let mut page = &self.first;
-        for _ in 0..count.saturating_sub(1) / N {
-            page = page.published_next();
-        }
-        let index = count % N;
-        if index == 0 && count != 0 {
-            page = page.next.get_or_init(|| Box::new(Page::new()));
-        }
-        // After an interrupted append we reuse the unpublished slot and
-        // overwrite both words before allowing readers to see either.
-        let slot = &page.slots[index];
-        slot.0.store(base, Relaxed);
-        slot.1.store(end, Relaxed);
-        self.published.store(next, Release);
-        true
-    }
-
-    #[inline]
-    fn contains(&self, at: usize, len: usize) -> bool {
-        let end = at.saturating_add(len.max(1));
-        self.ranges().any(|(b, e)| b <= at && end <= e)
-    }
-
-    #[inline]
-    fn meets(&self, at: usize, len: usize) -> bool {
-        let end = at.saturating_add(len.max(1));
-        self.ranges().any(|(b, e)| b < end && at < e)
-    }
-
-    #[cfg(any(feature = "diagnostics", test))]
-    fn parts(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
-        if from >= to {
-            return Vec::new();
-        }
-        let mut parts: Vec<_> = self
-            .ranges()
-            .filter(|&(b, e)| b < to && from < e)
-            .map(|(b, e)| (from.max(b), to.min(e)))
-            .collect();
-        parts.sort_unstable();
-        parts
-    }
+    snapshot.publish(Some(&out[..ranges.len()]));
 }
 
 /// The write-combined heap's reservations.
-static WC_HEAPS: RangeSet<HEAP_INLINE> = RangeSet::new();
+static WC_HEAPS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+/// Whether [`WC_HEAPS`] holds any range.
+static ANY_WC_HEAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether all of `[at, at + len)` lies in the write-combined heap's
 /// reservation; a `len` of 0 asks about the byte at `at`.
+#[inline]
 pub(crate) fn in_wc_heap(at: usize, len: usize) -> bool {
-    WC_HEAPS.contains(at, len)
+    if !ANY_WC_HEAP.load(Relaxed) {
+        return false;
+    }
+    let end = at.saturating_add(len.max(1));
+    if let Some(hit) = WC_HEAPS_FAST.contains_range(at, end, false) {
+        return hit;
+    }
+    WC_HEAPS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(base, n)| base <= at && end <= base.saturating_add(n))
 }
 
 /// Whether any of `[at, at + len)` lies in the write-combined heap.
+#[inline]
 pub(crate) fn meets_wc_heap(at: usize, len: usize) -> bool {
-    WC_HEAPS.meets(at, len)
+    if !ANY_WC_HEAP.load(Relaxed) {
+        return false;
+    }
+    let end = at.saturating_add(len.max(1));
+    if let Some(hit) = WC_HEAPS_FAST.overlaps_range(at, end) {
+        return hit;
+    }
+    WC_HEAPS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(base, n)| base < end && at < base.saturating_add(n))
 }
 
 /// The parts of `[from, to)` in the write-combined heap, in order.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn wc_heap_parts(from: usize, to: usize) -> Vec<(usize, usize)> {
-    WC_HEAPS.parts(from, to)
+    if !ANY_WC_HEAP.load(Relaxed) || from >= to {
+        return Vec::new();
+    }
+    let mut parts: Vec<(usize, usize)> = WC_HEAPS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|&&(base, n)| base < to && from < base + n)
+        .map(|&(base, n)| (from.max(base), to.min(base + n)))
+        .collect();
+    parts.sort_unstable();
+    parts
 }
 
 /// Whether these arguments of `XMemVirtualAlloc` are the write-combined
@@ -922,9 +1065,16 @@ pub(crate) fn is_wc_heap(kind: u32, flags: u64, protect: u32) -> bool {
 /// A reservation of `[base, base + len)` with these arguments: noted if it
 /// is the write-combined heap's.
 fn wc_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
-    if !is_wc_heap(kind, flags, protect) || !WC_HEAPS.add(base, len) {
+    if (kind, flags, protect) != WC_HEAP {
         return;
     }
+    let mut heaps = WC_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+    if heaps.iter().any(|&(b, n)| b <= base && base + len <= b + n) {
+        return;
+    }
+    heaps.push((base, len));
+    publish_len_ranges(&WC_HEAPS_FAST, &heaps);
+    ANY_WC_HEAP.store(true, Release);
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{len:#x}"),
@@ -939,24 +1089,41 @@ fn wc_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
 const GPU_COHERENT: u32 = 0x2_0000;
 
 /// The reservations whose protection carries [`GPU_COHERENT`].
-static COHERENT: RangeSet<HEAP_INLINE> = RangeSet::new();
+static COHERENT: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+/// Whether [`COHERENT`] holds any range.
+static ANY_COHERENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether all of `[at, at + len)` lies in one reservation labelled GPU
 /// coherent; a `len` of 0 asks about the byte at `at`.
+#[inline]
 pub(crate) fn in_coherent(at: usize, len: usize) -> bool {
-    COHERENT.contains(at, len)
-}
-
-fn is_coherent(protect: u32) -> bool {
-    protect & GPU_COHERENT != 0
+    if !ANY_COHERENT.load(Relaxed) {
+        return false;
+    }
+    let end = at.saturating_add(len.max(1));
+    if let Some(hit) = COHERENT_FAST.contains_range(at, end, false) {
+        return hit;
+    }
+    COHERENT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(base, n)| base <= at && end <= base.saturating_add(n))
 }
 
 /// A reservation of `[base, base + len)` with protection `protect`: noted
 /// if it is labelled GPU coherent.
 fn coherent(base: usize, len: usize, protect: u32) {
-    if is_coherent(protect) {
-        COHERENT.add(base, len);
+    if protect & GPU_COHERENT == 0 {
+        return;
     }
+    let mut all = COHERENT.write().unwrap_or_else(|e| e.into_inner());
+    if all.iter().any(|&(b, n)| b <= base && base + len <= b + n) {
+        return;
+    }
+    all.push((base, len));
+    publish_len_ranges(&COHERENT_FAST, &all);
+    ANY_COHERENT.store(true, Release);
 }
 
 /// The title's heaps committed at their reservation: the write-combined
@@ -989,8 +1156,7 @@ pub(crate) fn in_committed_heap(at: usize, len: usize) -> bool {
     let fast_n = count.min(COMMITTED_FAST_CAP);
     for slot in &COMMITTED_FAST[..fast_n] {
         let base = slot.0.load(Relaxed);
-        let n = slot.1.load(Relaxed);
-        if base <= at && end <= base + n {
+        if base <= at && end <= slot.1.load(Relaxed) {
             return true;
         }
     }
@@ -1002,7 +1168,7 @@ pub(crate) fn in_committed_heap(at: usize, len: usize) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .skip(COMMITTED_FAST_CAP)
-        .any(|&(base, n)| base <= at && end <= base + n)
+        .any(|&(base, n)| base <= at && end <= base.saturating_add(n))
 }
 
 /// A reservation of `[base, base + len)` with these arguments: noted if it
@@ -1023,7 +1189,7 @@ fn committed_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) 
     all.push((base, len));
     if idx < COMMITTED_FAST_CAP {
         COMMITTED_FAST[idx].0.store(base, Relaxed);
-        COMMITTED_FAST[idx].1.store(len, Relaxed);
+        COMMITTED_FAST[idx].1.store(base.saturating_add(len), Relaxed);
     }
     COMMITTED_COUNT.store(all.len(), std::sync::atomic::Ordering::Release);
 }
@@ -1071,6 +1237,7 @@ pub(crate) fn taken_ranges(at: usize, len: usize) -> Vec<(usize, usize)> {
 /// Sampling only after lookup could tag an old gap with a newer generation.
 /// Every ownership change publishes through the same seqlock, including
 /// pool changes, which conservatively invalidate cached gaps too.
+/// (VODKA v0.7.7 75441f2, GPL-3.0-or-later.)
 #[inline]
 pub(crate) fn taken_epoch() -> u64 {
     OWNED.fast.seq.load(Acquire)
@@ -1103,20 +1270,13 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
 /// The taken buffer at `start` is no longer the GPU's (its release, or a
 /// creation that failed). False if none was taken there.
 pub(crate) fn untake(start: usize) -> bool {
-    untake_range(start).is_some()
-}
-
-/// Removes a taken buffer starting at `start` and returns its exclusive end
-/// address so dependent subsystems (such as RT post-build slot tables) can
-/// evict entries within `[start, end)`.
-pub(crate) fn untake_range(start: usize) -> Option<usize> {
     let mut owned = OWNED.write();
-    let end = owned.remove_taken(start)?;
+    let Some(end) = owned.remove_taken(start) else { return false };
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).remove(&start);
     TAKEN_NOW[0].fetch_sub(1, Relaxed);
     TAKEN_NOW[1].fetch_sub((end - start) as u64, Relaxed);
     OWNED.fast.publish(&owned);
-    Some(end)
+    true
 }
 
 /// Taken buffers now and their bytes.
@@ -1133,14 +1293,17 @@ pub(crate) fn pool_ranges() -> Vec<(usize, usize)> {
 /// time it places the pool, the first and at every frame reset.
 static POOL_PLACEMENTS: AtomicU64 = AtomicU64::new(0);
 
-/// The reservation containing this address and the placement it belongs to.
-pub(crate) fn pool_at(address: usize) -> Option<(u64, (usize, usize))> {
-    OWNED.pool_at(address, &POOL_PLACEMENTS)
+/// How many times the title has reserved its alias pool: a reservation at
+/// addresses an earlier one had is another placement, with other pages
+/// under them.
+pub(crate) fn pool_placements() -> u64 {
+    POOL_PLACEMENTS.load(Relaxed)
 }
 
-/// All remaining reservations of one placement, including fragments after cuts.
-pub(crate) fn pool_snapshot() -> (u64, Vec<(usize, usize)>) {
-    OWNED.pool_snapshot(&POOL_PLACEMENTS)
+/// The alias pool's reservation that holds `address`.
+#[inline]
+pub(crate) fn pool_range_of(address: usize) -> Option<(usize, usize)> {
+    OWNED.pool_range_of(address)
 }
 
 /// The pages of title memory in `[from, to)` that show a physical page now,
@@ -1754,7 +1917,7 @@ pub(crate) fn into(to: usize, len: usize) {
 
 /// What still went through title memory where the GPU
 /// owns it, by kind ([`REFUSED_WORDS`]): left undone, or done as before
-/// where nothing else can be. Counted in every build, said once each.
+/// where nothing else can be. Counted in every build, each said at 1, 2, 4, 8 ....
 pub(crate) static REFUSED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 const REFUSED_WORDS: [&str; 9] = [
@@ -1764,8 +1927,8 @@ const REFUSED_WORDS: [&str; 9] = [
     "constants in it read from title memory (no room on the card for the list)",
     "title copies over it not made (no host copy)",
     "windows of title memory outside buffers made in it",
-    "windows of title memory made partly over a taken buffer (mirrored: their bytes there are title memory's)",
-    "windows of title memory already over a buffer when it was taken (mirrored as before)",
+    "asks for title memory outside buffers that reach into a taken buffer (no copy: a view there reads zeros)",
+    "windows of title memory already over a buffer when it was taken (retired for new asks; held copies age out)",
     "title copies partly over it made in title memory (a side neither wholly the GPU's nor wholly not)",
 ];
 
@@ -1778,7 +1941,9 @@ pub(crate) enum Refused {
     Constants,
     Copy,
     Window,
-    /// A window outside buffers made partly over a taken buffer.
+    /// An ask for memory outside buffers that reaches into a taken buffer:
+    /// it gets no copy. (Or a window made partly over one,
+    /// [`window_over_taken`].)
     WindowPart,
     /// A window outside buffers that lay over a buffer when it was taken.
     WindowBefore,
@@ -1787,15 +1952,29 @@ pub(crate) enum Refused {
 }
 
 /// Something of kind `kind` at `[at, at + len)` went through title memory
-/// that the GPU owns ([`REFUSED`]); said once per kind.
+/// that the GPU owns ([`REFUSED`]); of each kind the 1st, 2nd, 4th, 8th ...
+/// is said.
+/// `Refused::WindowBefore` logs at `debug!` because `shadow.rs` immediately
+/// retires overlapping non-owned loose windows when a buffer is taken (issue #266).
 pub(crate) fn refused(kind: Refused, at: usize, len: usize) {
-    if REFUSED[kind as usize].fetch_add(1, Relaxed) == 0 {
-        tracing::warn!(
-            at = format_args!("{at:#x}"),
-            len,
-            "memory the GPU owns: {} (said once; diagnostics builds count them with the reservations)",
-            REFUSED_WORDS[kind as usize]
-        );
+    if let Some(n) = crate::nth_said(&REFUSED[kind as usize]) {
+        if matches!(kind, Refused::WindowBefore) {
+            tracing::debug!(
+                n,
+                at = format_args!("{at:#x}"),
+                len,
+                "memory the GPU owns: {} (said at 1, 2, 4, 8 ...)",
+                REFUSED_WORDS[kind as usize]
+            );
+        } else {
+            tracing::warn!(
+                n,
+                at = format_args!("{at:#x}"),
+                len,
+                "memory the GPU owns: {} (said at 1, 2, 4, 8 ...)",
+                REFUSED_WORDS[kind as usize]
+            );
+        }
     }
 }
 
@@ -2056,283 +2235,33 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Barrier, mpsc};
-    use std::time::Duration;
-
-    const TIMEOUT: Duration = Duration::from_secs(10);
 
     #[test]
-    fn reservation_labels_match_only_the_wc_tuple_and_coherent_bit() {
-        assert!(is_wc_heap(0x2000_3000, 0x283, 0x2404));
-        assert!(!is_wc_heap(0x2000_2000, 0x283, 0x2404));
-        assert!(!is_wc_heap(0x2000_3000, 0x183, 0x2404));
-        assert!(!is_wc_heap(0x2000_3000, 0x283, 0x2004));
-        assert!(!is_coherent(0x2404));
-        assert!(!is_coherent(!0x2_0000));
-        assert!(is_coherent(0x2_0000));
-        assert!(is_coherent(0x2_2004));
-        assert!(is_coherent(u32::MAX));
-    }
-
-    #[test]
-    fn range_set_matches_reservation_vector_after_each_insert() {
-        fn check<const N: usize>() {
-            let set = RangeSet::<N>::new();
-            let mut old = Vec::<(usize, usize)>::new();
-            let max = usize::MAX;
-            let inputs = [
-                (12, 0), (max - 1, 2), (16, 8), (16, 8), (18, 2), (24, 8),
-                (20, 8), (12, 8), (8, 32), (0, 4), (max - 8, 8), (max, 1),
-            ];
-            for (base, len) in inputs {
-                let insert = len != 0 && base.checked_add(len).is_some_and(|end| {
-                    !old.iter().any(|&(b, n)| b <= base && end <= b + n)
-                });
-                assert_eq!(set.add(base, len), insert, "add({base}, {len})");
-                if insert {
-                    old.push((base, len));
-                }
-                assert!(set.ranges().eq(old.iter().map(|&(b, n)| (b, b + n))));
-                for at in (0..=41).chain(max - 9..=max) {
-                    for len in [0, 1, 2, 4, 8, 9, 16, 32, max] {
-                        let end = at.saturating_add(len.max(1));
-                        let inside = old.iter().any(|&(b, n)| b <= at && end <= b + n);
-                        let meets = old.iter().any(|&(b, n)| b < end && at < b + n);
-                        assert_eq!(set.contains(at, len), inside, "contains({at}, {len})");
-                        assert_eq!(set.meets(at, len), meets, "meets({at}, {len})");
-                    }
-                }
-                let windows = [(0, max), (14, 30), (21, 23), (24, 24), (32, 16), (max - 4, max)];
-                for (from, to) in windows {
-                    let mut expected = Vec::new();
-                    for &(b, n) in &old {
-                        let clipped = (from.max(b), to.min(b + n));
-                        if clipped.0 < clipped.1 {
-                            expected.push(clipped);
-                        }
-                    }
-                    expected.sort_unstable();
-                    assert_eq!(set.parts(from, to), expected);
-                }
-            }
-        }
-        check::<1>();
-        check::<2>();
-        check::<8>();
-    }
-
-    #[test]
-    fn range_set_allocates_only_on_new_page_boundaries() {
-        let set = RangeSet::<8>::new();
-        for count in 1..=17 {
-            let base = count * 16;
-            assert!(set.add(base, 8));
-            assert!(!set.add(base + 1, 7));
-            assert_eq!(set.ranges().len(), count);
-            assert!(set.contains(16, 8));
-            assert!(set.contains(base, 8));
-            assert!(!set.meets(base + 8, 8));
-            let mut page = &set.first;
-            for _ in 0..(count - 1) / 8 {
-                page = page.next.get().unwrap();
-            }
-            assert!(page.next.get().is_none(), "extra page at {count}");
-            assert!(set.ranges().eq((1..=count).map(|i| (16 * i, 16 * i + 8))));
-        }
-    }
-
-    #[test]
-    fn range_set_readers_ignore_unpublished_page_and_partial_pair() {
-        let set = Arc::new(RangeSet::<1>::new());
-        assert!(set.add(10, 10));
-        let before = set.ranges();
-        let writer = set.writer.lock().unwrap();
-        let page = set.first.next.get_or_init(|| Box::new(Page::new()));
-        let slot = &page.slots[0];
-        let check_reader = |published: bool| {
-            let start = Arc::new(Barrier::new(2));
-            let (ready, reader) = (start.clone(), set.clone());
-            let (tx, rx) = mpsc::sync_channel(1);
-            let thread = std::thread::spawn(move || {
-                ready.wait();
-                assert!(reader.contains(10, 10));
-                assert_eq!(reader.meets(20, 30), published);
-                assert_eq!(reader.contains(40, 10), published);
-                assert!(!reader.contains(60, 1));
-                tx.send(reader.parts(0, 100)).unwrap();
-            });
-            start.wait();
-            let expected = if published { &[(10, 20), (40, 50)][..] } else { &[(10, 20)][..] };
-            assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), expected);
-            thread.join().unwrap();
-        };
-        check_reader(false); // The link alone cannot extend the prefix.
-        // Simulate a stale end left by an interrupted append. Combining it
-        // with the new base would incorrectly cover address 60.
-        slot.1.store(100, Relaxed);
-        slot.0.store(40, Relaxed);
-        check_reader(false);
-        slot.1.store(50, Relaxed);
-        check_reader(false);
-        set.published.store(2, Release);
-        drop(writer);
-        assert!(before.eq([(10, 20)]));
-        check_reader(true);
-    }
-
-    #[test]
-    fn range_set_recovers_from_poison_before_publication() {
-        let set = RangeSet::<1>::new();
-        assert!(set.add(10, 10));
-        let interrupted = std::panic::catch_unwind(|| {
-            let _writer = set.writer.lock().unwrap();
-            let page = set.first.next.get_or_init(|| Box::new(Page::new()));
-            page.slots[0].0.store(30, Relaxed);
-            page.slots[0].1.store(100, Relaxed);
-            panic!("interrupted before publishing");
-        });
-        assert!(interrupted.is_err() && set.writer.is_poisoned());
-        assert!(set.ranges().eq([(10, 20)]));
-        assert!(set.add(50, 10));
-        assert!(!set.add(51, 1));
-        assert!(set.ranges().eq([(10, 20), (50, 60)]));
-        assert!(!set.meets(60, 40));
-    }
-
-    #[test]
-    fn range_set_concurrent_prefixes_are_complete_and_monotonic() {
-        const READERS: usize = 4;
-        const ROUNDS: usize = 128;
-        let set = Arc::new(RangeSet::<2>::new());
-        let start = Arc::new(Barrier::new(READERS + 2));
-        let (tx, rx) = mpsc::sync_channel(READERS + 2);
-        let mut threads = Vec::new();
-        // Each round both writers try the same interval, then add distinct
-        // partial overlaps. All intervals have equal length, so only identical
-        // attempts can be rejected, regardless of the order of the two lanes.
-        let mut oracle = Vec::new();
-        for i in 1..=ROUNDS {
-            for offset in [0, 4, 8] {
-                let base = i * 32 + offset;
-                oracle.push((base, base + 16));
-            }
-        }
-        for lane in [4, 8] {
-            let (set, start, tx) = (set.clone(), start.clone(), tx.clone());
-            threads.push(std::thread::spawn(move || {
-                start.wait();
-                let mut wins = 0;
-                for i in 1..=ROUNDS {
-                    let base = i * 32;
-                    wins += usize::from(set.add(base, 16));
-                    if i == 1 {
-                        start.wait();
-                    }
-                    assert!(set.add(base + lane, 16));
-                }
-                tx.send(wins).unwrap();
-            }));
-        }
-        for _ in 0..READERS {
-            let (set, start, tx) = (set.clone(), start.clone(), tx.clone());
-            let oracle = oracle.clone();
-            threads.push(std::thread::spawn(move || {
-                let mut prior = Vec::new();
-                let mut seen = vec![false; oracle.len()];
-                let deadline = std::time::Instant::now() + TIMEOUT;
-                start.wait();
-                // Capture an initial prefix before either writer can proceed
-                // beyond the first identical insert.
-                let first = set.ranges();
-                start.wait();
-                let mut prefix: Vec<_> = first.collect();
-                assert!(prefix.len() <= 1);
-                loop {
-                    assert!(prefix.starts_with(&prior));
-                    for pair in &prefix[prior.len()..] {
-                        let index = oracle.binary_search(pair).expect("torn or missing pair");
-                        assert!(!seen[index], "duplicate reservation");
-                        seen[index] = true;
-                        if index % 3 != 0 {
-                            assert!(seen[index - index % 3], "missing shared interval");
-                            if index >= 3 {
-                                assert!(seen[index - 3], "missing predecessor");
-                            }
-                        }
-                    }
-                    if prefix.len() == oracle.len() {
-                        break;
-                    }
-                    prior = prefix;
-                    assert!(std::time::Instant::now() < deadline);
-                    std::thread::yield_now();
-                    prefix = set.ranges().collect();
-                }
-                tx.send(0).unwrap();
-            }));
-        }
-        drop(tx);
-        let wins: usize = (0..threads.len()).map(|_| rx.recv_timeout(TIMEOUT).unwrap()).sum();
-        for thread in threads {
-            thread.join().unwrap();
-        }
-        assert_eq!(wins, ROUNDS);
-        assert_eq!(set.parts(0, usize::MAX), oracle);
-    }
-
-    #[test]
-    fn taken_epoch_advances_on_take_and_release() {
-        let base = usize::MAX - 0x40_0000;
-        let mut epoch = taken_epoch();
-        for start in [base, base + 0x2000, base + 0x1000] {
-            assert!(take(start, 0x100));
-            assert_ne!(taken_epoch(), epoch);
-            epoch = taken_epoch();
-        }
-        // Removing the interior range leaves both outer bounds unchanged.
-        // Releasing the last one clears the taken span.
-        for start in [base + 0x1000, base, base + 0x2000] {
-            assert!(untake(start));
-            assert_ne!(taken_epoch(), epoch);
-            epoch = taken_epoch();
-        }
-    }
-
-    #[test]
-    fn cached_predecessor_reuses_only_proven_ends_and_expires_on_interior_changes() {
+    fn inline_taken_matches_sorted_ranges_and_rejects_stale_snapshots() {
         let idx = OwnedIndex::new();
-        let last = std::cell::Cell::new(None);
-        let query = |end| idx.predecessor_with(idx.fast.snapshot().unwrap().seq, end, &last);
-        {
-            let mut table = idx.write();
-            assert!(table.insert_taken(10, 20));
-            assert!(table.insert_taken(40, 50));
-            idx.fast.publish(&table);
+        let mut t = idx.write();
+        for n in 1..=INLINE_TAKEN + 1 {
+            let base = n * 32;
+            let old = idx.fast.snapshot().unwrap();
+            assert!(t.insert_taken(base, base + 17));
+            idx.fast.publish(&t);
+            assert_eq!(idx.fast.probe_taken(old, base, base + 1, false), None);
+            let snap = idx.fast.snapshot().unwrap();
+            for at in [base - 1, base, base + 16, base + 17, 32, 49, 64] {
+                for end in [at + 1, at + 17, at + 33, usize::MAX] {
+                    let inline = n <= INLINE_TAKEN;
+                    assert_eq!(idx.fast.probe_taken(snap, at, end, false),
+                        inline.then(|| sorted_contains(&t.taken_sorted, at, end)));
+                    assert_eq!(idx.fast.probe_taken(snap, at, end, true),
+                        inline.then(|| sorted_overlaps(&t.taken_sorted, at, end)));
+                }
+            }
         }
-        let first = query(35).unwrap();
-        assert_eq!((first.start, first.end, first.through), (10, 20, 35));
-        // A fresh lookup at 11 would only prove the interval through 20.
-        for end in [11, 20, 21, 35] {
-            assert_eq!(query(end), Some(first));
-        }
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let mut table = idx.write();
-                assert!(table.insert_taken(25, 30));
-                idx.fast.publish(&table);
-            });
-        });
-        assert_eq!(query(35).unwrap().start, 25);
-        assert_eq!(query(25).unwrap().start, 10);
-        assert_eq!(query(41).unwrap().start, 40);
-        assert_eq!(query(40).unwrap().start, 25);
-        assert_eq!(query(10), None);
-        {
-            let mut table = idx.write();
-            assert_eq!(table.remove_taken(25), Some(30));
-            idx.fast.publish(&table);
-        }
-        assert_eq!(query(30).unwrap().start, 10);
+        assert!(t.remove_taken(32).is_some());
+        idx.fast.publish(&t);
+        let snap = idx.fast.snapshot().unwrap();
+        assert_eq!(idx.fast.probe_taken(snap, 32, 49, true), Some(false));
+        assert_eq!(idx.fast.probe_taken(snap, 64, 81, false), Some(true));
     }
 
     #[test]
@@ -2489,27 +2418,6 @@ mod tests {
         assert!(idx.fast.snapshot().is_some());
         assert!(idx.owned(0x2800, 0x1000));
         assert_eq!(idx.pool_range_of(0x2800), Some((0x1000, 0x4000)));
-    }
-
-    #[test]
-    fn a_cut_changes_the_pool_snapshot_without_a_new_placement() {
-        let idx = OwnedIndex::new();
-        let placements = AtomicU64::new(1);
-        let set = |ranges: &[(usize, usize)]| {
-            let mut table = idx.write();
-            table.map.clear();
-            table.map.extend(ranges.iter().map(|&(a, b)| (a, (b, Owner::Pool))));
-            table.recompute_bounds();
-            idx.fast.publish(&table);
-        };
-        set(&[(10, 50)]);
-        assert_eq!(idx.pool_at(15, &placements), Some((1, (10, 50))));
-        set(&[(10, 20), (30, 50)]);
-        assert_eq!(idx.pool_at(15, &placements), Some((1, (10, 20))));
-        assert_eq!(idx.pool_at(20, &placements), None);
-        assert_eq!(idx.pool_snapshot(&placements), (1, vec![(10, 20), (30, 50)]));
-        placements.store(2, Relaxed);
-        assert_eq!(idx.pool_at(30, &placements), Some((2, (30, 50))));
     }
 
     #[test]
@@ -2731,6 +2639,25 @@ mod tests {
         assert_eq!(snap.copy_u64(), Some(vec![(0x1000, 0x2000), (0x3000, 0x4000)]));
     }
 
+    #[test]
+    fn taken_epoch_advances_on_take_and_release() {
+        // Ported from VODKA v0.7.7 75441f2 (GPL-3.0-or-later).
+        let base = usize::MAX - 0x40_0000;
+        let mut epoch = taken_epoch();
+        for start in [base, base + 0x2000, base + 0x1000] {
+            assert!(take(start, 0x100));
+            assert_ne!(taken_epoch(), epoch);
+            epoch = taken_epoch();
+        }
+        // Removing the interior range leaves both outer bounds unchanged.
+        // Releasing the last one clears the taken span.
+        for start in [base + 0x1000, base, base + 0x2000] {
+            assert!(untake(start));
+            assert_ne!(taken_epoch(), epoch);
+            epoch = taken_epoch();
+        }
+    }
+
     /// `taken_ranges` bounds and `taken_gap` clipping for issue #266:
     /// mirrors of title memory must avoid taken buffers, and an ask inside
     /// one gets no window.
@@ -2791,6 +2718,60 @@ mod tests {
         assert_eq!(one.taken_gap(0x1000, 0x100), Some((0, 0x9000)));
         assert_eq!(one.taken_gap(0xB000, 0x100), Some((0xA000, usize::MAX)));
         assert_eq!(one.taken_gap(0x9500, 0x100), None);
+    }
+
+    #[test]
+    fn taken_bucket_bitmap_skips_gaps_without_false_negatives() {
+        let idx = OwnedIndex::new();
+        {
+            let mut t = idx.write();
+            assert!(t.insert_taken(0x1000_0000, 0x1000_2000));
+            assert!(t.insert_taken(0x1002_0000, 0x1002_4000));
+            assert!(t.insert_taken(0x1003_F000, 0x1004_0000));
+            idx.fast.publish(&t);
+        }
+        let snap = idx.fast.snapshot().expect("disjoint table snapshot");
+        assert!(snap.taken_bucket_bits != 0);
+        // Empty gap inside [taken_min, taken_max) clears both overlap and containment lock-free.
+        assert!(!snap.taken_bucket_may_hit(0x1000_8000, 0x1001_0000));
+        assert!(!snap.taken_bucket_may_contain(0x1000_8000, 0x1001_0000));
+        assert!(!idx.touches_taken(0x1000_8000, 0x8000));
+        assert!(!idx.in_taken(0x1000_8000, 0x8000));
+        // Span straddling an empty bucket between two occupied buffers cannot be contained.
+        assert!(snap.taken_bucket_may_hit(0x1000_1000, 0x1002_1000));
+        assert!(!snap.taken_bucket_may_contain(0x1000_1000, 0x1002_1000));
+        assert!(idx.touches_taken(0x1000_1000, 0x20000));
+        assert!(!idx.in_taken(0x1000_1000, 0x20000));
+        // Exact hits and gaps still match.
+        assert!(idx.in_taken(0x1002_1000, 0x1000));
+        assert_eq!(idx.taken_gap(0x1000_8000, 0x1000), Some((0x1000_2000, 0x1002_0000)));
+        assert_eq!(idx.taken_gap(0x0FFF_0000, 0x1000), Some((0, 0x1000_0000)));
+        assert_eq!(idx.taken_gap(0x1005_0000, 0x1000), Some((0x1004_0000, usize::MAX)));
+        assert_eq!(idx.taken_gap(0x1002_2000, 0x1000), None);
+        // Huge span (near usize::MAX) must terminate shift selection and keep hits intact.
+        {
+            let mut t = idx.write();
+            assert!(t.insert_taken(usize::MAX - 0x2000, usize::MAX));
+            idx.fast.publish(&t);
+        }
+        assert!(idx.in_taken(0x1000_0000, 0x1000));
+        assert!(idx.in_taken(usize::MAX - 0x1000, 0x1000));
+        assert_eq!(idx.taken_ranges(0x1001_0000, 0x1_8000), vec![(0x1002_0000, 0x1002_4000)]);
+        assert_eq!(idx.taken_meeting(0x1000_0000, 0x5_0000), vec![0x1003_F000, 0x1002_0000, 0x1000_0000]);
+    }
+
+    #[test]
+    fn len_range_snapshot_supports_contains_and_overlaps() {
+        let snap: RangeSnapshot<HEAP_INLINE> = RangeSnapshot::new();
+        publish_len_ranges(&snap, &[(0x1000, 0x2000), (0x5000, 0x1000)]);
+        assert_eq!(snap.contains_range(0x1000, 0x3000, false), Some(true));
+        assert_eq!(snap.contains_range(0x2800, 0x3800, false), Some(false));
+        assert_eq!(snap.overlaps_range(0x2800, 0x3800), Some(true));
+        assert_eq!(snap.overlaps_range(0x3000, 0x5000), Some(false));
+        assert_eq!(snap.overlaps_range(0x5800, 0x5900), Some(true));
+        let many: Vec<(usize, usize)> = (0..=HEAP_INLINE).map(|i| ((i + 1) * 0x1000, 0x100)).collect();
+        publish_len_ranges(&snap, &many);
+        assert_eq!(snap.overlaps_range(0x1000, 0x1100), None);
     }
 
     #[test]

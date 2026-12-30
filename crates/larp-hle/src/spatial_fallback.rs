@@ -6,24 +6,22 @@
 //! the title's initializer returns 0, leaving `manager+0x52C == 0` and running
 //! completely silent.
 //!
+//! The title passes `headphones = 1` for every endpoint, which turns a 5.1/7.1
+//! receiver into two-channel headphone output. The flag is therefore derived
+//! from the endpoint before the first call ([`effective_headphones`]);
+//! `LARP_AUDIO_HEADPHONES=auto|0|1` overrides it.
+//!
 //! Try the original initializer first. On failure, check which endpoints can
 //! enumerate spatial formats and let the title select the actual format.
 //! Retry the selected endpoint in stereo, then try other active outputs in
 //! form-factor order. A failed stereo retry restores the original flag.
 //!
-//! The title calls the initializer again every 100 ms for as long as no
-//! output starts (a playback device being removed, such as a controller's
-//! headset jack). A pass that recovers nothing is not repeated for
-//! [`RECOVERY_BACKOFF`], and the initializer is called again only on a
-//! manager its cleanup left empty (see [`may_reenter`]).
-//!
 //! Adapted from larpcity/larp v1.3.0 (#3179 and #3794).
 
 use std::cmp::Reverse;
 use std::ffi::c_void;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
 
 /// Signature of the title's spatial audio initializer (`0x1E7_F580` on 1.0.2.1).
 ///
@@ -108,6 +106,78 @@ fn headphones_flag_for_form_factor(form_factor: Option<u32>, original_headphones
     }
 }
 
+/// Parses `LARP_AUDIO_HEADPHONES`: `1` forces headphones, `0` forces speakers,
+/// and anything else (`auto`) goes by the endpoint.
+fn headphones_override(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+/// What decides whether an endpoint is worn on the head.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct EndpointKind {
+    /// `EndpointFormFactor`, if readable.
+    form_factor: Option<u32>,
+    /// `nChannels` of the shared-mode mix format, if readable.
+    channels: Option<u16>,
+}
+
+/// The `headphones` argument for an endpoint: the override, then the form
+/// factor, then speakers if the mix format has more than two channels, then
+/// the title's own value.
+fn effective_headphones(forced: Option<bool>, kind: EndpointKind, title_headphones: u32) -> u32 {
+    if let Some(forced) = forced {
+        return u32::from(forced);
+    }
+    let unknown = if kind.channels.is_some_and(|channels| channels > 2) {
+        0
+    } else {
+        title_headphones
+    };
+    headphones_flag_for_form_factor(kind.form_factor, unknown)
+}
+
+fn form_factor_name(form_factor: Option<u32>) -> &'static str {
+    match form_factor {
+        Some(0) => "RemoteNetworkDevice",
+        Some(1) => "Speakers",
+        Some(2) => "LineLevel",
+        Some(3) => "Headphones",
+        Some(4) => "Microphone",
+        Some(5) => "Headset",
+        Some(6) => "Handset",
+        Some(7) => "UnknownDigitalPassthrough",
+        Some(8) => "SPDIF",
+        Some(9) => "DigitalAudioDisplayDevice",
+        _ => "Unknown",
+    }
+}
+
+/// Logs the detected endpoint and the chosen mode, once until they change: the
+/// title repeats the call while it has no output.
+fn log_mode(forced: Option<bool>, kind: EndpointKind, headphones: bool) {
+    static LAST: Mutex<Option<(Option<bool>, EndpointKind, bool)>> = Mutex::new(None);
+    let now = Some((forced, kind, headphones));
+    let last = std::mem::replace(&mut *LAST.lock().unwrap_or_else(|e| e.into_inner()), now);
+    if last != now {
+        tracing::info!(
+            form_factor = form_factor_name(kind.form_factor),
+            form_factor_value = ?kind.form_factor,
+            channels = ?kind.channels,
+            mode = if headphones { "headphones" } else { "speakers" },
+            setting = match forced {
+                None => "auto",
+                Some(false) => "0",
+                Some(true) => "1",
+            },
+            "audio: endpoint form factor and output mode (LARP_AUDIO_HEADPHONES)"
+        );
+    }
+}
+
 /// Filters and orders active render endpoint candidates for spatial fallback.
 ///
 /// Skips:
@@ -170,128 +240,9 @@ where
 }
 
 // Only the low byte of each flag is meaningful to diagnostics. Leave the
-// full register values untouched when forwarding calls to the title.
+// full register values untouched when forwarding the title's own flags.
 fn logged_flag(raw: u32) -> u8 {
     raw as u8
-}
-
-/// The manager's count of spatial streams, and of audio rings.
-const STREAM_COUNT: usize = 0x4FC;
-const RING_COUNT: usize = 0x52C;
-
-/// The manager's stream and ring counts, or `None` for a null manager.
-///
-/// # Safety
-/// A non-null `this` is the title's audio manager (readable through
-/// `RING_COUNT + 4`), as the initializer is given it.
-unsafe fn manager_counts(this: *const c_void) -> Option<(u32, u32)> {
-    if this.is_null() {
-        return None;
-    }
-    let at = |offset: usize| {
-        // SAFETY: inside the manager, per the caller; the counts are 4-byte
-        // fields, read unaligned so no alignment is assumed of `this`.
-        unsafe { this.cast::<u8>().add(offset).cast::<u32>().read_unaligned() }
-    };
-    Some((at(STREAM_COUNT), at(RING_COUNT)))
-}
-
-/// Whether the initializer may be called again on `this`. Every failure exit
-/// of the title's initializer runs its cleanup, which zeroes both counts. A
-/// manager entered with rings left over runs into the title's ring teardown,
-/// which frees the same buffer again and again: so the fallback calls it only
-/// on a manager its cleanup left empty, and says why when it does not.
-///
-/// # Safety
-/// As [`manager_counts`].
-unsafe fn may_reenter(this: *const c_void) -> bool {
-    // SAFETY: forwarded from the caller.
-    match unsafe { manager_counts(this) } {
-        Some((0, 0)) => true,
-        Some((streams, rings)) => {
-            tracing::warn!(
-                streams,
-                rings,
-                "audio: spatial fallback stopped: the failed init left audio state behind, so the title is not called again"
-            );
-            false
-        }
-        None => {
-            tracing::warn!("audio: spatial fallback stopped: no audio manager");
-            false
-        }
-    }
-}
-
-/// How long the fallback leaves a failing initializer to the title alone
-/// after a pass that recovered nothing.
-const RECOVERY_BACKOFF: Duration = Duration::from_secs(2);
-
-/// When the last recovery pass that recovered nothing ended, and whether a
-/// pass is running now.
-#[derive(Default)]
-struct Backoff {
-    failed_at: Option<Instant>,
-    /// Set while a pass runs, so a second caller (another thread, or the
-    /// title re-entering) neither enumerates endpoints nor calls the title's
-    /// initializer alongside it.
-    in_progress: bool,
-}
-
-impl Backoff {
-    fn waiting(&self, now: Instant) -> bool {
-        self.failed_at
-            .is_some_and(|at| now.saturating_duration_since(at) < RECOVERY_BACKOFF)
-    }
-}
-
-static BACKOFF: Mutex<Backoff> = Mutex::new(Backoff { failed_at: None, in_progress: false });
-
-/// Clears [`Backoff::in_progress`] when the pass that set it ends, by return
-/// or by panic.
-struct PassRunning<'a>(&'a Mutex<Backoff>);
-
-impl Drop for PassRunning<'_> {
-    fn drop(&mut self) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).in_progress = false;
-    }
-}
-
-/// Runs a recovery `pass`, unless one is already running or one that
-/// recovered nothing ended less than [`RECOVERY_BACKOFF`] before; then
-/// returns `failure`, the title's own result. `clock` is read before and
-/// after the pass.
-fn with_backoff(
-    backoff: &Mutex<Backoff>,
-    clock: impl Fn() -> Instant,
-    failure: u32,
-    pass: impl FnOnce() -> u32,
-) -> u32 {
-    let state = || backoff.lock().unwrap_or_else(PoisonError::into_inner);
-    let running = {
-        let mut state = state();
-        if state.in_progress || state.waiting(clock()) {
-            return failure;
-        }
-        state.in_progress = true;
-        PassRunning(backoff)
-    };
-    let ret = pass();
-    let recovered = ret & 0xFF != 0;
-    state().failed_at = (!recovered).then(&clock);
-    drop(running);
-    if !recovered {
-        tracing::info!(
-            "audio: spatial fallback found no working output; the next attempt is in {} s",
-            RECOVERY_BACKOFF.as_secs()
-        );
-    }
-    ret
-}
-
-#[cfg(not(windows))]
-unsafe fn endpoint_id(_device: *mut c_void) -> Option<String> {
-    None
 }
 
 unsafe extern "system" fn hook_spatial_init(
@@ -308,43 +259,61 @@ unsafe extern "system" fn hook_spatial_init(
     // SAFETY: `ORIGINAL` holds the trampoline created by `larp_loader::detour`
     // for `SpatialInitFn`.
     let orig: SpatialInitFn = unsafe { std::mem::transmute(orig_addr) };
-
-    if logged_flag(device_changed) != 0 {
-        // Said before the title opens the new endpoint, so a fault inside
-        // that call still names the device it was given.
-        // SAFETY: the title's `IMMDevice*` (or null), live for this call.
-        let id = unsafe { endpoint_id(device) };
-        tracing::info!(
-            endpoint_id = id.as_deref().unwrap_or("<unknown>"),
-            headphones = logged_flag(headphones),
-            "audio: the title is moving its spatial output to a changed playback device"
-        );
+    let forced = headphones_override(std::env::var("LARP_AUDIO_HEADPHONES").ok().as_deref());
+    #[cfg(windows)]
+    let kind = std::panic::catch_unwind(|| {
+        // SAFETY: the title owns this IMMDevice for the duration of the call.
+        unsafe { endpoint_kind_raw(device) }
+    })
+    .unwrap_or_default();
+    #[cfg(not(windows))]
+    let kind = EndpointKind::default();
+    // SAFETY: the title's function and its live arguments.
+    unsafe {
+        init_endpoint(
+            orig,
+            forced,
+            kind,
+            this,
+            device,
+            headphones,
+            device_changed,
+            config,
+        )
     }
-    let started = Instant::now();
-    // SAFETY: forwarding the title's exact arguments to the original function.
+}
+
+/// Initializes the selected endpoint as what it is, then falls back.
+///
+/// # Safety
+/// `orig` is the title's initializer; the rest are its live arguments, with
+/// `title_headphones` the flag the title passed.
+#[allow(clippy::too_many_arguments)]
+unsafe fn init_endpoint(
+    orig: SpatialInitFn,
+    forced: Option<bool>,
+    kind: EndpointKind,
+    this: *mut c_void,
+    device: *mut c_void,
+    title_headphones: u32,
+    device_changed: u32,
+    config: *const c_void,
+) -> u32 {
+    let headphones = effective_headphones(forced, kind, title_headphones);
+    let _ = std::panic::catch_unwind(|| log_mode(forced, kind, logged_flag(headphones) != 0));
+
+    let started = std::time::Instant::now();
+    // SAFETY: forwarding the title's arguments to the original function; only
+    // the headphones flag may differ.
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };
     if ret & 0xFF != 0 {
-        BACKOFF.lock().unwrap_or_else(PoisonError::into_inner).failed_at = None;
-        let init_us = started.elapsed().as_micros() as u64;
-        #[cfg(windows)]
-        let (endpoint, spatial_formats, mix_format) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // SAFETY: the title's endpoint is borrowed for this call.
-                unsafe { win_probe::describe_selected_endpoint(device) }
-            }))
-            .unwrap_or_default();
-        #[cfg(not(windows))]
-        let (endpoint, spatial_formats, mix_format) = (None::<String>, None::<u32>, None::<String>);
         // Said each time (the start, and each change of playback device): a
         // report of missing sounds otherwise cannot tell this path from the
         // fallback below (#3794).
         tracing::info!(
             headphones = logged_flag(headphones),
             device_changed = logged_flag(device_changed),
-            init_us,
-            endpoint = endpoint.as_deref().unwrap_or("<unknown>"),
-            spatial_formats = ?spatial_formats,
-            mix_format = mix_format.as_deref().unwrap_or("<unknown>"),
+            init_us = started.elapsed().as_micros() as u64,
             "audio: the title set up its spatial output on the selected endpoint (no fallback)"
         );
         return ret;
@@ -353,20 +322,27 @@ unsafe extern "system" fn hook_spatial_init(
     // Failure path: guard against any panic unwinding across the FFI boundary.
     #[cfg(windows)]
     {
-        with_backoff(&BACKOFF, Instant::now, ret, || {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // SAFETY: inside the title's audio init call with valid arguments.
-                unsafe {
-                    recover_spatial_init(orig, this, device, headphones, device_changed, config, started)
-                }
-            })) {
-                Ok(recovered) => recovered,
-                Err(_) => {
-                    tracing::warn!("audio: panic during spatial audio fallback recovery");
-                    0
-                }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: inside the title's audio init call with valid arguments.
+            unsafe {
+                recover_spatial_init(
+                    orig,
+                    this,
+                    device,
+                    headphones,
+                    &|kind| effective_headphones(forced, kind, title_headphones),
+                    device_changed,
+                    config,
+                    started,
+                )
             }
-        })
+        })) {
+            Ok(recovered) => recovered,
+            Err(_) => {
+                tracing::warn!("audio: panic during spatial audio fallback recovery");
+                0
+            }
+        }
     }
     #[cfg(not(windows))]
     {
@@ -420,7 +396,7 @@ mod win_probe {
 
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Media::Audio::{
-        DEVICE_STATE_ACTIVE, IMMDevice, IMMDeviceEnumerator, ISpatialAudioClient,
+        DEVICE_STATE_ACTIVE, IAudioClient, IMMDevice, IMMDeviceEnumerator, ISpatialAudioClient,
         MMDeviceEnumerator, eRender,
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
@@ -429,9 +405,8 @@ mod win_probe {
     use windows::core::{GUID, Interface};
 
     use super::{
-        CandidateInfo, FORCE_STEREO_ADDR, SpatialInitFn, SpatialStep,
-        headphones_flag_for_form_factor, may_reenter, rank_fallback_candidates,
-        retry_with_force_stereo,
+        CandidateInfo, EndpointKind, FORCE_STEREO_ADDR, SpatialInitFn, SpatialStep,
+        rank_fallback_candidates, retry_with_force_stereo,
     };
 
     /// `PKEY_Device_FriendlyName`.
@@ -446,51 +421,6 @@ mod win_probe {
         pid: 0,
     };
 
-    /// # Safety
-    /// The caller supplies a live IMMDevice or null. The shared-mode mix
-    /// format describes Windows output, not the title's spatial stream.
-    pub(super) unsafe fn describe_selected_endpoint(
-        device: *mut c_void,
-    ) -> (Option<String>, Option<u32>, Option<String>) {
-        use windows::Win32::Media::Audio::IAudioClient;
-
-        // SAFETY: borrowed for this call only. GetMixFormat allocates one
-        // WAVEFORMATEX that we copy before releasing the COM allocation.
-        unsafe {
-            let Some(device) = IMMDevice::from_raw_borrowed(&device) else {
-                return Default::default();
-            };
-            let probe = probe_device(device);
-            let count = match probe.spatial {
-                SpatialStep::FormatsAvailable { format_count } => Some(format_count),
-                SpatialStep::EmptyFormats => Some(0),
-                _ => None,
-            };
-            let format = device
-                .Activate::<IAudioClient>(CLSCTX_ALL, None)
-                .and_then(|client| client.GetMixFormat())
-                .ok()
-                .filter(|p| !p.is_null())
-                .map(|p| {
-                    let f = *p;
-                    CoTaskMemFree(Some(p.cast()));
-                    mix_description(f.nChannels, f.nSamplesPerSec, f.wBitsPerSample)
-                });
-            (probe.friendly_name, count, format)
-        }
-    }
-
-    fn mix_description(channels: u16, rate: u32, bits: u16) -> String {
-        format!("{channels} ch, {rate} Hz, {bits} bit")
-    }
-
-    #[test]
-    fn selected_endpoint_diagnostics() {
-        // SAFETY: no live device is required for a null endpoint.
-        assert_eq!(unsafe { describe_selected_endpoint(std::ptr::null_mut()) }, (None, None, None));
-        assert_eq!(mix_description(8, 96_000, 32), "8 ch, 96000 Hz, 32 bit");
-    }
-
     struct DeviceProbe {
         id: Option<String>,
         friendly_name: Option<String>,
@@ -498,13 +428,53 @@ mod win_probe {
         spatial: SpatialStep,
     }
 
-    /// The endpoint id (`IMMDevice::GetId`), if readable.
+    /// Reads `PKEY_AudioEndpoint_FormFactor`.
+    fn endpoint_form_factor(device: &IMMDevice) -> Option<u32> {
+        // SAFETY: read-only property store; the PROPVARIANT is initialized by
+        // `GetValue`, read as the type it names, and cleared.
+        unsafe {
+            let store = device.OpenPropertyStore(STGM_READ).ok()?;
+            let mut val = store.GetValue(&PKEY_AUDIO_ENDPOINT_FORM_FACTOR).ok()?;
+            let inner = &val.Anonymous.Anonymous;
+            let form_factor = (inner.vt == VT_UI4).then(|| inner.Anonymous.ulVal);
+            let _ = PropVariantClear(&mut val);
+            form_factor
+        }
+    }
+
+    /// Channel count of the endpoint's shared-mode mix format.
+    fn mix_channels(device: &IMMDevice) -> Option<u16> {
+        // SAFETY: valid COM interface; the format is allocated with
+        // CoTaskMemAlloc and freed after reading. No stream is initialized.
+        unsafe {
+            let client = device.Activate::<IAudioClient>(CLSCTX_ALL, None).ok()?;
+            let format = client.GetMixFormat().ok()?;
+            let channels = (!format.is_null()).then(|| (*format).nChannels);
+            CoTaskMemFree(Some(format as *const c_void));
+            channels
+        }
+    }
+
+    /// # Safety
+    /// `device` is null or a valid COM `IMMDevice` interface pointer.
+    pub(super) unsafe fn endpoint_kind_raw(device: *mut c_void) -> EndpointKind {
+        // SAFETY: by contract.
+        match unsafe { IMMDevice::from_raw_borrowed(&device) } {
+            Some(device) => EndpointKind {
+                form_factor: endpoint_form_factor(device),
+                channels: mix_channels(device),
+            },
+            None => EndpointKind::default(),
+        }
+    }
+
+    /// Probes an `IMMDevice` for diagnostics and spatial capability.
     ///
     /// # Safety
     /// `device` must be a valid COM `IMMDevice` interface pointer.
-    unsafe fn device_id(device: &IMMDevice) -> Option<String> {
+    unsafe fn probe_device(device: &IMMDevice) -> DeviceProbe {
         // SAFETY: valid COM interface; `GetId` allocates with CoTaskMemAlloc.
-        unsafe {
+        let id = unsafe {
             device.GetId().ok().and_then(|pwstr| {
                 if pwstr.is_null() {
                     return None;
@@ -513,52 +483,20 @@ mod win_probe {
                 CoTaskMemFree(Some(pwstr.0 as *const c_void));
                 s
             })
-        }
-    }
-
-    /// The endpoint id of the title's `IMMDevice*`, if it is not null and
-    /// says one.
-    ///
-    /// # Safety
-    /// `device` is null or a valid `IMMDevice` for the duration of the call.
-    pub(super) unsafe fn endpoint_id(device: *mut c_void) -> Option<String> {
-        // SAFETY: per the caller; borrowed, so no reference is released.
-        let borrowed = unsafe { IMMDevice::from_raw_borrowed(&device) }?;
-        // SAFETY: as above.
-        unsafe { device_id(borrowed) }
-    }
-
-    /// Probes an `IMMDevice` for diagnostics and spatial capability.
-    ///
-    /// # Safety
-    /// `device` must be a valid COM `IMMDevice` interface pointer.
-    unsafe fn probe_device(device: &IMMDevice) -> DeviceProbe {
-        // SAFETY: as above.
-        let id = unsafe { device_id(device) };
+        };
 
         let mut friendly_name = None;
-        let mut form_factor = None;
         // SAFETY: read-only property store; PROPVARIANTs cleared after reading.
-        if let Ok(store) = unsafe { device.OpenPropertyStore(STGM_READ) } {
-            if let Ok(mut val) = unsafe { store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) } {
-                // SAFETY: `val` is an initialized PROPVARIANT returned by `GetValue`.
-                unsafe {
-                    let inner = &val.Anonymous.Anonymous;
-                    if inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null() {
-                        friendly_name = inner.Anonymous.pwszVal.to_string().ok();
-                    }
-                    let _ = PropVariantClear(&mut val);
+        if let Ok(store) = unsafe { device.OpenPropertyStore(STGM_READ) }
+            && let Ok(mut val) = unsafe { store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) }
+        {
+            // SAFETY: `val` is an initialized PROPVARIANT returned by `GetValue`.
+            unsafe {
+                let inner = &val.Anonymous.Anonymous;
+                if inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null() {
+                    friendly_name = inner.Anonymous.pwszVal.to_string().ok();
                 }
-            }
-            if let Ok(mut val) = unsafe { store.GetValue(&PKEY_AUDIO_ENDPOINT_FORM_FACTOR) } {
-                // SAFETY: `val` is an initialized PROPVARIANT returned by `GetValue`.
-                unsafe {
-                    let inner = &val.Anonymous.Anonymous;
-                    if inner.vt == VT_UI4 {
-                        form_factor = Some(inner.Anonymous.ulVal);
-                    }
-                    let _ = PropVariantClear(&mut val);
-                }
+                let _ = PropVariantClear(&mut val);
             }
         }
 
@@ -582,7 +520,7 @@ mod win_probe {
         DeviceProbe {
             id,
             friendly_name,
-            form_factor,
+            form_factor: endpoint_form_factor(device),
             spatial,
         }
     }
@@ -591,21 +529,20 @@ mod win_probe {
     /// force-stereo retry and active physical endpoint fallback.
     ///
     /// # Safety
-    /// Called from `hook_spatial_init` with the title's live arguments.
+    /// Called from `init_endpoint` with the title's live arguments.
+    /// `headphones` is the flag the selected endpoint was tried with, and
+    /// `headphones_for` gives the one for any other endpoint.
+    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn recover_spatial_init(
         orig: SpatialInitFn,
         this: *mut c_void,
         device: *mut c_void,
         headphones: u32,
+        headphones_for: &dyn Fn(EndpointKind) -> u32,
         device_changed: u32,
         config: *const c_void,
         started: std::time::Instant,
     ) -> u32 {
-        // SAFETY (each `may_reenter`): `this` is the title's manager, as the
-        // initializer was given it.
-        if !unsafe { may_reenter(this) } {
-            return 0;
-        }
         let force_stereo_ptr = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *mut u8;
         let mut failed_id: Option<String> = None;
 
@@ -629,9 +566,6 @@ mod win_probe {
 
             // Same-device stereo retry if ISpatialAudioClient itself works.
             if probe.spatial.ready() {
-                if !unsafe { may_reenter(this) } {
-                    return 0;
-                }
                 let ret = unsafe {
                     retry_with_force_stereo(force_stereo_ptr, || {
                         orig(this, device, headphones, device_changed, config)
@@ -698,11 +632,11 @@ mod win_probe {
         for idx in order {
             let dev = &devices[idx];
             let info = &candidates[idx];
-            let fallback_headphones = headphones_flag_for_form_factor(info.form_factor, headphones);
+            let fallback_headphones = headphones_for(EndpointKind {
+                form_factor: info.form_factor,
+                channels: mix_channels(dev),
+            });
             let raw = dev.as_raw();
-            if !unsafe { may_reenter(this) } {
-                return 0;
-            }
             // SAFETY: `dev` stays alive for the duration of `orig`; if the
             // title retains it, COM AddRef owns its reference.
             let ret = unsafe { orig(this, raw, fallback_headphones, device_changed, config) };
@@ -717,9 +651,6 @@ mod win_probe {
                     "audio: recovered spatial audio using fallback endpoint"
                 );
                 return ret;
-            }
-            if !unsafe { may_reenter(this) } {
-                return 0;
             }
             let stereo_ret = unsafe {
                 retry_with_force_stereo(force_stereo_ptr, || {
@@ -745,7 +676,7 @@ mod win_probe {
 }
 
 #[cfg(windows)]
-use win_probe::{endpoint_id, recover_spatial_init};
+use win_probe::{endpoint_kind_raw, recover_spatial_init};
 
 #[cfg(test)]
 mod tests {
@@ -779,7 +710,6 @@ mod tests {
             }
         }
         let mut calls = 0usize;
-        let _hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
         let saved = ORIGINAL.swap(init as *const () as usize, Ordering::AcqRel);
         // SAFETY: the test initializer accepts a counter and null opaque arguments.
         let result = unsafe {
@@ -796,165 +726,100 @@ mod tests {
         assert_eq!(calls, 1);
     }
 
-    /// Tests that put their own initializer behind the hook.
-    static HOOK: Mutex<()> = Mutex::new(());
-
-    /// A stand-in for the title's audio manager with the two counts set.
-    #[repr(C, align(16))]
-    struct Manager([u8; 0x540]);
-
-    fn manager(streams: u32, rings: u32) -> Manager {
-        let mut m = Manager([0; 0x540]);
-        m.0[STREAM_COUNT..STREAM_COUNT + 4].copy_from_slice(&streams.to_le_bytes());
-        m.0[RING_COUNT..RING_COUNT + 4].copy_from_slice(&rings.to_le_bytes());
-        m
+    fn kind(form_factor: Option<u32>, channels: Option<u16>) -> EndpointKind {
+        EndpointKind {
+            form_factor,
+            channels,
+        }
     }
 
     #[test]
-    fn manager_counts_read_both_fields_and_refuse_a_null_manager() {
-        let m = manager(0x0102_0304, 7);
-        // SAFETY: a full stand-in manager, or null.
-        unsafe {
-            assert_eq!(manager_counts(m.0.as_ptr().cast()), Some((0x0102_0304, 7)));
-            assert_eq!(manager_counts(std::ptr::null()), None);
-            assert!(may_reenter(manager(0, 0).0.as_ptr().cast()));
-            assert!(!may_reenter(std::ptr::null()));
-            for (streams, rings) in [(1, 0), (0, 1), (2, 3)] {
-                assert!(!may_reenter(manager(streams, rings).0.as_ptr().cast()));
+    fn auto_goes_by_form_factor_then_channels_then_the_title() {
+        let auto = |form_factor, channels, title| {
+            effective_headphones(None, kind(form_factor, channels), title)
+        };
+        // Headphones and headsets, virtual 7.1 ones included.
+        for form_factor in [Some(3), Some(5)] {
+            for channels in [None, Some(2), Some(8)] {
+                assert_eq!(auto(form_factor, channels, 0), 1);
+            }
+        }
+        // Speakers, LineLevel, passthrough, SPDIF, HDMI.
+        for form_factor in [Some(1), Some(2), Some(7), Some(8), Some(9)] {
+            for channels in [None, Some(2), Some(6), Some(8)] {
+                assert_eq!(auto(form_factor, channels, 1), 0);
+            }
+        }
+        for form_factor in [None, Some(0), Some(6), Some(10)] {
+            assert_eq!(auto(form_factor, Some(6), 1), 0);
+            for channels in [None, Some(1), Some(2)] {
+                assert_eq!(auto(form_factor, channels, 0x1234_5601), 0x1234_5601);
+                assert_eq!(auto(form_factor, channels, 0), 0);
             }
         }
     }
 
-    /// A manager the failed init left with streams or rings makes the
-    /// fallback stop before it probes, enumerates or calls the title again,
-    /// both when entered directly and behind the hook.
-    #[cfg(windows)]
     #[test]
-    fn leftover_streams_or_rings_mean_no_extra_initializer_call() {
-        static CALLS: AtomicUsize = AtomicUsize::new(0);
-        unsafe extern "system" fn failing(
+    fn the_headphones_setting_overrides_every_endpoint() {
+        assert_eq!(headphones_override(None), None);
+        for auto in ["auto", "", "yes", "2"] {
+            assert_eq!(headphones_override(Some(auto)), None);
+        }
+        assert_eq!(headphones_override(Some(" 1 ")), Some(true));
+        assert_eq!(headphones_override(Some("0")), Some(false));
+        for form_factor in [None, Some(1), Some(3), Some(5), Some(9), Some(10)] {
+            for channels in [None, Some(2), Some(6)] {
+                let kind = kind(form_factor, channels);
+                assert_eq!(
+                    effective_headphones(headphones_override(Some("1")), kind, 0),
+                    1
+                );
+                assert_eq!(
+                    effective_headphones(headphones_override(Some("0")), kind, 1),
+                    0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_call_already_has_the_derived_flag() {
+        unsafe extern "system" fn init(
+            this: *mut c_void,
             _: *mut c_void,
-            _: *mut c_void,
-            _: u32,
+            headphones: u32,
             _: u32,
             _: *const c_void,
         ) -> u32 {
-            CALLS.fetch_add(1, Ordering::SeqCst);
-            0x100
+            // SAFETY: the test passes its own list for the duration of the call.
+            unsafe { (*this.cast::<Vec<u32>>()).push(headphones) };
+            1
         }
-        for (streams, rings) in [(0, 1), (1, 0), (4, 2)] {
-            let mut m = manager(streams, rings);
-            // SAFETY: a full stand-in manager; the device is null.
+        let calls = |forced, kind, title| {
+            let mut calls: Vec<u32> = Vec::new();
+            // SAFETY: the test initializer accepts the list and null arguments.
             let ret = unsafe {
-                recover_spatial_init(
-                    failing,
-                    m.0.as_mut_ptr().cast(),
+                init_endpoint(
+                    init,
+                    forced,
+                    kind,
+                    (&raw mut calls).cast(),
                     std::ptr::null_mut(),
-                    1,
+                    title,
                     0,
                     std::ptr::null(),
-                    Instant::now(),
                 )
             };
-            assert_eq!(ret, 0);
-        }
-        assert_eq!(CALLS.load(Ordering::SeqCst), 0);
-
-        let _hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
-        let saved = ORIGINAL.swap(failing as *const () as usize, Ordering::AcqRel);
-        BACKOFF.lock().unwrap_or_else(PoisonError::into_inner).failed_at = None;
-        let mut m = manager(0, 1);
-        for _ in 0..2 {
-            // SAFETY: a full stand-in manager, a null device and config; the
-            // changed flag's low byte is 0, so no endpoint is queried.
-            let ret = unsafe {
-                hook_spatial_init(m.0.as_mut_ptr().cast(), std::ptr::null_mut(), 0, 0x100, std::ptr::null())
-            };
-            assert_eq!(ret & 0xFF, 0);
-        }
-        BACKOFF.lock().unwrap_or_else(PoisonError::into_inner).failed_at = None;
-        ORIGINAL.store(saved, Ordering::Release);
-        // Only the title's own two calls.
-        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn a_pass_that_recovers_nothing_is_not_repeated_for_two_seconds() {
-        use std::cell::Cell;
-
-        let backoff = Mutex::new(Backoff::default());
-        let t0 = Instant::now();
-        let passes = Cell::new(0);
-        let attempt = |at: Instant, result: u32| {
-            with_backoff(&backoff, || at, 0x100, || {
-                passes.set(passes.get() + 1);
-                result
-            })
+            assert_eq!(ret, 1);
+            calls
         };
-        let ms = Duration::from_millis;
-
-        // Two failures 100 ms apart: one enumeration, then the title's own
-        // failure is returned as it is.
-        assert_eq!(attempt(t0, 0), 0);
-        assert_eq!(attempt(t0 + ms(100), 0), 0x100);
-        assert_eq!(attempt(t0 + ms(1_999), 1), 0x100);
-        assert_eq!(passes.get(), 1);
-        // Tried again from two seconds on.
-        assert_eq!(attempt(t0 + RECOVERY_BACKOFF, 0), 0);
-        assert_eq!(passes.get(), 2);
-        assert_eq!(attempt(t0 + ms(4_000), 1), 1);
-        assert_eq!(passes.get(), 3);
-        // A recovery clears the wait: the next failure is tried at once.
-        assert_eq!(attempt(t0 + ms(4_100), 0), 0);
-        assert_eq!(passes.get(), 4);
-    }
-
-    /// While a pass runs, a second call (from another thread, or re-entered
-    /// from inside the pass) returns the title's failure without its own
-    /// pass; the flag is released when the pass returns or panics.
-    #[test]
-    fn a_second_call_during_a_pass_does_not_run_another() {
-        use std::sync::mpsc;
-
-        let backoff = Mutex::new(Backoff::default());
-        let t0 = Instant::now();
-        let ms = Duration::from_millis;
-
-        // Re-entered from inside the pass.
-        let nested = with_backoff(&backoff, || t0, 0x100, || {
-            with_backoff(&backoff, || t0, 0x200, || unreachable!("a nested pass ran"))
-        });
-        assert_eq!(nested, 0x200);
-        assert!(!backoff.lock().unwrap().in_progress);
-
-        // From another thread while the first pass is held open.
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let shared = &backoff;
-        let other = std::thread::scope(|scope| {
-            let first = scope.spawn(move || {
-                with_backoff(shared, || t0 + ms(10_000), 0x100, || {
-                    entered_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                    1
-                })
-            });
-            entered_rx.recv().unwrap();
-            let other = with_backoff(&backoff, || t0 + ms(10_000), 0x300, || unreachable!("passes overlapped"));
-            release_tx.send(()).unwrap();
-            assert_eq!(first.join().unwrap(), 1);
-            other
-        });
-        assert_eq!(other, 0x300);
-        assert!(!backoff.lock().unwrap().in_progress);
-
-        // A panicking pass releases the flag too; the next call runs.
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            with_backoff(&backoff, || t0 + ms(20_000), 0x100, || panic!("pass failed"))
-        }));
-        assert!(panicked.is_err());
-        assert!(!backoff.lock().unwrap_or_else(PoisonError::into_inner).in_progress);
-        assert_eq!(with_backoff(&backoff, || t0 + ms(20_000), 0x100, || 1), 1);
+        assert_eq!(calls(None, kind(Some(9), Some(6)), 1), [0]);
+        assert_eq!(calls(None, kind(Some(1), Some(6)), 1), [0]);
+        assert_eq!(calls(None, kind(Some(10), Some(6)), 1), [0]);
+        assert_eq!(calls(None, kind(Some(3), Some(2)), 0), [1]);
+        assert_eq!(calls(None, kind(Some(5), Some(2)), 0), [1]);
+        assert_eq!(calls(Some(true), kind(Some(9), Some(6)), 0), [1]);
+        assert_eq!(calls(Some(false), kind(Some(3), Some(2)), 1), [0]);
     }
 
     fn cand(

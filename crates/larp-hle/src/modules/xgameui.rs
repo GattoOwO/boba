@@ -1,3 +1,4 @@
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
 //! System dialogs a title opens (XGameUi). A profile card has nothing to
 //! show and closes at once. Text entry opens a small host dialog (title,
 //! description, default text, the length limit) on a thread of its own and
@@ -19,7 +20,7 @@ pub const PROVIDER: Guid = Guid::new(
     [0xba, 0x07, 0x35, 0xd6, 0x07, 0xdf, 0x98, 0xb0],
 );
 /// As the title (2026) asks for it; the slots it calls (0x38,
-/// 0x40, 0x88-0x98) take the public API's arguments in the 2020 order.
+/// 0x40, 0x48-0x50, 0x88-0x98) take the public API's arguments in the 2020 order.
 pub const IID_2026: Guid = Guid::new(
     0xeaf6_69df,
     0x5542,
@@ -33,6 +34,7 @@ pub const INTERFACES: &[Interface] = &[(PROVIDER, IID_2026, &OBJECT)];
 type This = *const Object;
 
 static PROFILE: u8 = 0;
+static ACHIEVEMENTS: u8 = 0;
 static TEXT: u8 = 0;
 
 extern "system" fn profile_card_async(
@@ -47,6 +49,39 @@ extern "system" fn profile_card_async(
 extern "system" fn profile_card_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
     xasync::XAsyncGetResult(block, (&raw const PROFILE).cast(), 0, none, none.cast())
+}
+
+// Adapted from larp-more-better v0.7.0, GPL-3.0-or-later (862f596).
+extern "system" fn achievements_async(
+    _: This,
+    block: *mut AsyncBlock,
+    _user: *const c_void,
+    title_id: u32,
+) -> HRESULT {
+    if !super::achievements::enabled() {
+        return missing::<9>(&OBJECT);
+    }
+    tracing::debug!(title_id, "XGameUiShowAchievementsAsync: local progress");
+    let hr = xasync::finished(block, (&raw const ACHIEVEMENTS).cast(), S_OK);
+    // Offline progress is available only for the running title.
+    if hr == S_OK && (title_id == 0 || title_id == crate::runtime::title().id) {
+        super::achievements::show_summary();
+    }
+    hr
+}
+
+extern "system" fn achievements_result(_: This, block: *mut AsyncBlock) -> HRESULT {
+    if !super::achievements::enabled() {
+        return missing::<10>(&OBJECT);
+    }
+    let none = std::ptr::null_mut();
+    xasync::XAsyncGetResult(
+        block,
+        (&raw const ACHIEVEMENTS).cast(),
+        0,
+        none,
+        none.cast(),
+    )
 }
 
 /// The title treats `E_ABORT` as cancelled and goes on; any
@@ -231,8 +266,8 @@ static VTABLE: Methods<20> = Methods([
     missing::<6> as *const (),        // 0x30
     profile_card_async as *const (),  // 0x38
     profile_card_result as *const (), // 0x40
-    missing::<9> as *const (),        // 0x48 achievements
-    missing::<10> as *const (),       // 0x50
+    achievements_async as *const (),  // 0x48 achievements
+    achievements_result as *const (), // 0x50
     missing::<11> as *const (),       // 0x58 player picker
     missing::<12> as *const (),       // 0x60
     missing::<13> as *const (),       // 0x68
@@ -243,3 +278,64 @@ static VTABLE: Methods<20> = Methods([
     text_entry_size as *const (),     // 0x90
     text_entry_result as *const (),   // 0x98
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn achievements_slots_complete_as_a_pair() {
+        const CHILD: &str = "LARP_TEST_ACHIEVEMENT_UI";
+        if std::env::var_os(CHILD).is_none() {
+            for value in ["0", "1"] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap()])
+                    .env(CHILD, value)
+                    .env("LARP_ACHIEVEMENTS", value)
+                    .output()
+                    .unwrap();
+                let log = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && log.contains("1 passed"),
+                    "{log}{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            return;
+        }
+        assert_eq!(VTABLE.0[0x48 / 8], achievements_async as *const ());
+        assert_eq!(VTABLE.0[0x50 / 8], achievements_result as *const ());
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        if std::env::var(CHILD).unwrap() == "0" {
+            assert_eq!(
+                achievements_async(&OBJECT, &mut block, std::ptr::null(), 0),
+                xasync::E_NOTIMPL
+            );
+            assert_eq!(achievements_result(&OBJECT, &mut block), xasync::E_NOTIMPL);
+            assert!(!super::super::achievements::worker_started());
+            return;
+        }
+        assert_eq!(
+            achievements_async(&OBJECT, &mut block, std::ptr::null(), 0x7952_987a),
+            S_OK
+        );
+        assert_eq!(achievements_result(&OBJECT, &mut block), S_OK);
+        // A foreign title completes without opening the current title's store.
+        assert!(!super::super::achievements::worker_started());
+        assert_eq!(
+            achievements_async(&OBJECT, &mut block, std::ptr::null(), 0),
+            S_OK
+        );
+        assert_eq!(achievements_result(&OBJECT, &mut block), S_OK);
+        assert!(super::super::achievements::worker_started());
+        assert_eq!(
+            achievements_result(&OBJECT, std::ptr::null_mut()),
+            xasync::E_INVALIDARG
+        );
+    }
+}

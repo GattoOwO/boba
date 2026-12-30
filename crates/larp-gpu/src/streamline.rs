@@ -9,7 +9,9 @@
 //! there before the swap chain is made, which is then made through
 //! Streamline's factory and is Streamline's proxy (Present, GetBuffer,
 //! ResizeBuffers and GetCurrentBackBufferIndex go through it), with frame
-//! generation on or off. The integration is Streamline's "manual hooking":
+//! generation on or off; with `LARP_SL_ON_DEMAND=1` only from the first
+//! present frame generation is asked for on ([`takes_swap_chain`]). The
+//! integration is Streamline's "manual hooking":
 //! the device and queues stay the system's; only the factory, and through
 //! it the swap chain, are Streamline's. Where it is not set up (no files,
 //! another card, an old driver) the swap chain is the system's, Reflex is
@@ -37,9 +39,8 @@
 //! carry ([`crate::reflex`]), so the constants and the present match.
 
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::{Mutex, OnceLock};
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
@@ -78,13 +79,37 @@ const BUFFER_MOTION_VECTORS: u32 = 1;
 const BUFFER_HUDLESS: u32 = 2;
 /// Streamline 2.14.16 sl_core_types.h, kBufferTypeBidirectionalDistortionField.
 const BUFFER_DISTORTION: u32 = 50;
+/// Streamline 2.14.16 sl_core_types.h, kBufferTypeUIAlpha: how much the
+/// interface covers each pixel of the picture shown, in one channel.
+const BUFFER_UI_ALPHA: u32 = 69;
 
 /// `ResourceLifecycle::eOnlyValidNow`: Streamline copies the resource on
 /// the list it is tagged with.
 const ONLY_VALID_NOW: u32 = 0;
 
+/// `ResourceLifecycle::eValidUntilPresent`: Streamline keeps a reference to
+/// the resource and reads it itself at the present, in the state tagged.
+const VALID_UNTIL_PRESENT: u32 = 1;
+
+/// How long a tagged resource keeps its contents ([`Tag::lasts`]).
+const fn lifecycle(lasts: bool) -> u32 {
+    if lasts { VALID_UNTIL_PRESENT } else { ONLY_VALID_NOW }
+}
+
+/// `DLSSGFlags::eShowOnlyInterpolatedFrame`.
+const SHOW_ONLY_GENERATED: u32 = 1 << 0;
 /// `DLSSGFlags::eRetainResourcesWhenOff`.
 const RETAIN_RESOURCES_WHEN_OFF: u32 = 1 << 3;
+
+/// `LARP_FG_ONLY_GENERATED=1` (a test aid, off unless asked for): while
+/// DLSS-G runs the title's own frames are not shown, only those it
+/// generates, so every picture taken of the screen is one of these.
+/// (`crate::capture` has none: behind a frame it reads back nothing is
+/// generated.)
+pub(crate) fn only_generated() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::renderopt::enabled("LARP_FG_ONLY_GENERATED"))
+}
 
 const INVALID_FLOAT: f32 = f32::MAX;
 
@@ -331,41 +356,64 @@ struct Api {
 unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
-/// What kept Streamline from being set up, for the advice in F10.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Cause {
-    /// Installed, but this launch kept the native swap chain.
-    NotRequested,
-    /// Its files are not in the folder.
-    Files,
-    /// `slIsFeatureSupported` refused DLSS-G with this result.
-    Unsupported(i32),
-    Other,
-}
-
-struct Refused {
-    cause: Cause,
-    why: String,
-}
-
-impl From<String> for Refused {
-    fn from(why: String) -> Self {
-        Refused { cause: Cause::Other, why }
-    }
-}
-
-impl From<&str> for Refused {
-    fn from(why: &str) -> Self {
-        why.to_owned().into()
-    }
-}
-
-static API: OnceLock<Result<Api, Refused>> = OnceLock::new();
+static API: OnceLock<Result<Api, String>> = OnceLock::new();
 
 /// Whether Streamline is set up: the swap chain is its proxy, Reflex goes
 /// through it and DLSS frame generation is there.
 pub fn active() -> bool {
     matches!(API.get(), Some(Ok(_)))
+}
+
+/// `LARP_SL_ON_DEMAND=1` (off by default): the swap chain is the system's
+/// own until DLSS frame generation is asked for. One made through Streamline
+/// is a proxy, and with frame generation off too each picture goes to a
+/// texture of the proxy's first and from there, on a queue of Streamline's
+/// that ours is held in step with, to the screen's buffer (section 18 of the
+/// DLSS-G guide, which has the swap chain made again at each change for
+/// that). The low latency mode and its markers do not go through it.
+fn on_demand() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SL_ON_DEMAND").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The swap chain in use, or being made, is the system's own although
+/// Streamline is set up ([`on_demand`]). Written under the presenter's lock.
+static PLAIN: AtomicBool = AtomicBool::new(false);
+
+const fn plain(on_demand: bool, set_up: bool, wanted: bool) -> bool {
+    on_demand && set_up && !wanted
+}
+
+/// Whether the swap chain is Streamline's proxy.
+pub(crate) fn owns_swap_chain() -> bool {
+    active() && !PLAIN.load(Relaxed)
+}
+
+/// A swap chain is about to be made: whether through Streamline. One that
+/// is stays so for the run.
+pub(crate) fn takes_swap_chain() -> bool {
+    let plain = plain(on_demand(), active(), crate::dlssfg::dlss_wanted());
+    PLAIN.store(plain, Relaxed);
+    if on_demand() {
+        tracing::info!(proxy = !plain, "Streamline: the swap chain is its proxy only for DLSS frame generation (LARP_SL_ON_DEMAND)");
+    }
+    !plain
+}
+
+/// Whether DLSS frame generation is asked for and the swap chain is the
+/// system's own: it has to be made again, through Streamline.
+pub(crate) fn wants_swap_chain() -> bool {
+    PLAIN.load(Relaxed) && crate::dlssfg::dlss_wanted()
+}
+
+/// The swap chain could not be made. Through Streamline the one before may
+/// still be on its way out: the next presents try again, and after thirty
+/// the picture goes before the generated ones.
+pub(crate) fn swap_chain_refused() {
+    static REFUSED: AtomicU32 = AtomicU32::new(0);
+    if on_demand() && owns_swap_chain() && REFUSED.fetch_add(1, Relaxed) == 30 {
+        crate::dlssfg::no_swap_chain();
+    }
 }
 
 /// Swap-chain buffer count when Streamline owns the swap chain.
@@ -390,370 +438,36 @@ fn api() -> Option<&'static Api> {
 /// is not.
 pub fn status() -> Option<String> {
     match API.get() {
-        Some(Err(refused)) => Some(refused.why.clone()),
+        Some(Err(why)) => Some(why.clone()),
         _ => None,
     }
-}
-
-/// The cause behind [`status`]. `None` while Streamline is set up, or was
-/// not tried in this run.
-pub(crate) fn refused() -> Option<Cause> {
-    API.get()?.as_ref().err().map(|refused| refused.cause)
-}
-
-/// Explicit interposer requests must still take effect before swap-chain creation.
-pub(crate) fn preload_requested() -> bool {
-    std::env::var("LARP_SL_PRELOAD").as_deref().map(str::trim) == Ok("1")
-        || std::env::var_os("LARP_MFG_UNLOCKER").is_some_and(|p| !p.is_empty())
-        || (dlss_int8_wanted() && dlss_int8_fg())
-}
-
-pub(crate) fn skip_for_fg_off() {
-    // SR and RR can use the INT8 proxy independently of frame generation.
-    load_dlss_int8();
-    API.get_or_init(|| {
-        let installed = folder().is_some_and(|d| d.join("sl.interposer.dll").is_file());
-        Err(if installed {
-            Refused { cause: Cause::NotRequested, why: "skipped at startup (frame generation off)".into() }
-        } else {
-            Refused { cause: Cause::Files, why: "sl.interposer.dll not found".into() }
-        })
-    });
 }
 
 /// Sets Streamline up for `device`: right after the host device is made,
 /// before any swap chain.
 pub(crate) fn init(device: &ID3D12Device) {
-    load_mfg_unlocker(crate::vendor::blackwell_gpu());
+    load_mfg_unlocker();
     load_dlss_int8();
     let found = API.get_or_init(|| load(device));
     match found {
+        Ok(_) if on_demand() => tracing::info!("Streamline: on; DLSS frame generation and Reflex go through it"),
         Ok(_) => tracing::info!(
             "Streamline: on; DLSS frame generation and Reflex go through it, the swap chain is its proxy"
         ),
-        Err(Refused { why, .. }) => tracing::info!(
+        Err(why) => tracing::info!(
             "Streamline: not set up ({why}); no DLSS frame generation, Reflex is the driver's own, the swap chain \
              the system's"
         ),
     }
 }
 
-fn should_skip_mfg_unlocker_on_blackwell(blackwell: bool, force: Option<&str>) -> bool {
-    blackwell
-        && !force.is_some_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "on" | "true" | "yes"
-            )
-        })
-}
-
-fn should_bypass_flip_metering(native_blackwell: bool, asked: Option<&str>) -> bool {
-    match asked.map(str::trim) {
-        None | Some("") => native_blackwell,
-        Some(v) => match v.to_ascii_lowercase().as_str() {
-            "1" | "on" | "true" | "yes" => false,
-            "0" | "off" | "false" | "no" => true,
-            _ => {
-                tracing::warn!(
-                    value = v,
-                    "LARP_SL_FLIP_METERING: unrecognized value, using platform default"
-                );
-                native_blackwell
-            }
-        },
-    }
-}
-
-/// Intercepts `NvAPI_SetFlipConfig` (`0xF3148C42`) and `NvAPI_GetFlipConfigCaps`
-/// (`0x6194B19D`) inside `sl.dlss_g.dll` so Streamline falls back to its built-in
-/// CPU pacer (`thread.pacer`) on Blackwell drivers where `nvwgf2umx.dll` faults on
-/// secondary `ID3D12CommandQueue` instances with a null flip-metering context.
-mod flip_metering {
-    use std::ffi::{CStr, c_void};
-    use std::sync::Once;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use windows_sys::Win32::Foundation::{FARPROC, HMODULE};
-    use windows_sys::Win32::System::Diagnostics::Debug::{
-        IMAGE_DIRECTORY_ENTRY_IAT, IMAGE_NT_HEADERS64, IMAGE_NT_OPTIONAL_HDR64_MAGIC,
-    };
-    use windows_sys::Win32::System::LibraryLoader::{
-        GetModuleHandleW, GetProcAddress, LoadLibraryA, LoadLibraryExW, LoadLibraryW,
-    };
-    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::ProcessStatus::{GetModuleInformation, MODULEINFO};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
-    pub(super) const NVAPI_SET_FLIP_CONFIG: u32 = 0xF314_8C42;
-    pub(super) const NVAPI_GET_FLIP_CONFIG_CAPS: u32 = 0x6194_B19D;
-
-    type NvapiQueryInterfaceFn = unsafe extern "C" fn(u32) -> *mut c_void;
-
-    static REAL_NVAPI_QI: AtomicUsize = AtomicUsize::new(0);
-
-    pub(super) fn filter_nvapi_query(
-        id: u32,
-        forward: impl FnOnce(u32) -> *mut c_void,
-    ) -> *mut c_void {
-        if id == NVAPI_SET_FLIP_CONFIG || id == NVAPI_GET_FLIP_CONFIG_CAPS {
-            static LOG: Once = Once::new();
-            LOG.call_once(|| {
-                tracing::info!(
-                    "Streamline: hardware flip metering bypassed on Blackwell; DLSS Frame Generation uses Streamline CPU pacing (LARP_SL_FLIP_METERING=1 overrides)"
-                );
-            });
-            return std::ptr::null_mut();
-        }
-        forward(id)
-    }
-
-    unsafe extern "C" fn dlssg_nvapi_query_interface(id: u32) -> *mut c_void {
-        filter_nvapi_query(id, |query_id| {
-            let real = REAL_NVAPI_QI.load(Ordering::Acquire);
-            if real == 0 {
-                return std::ptr::null_mut();
-            }
-            // SAFETY: stored from a non-null `GetProcAddress(..., "nvapi_QueryInterface")` resolution.
-            let func = unsafe { std::mem::transmute::<usize, NvapiQueryInterfaceFn>(real) };
-            // SAFETY: forwards the caller's interface ID with NVAPI's query ABI.
-            unsafe { func(query_id) }
-        })
-    }
-
-    pub(super) fn is_nvapi_query_name(proc_name: *const u8) -> bool {
-        if proc_name.is_null() || (proc_name as usize) <= usize::from(u16::MAX) {
-            return false;
-        }
-        // SAFETY: Win32 `GetProcAddress` treats non-null pointers above 0xFFFF as NUL-terminated ANSI names.
-        unsafe { CStr::from_ptr(proc_name.cast()) == c"nvapi_QueryInterface" }
-    }
-
-    pub(super) unsafe extern "system" fn dlssg_get_proc_address(
-        module: HMODULE,
-        proc_name: *const u8,
-    ) -> FARPROC {
-        // SAFETY: exact `GetProcAddress` ABI and caller arguments.
-        let resolved = unsafe { GetProcAddress(module, proc_name) };
-        let Some(real) = resolved else {
-            return None;
-        };
-        if is_nvapi_query_name(proc_name) {
-            REAL_NVAPI_QI.store(real as usize, Ordering::Release);
-            // SAFETY: function pointer cast to Win32 `FARPROC` slot representation.
-            let wrapper: unsafe extern "system" fn() -> isize = unsafe {
-                std::mem::transmute(dlssg_nvapi_query_interface as *const ())
-            };
-            return Some(wrapper);
-        }
-        Some(real)
-    }
-
-    unsafe extern "system" fn hooked_load_library_w(name: *const u16) -> HMODULE {
-        // SAFETY: exact `LoadLibraryW` ABI and caller argument.
-        let module = unsafe { LoadLibraryW(name) };
-        on_module_loaded(module);
-        module
-    }
-
-    unsafe extern "system" fn hooked_load_library_a(name: *const u8) -> HMODULE {
-        // SAFETY: exact `LoadLibraryA` ABI and caller argument.
-        let module = unsafe { LoadLibraryA(name) };
-        on_module_loaded(module);
-        module
-    }
-
-    unsafe extern "system" fn hooked_load_library_ex_w(
-        name: *const u16,
-        file: HMODULE,
-        flags: u32,
-    ) -> HMODULE {
-        // SAFETY: exact `LoadLibraryExW` ABI and caller arguments.
-        let module = unsafe { LoadLibraryExW(name, file, flags) };
-        on_module_loaded(module);
-        module
-    }
-
-    fn on_module_loaded(loaded: HMODULE) {
-        if loaded.is_null() {
-            return;
-        }
-        // SAFETY: static wide module basenames, without taking a reference.
-        let (common, dlssg) = unsafe {
-            (
-                GetModuleHandleW(windows_sys::w!("sl.common.dll")),
-                GetModuleHandleW(windows_sys::w!("sl.dlss_g.dll")),
-            )
-        };
-        if !common.is_null() && loaded == common {
-            arm_loader_imports(common);
-        }
-        if !dlssg.is_null() && loaded == dlssg {
-            patch_dlssg_module(dlssg);
-        }
-    }
-
-    pub(super) fn arm_interposer(interposer: HMODULE) {
-        if !arm_loader_imports(interposer) {
-            tracing::warn!(
-                "Streamline: could not arm sl.interposer.dll loader imports for flip-metering bypass"
-            );
-        }
-        patch_loaded_dlssg();
-    }
-
-    pub(super) fn patch_loaded_dlssg() {
-        // SAFETY: static wide module basename, without taking a reference.
-        let dlssg = unsafe { GetModuleHandleW(windows_sys::w!("sl.dlss_g.dll")) };
-        if !dlssg.is_null() {
-            patch_dlssg_module(dlssg);
-        }
-    }
-
-    fn arm_loader_imports(module: HMODULE) -> bool {
-        let mut any = false;
-        for (name, replacement) in [
-            (c"LoadLibraryW", hooked_load_library_w as *const () as usize),
-            (c"LoadLibraryExW", hooked_load_library_ex_w as *const () as usize),
-            (c"LoadLibraryA", hooked_load_library_a as *const () as usize),
-        ] {
-            if patch_kernel32_import(module, name, replacement) {
-                any = true;
-            }
-        }
-        any
-    }
-
-    fn patch_dlssg_module(dlssg: HMODULE) {
-        if !patch_kernel32_import(
-            dlssg,
-            c"GetProcAddress",
-            dlssg_get_proc_address as *const () as usize,
-        ) {
-            tracing::warn!(
-                "Streamline: could not patch GetProcAddress in sl.dlss_g.dll for flip-metering bypass"
-            );
-        }
-    }
-
-    fn swap_iat_slot(
-        address: usize,
-        expected: usize,
-        desired: usize,
-    ) -> Result<(), &'static str> {
-        let mut prior = 0u32;
-        // SAFETY: aligned pointer inside a live module's IAT.
-        if unsafe { VirtualProtect(address as _, size_of::<usize>(), PAGE_READWRITE, &mut prior) }
-            == 0
-        {
-            return Err("VirtualProtect RW failed");
-        }
-        let exchange = |from, to| {
-            // SAFETY: aligned IAT entry is writable until page protection is restored.
-            unsafe { AtomicUsize::from_ptr(address as *mut usize) }
-                .compare_exchange(from, to, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-        };
-        let changed = exchange(expected, desired);
-        let mut ignored = 0u32;
-        // SAFETY: restoring original protection on the same aligned IAT slot.
-        if unsafe { VirtualProtect(address as _, size_of::<usize>(), prior, &mut ignored) } != 0 {
-            return changed.then_some(()).ok_or("IAT slot changed concurrently");
-        }
-        if changed {
-            exchange(desired, expected);
-        }
-        // SAFETY: retry restoring original protection so an IAT page is never left writable.
-        if unsafe { VirtualProtect(address as _, size_of::<usize>(), prior, &mut ignored) } == 0 {
-            tracing::error!("Streamline: cannot restore IAT page protection after retry");
-            std::process::abort();
-        }
-        Err("VirtualProtect restore failed")
-    }
-
-    fn patch_kernel32_import(module: HMODULE, export: &CStr, replacement: usize) -> bool {
-        if module.is_null() {
-            return false;
-        }
-        let mut info = MODULEINFO::default();
-        // SAFETY: current process handle, live loaded module and local `MODULEINFO`.
-        if unsafe {
-            GetModuleInformation(
-                GetCurrentProcess(),
-                module,
-                &mut info,
-                size_of::<MODULEINFO>() as u32,
-            )
-        } == 0
-            || info.lpBaseOfDll != module
-            || info.SizeOfImage < 64
-        {
-            return false;
-        }
-        let base = module.cast::<u8>();
-        let size = info.SizeOfImage as usize;
-        // SAFETY: mapped PE DOS header fits within `SizeOfImage >= 64`.
-        let offset = unsafe { base.add(0x3c).cast::<u32>().read_unaligned() } as usize;
-        if offset.saturating_add(size_of::<IMAGE_NT_HEADERS64>()) > size {
-            return false;
-        }
-        // SAFETY: bounds-checked NT headers within the mapped image.
-        let nt = unsafe { base.add(offset).cast::<IMAGE_NT_HEADERS64>().read_unaligned() };
-        if nt.Signature != 0x4550
-            || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC
-            || nt.OptionalHeader.NumberOfRvaAndSizes <= u32::from(IMAGE_DIRECTORY_ENTRY_IAT)
-        {
-            return false;
-        }
-        let dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT as usize];
-        let start = dir.VirtualAddress as usize;
-        let end = start.saturating_add(dir.Size as usize);
-        let step = size_of::<usize>();
-        if start == 0 || end > size || !start.is_multiple_of(step) || !end.is_multiple_of(step) {
-            return false;
-        }
-        // SAFETY: `kernel32.dll` stays loaded for the lifetime of the process.
-        let kernel = unsafe { GetModuleHandleW(windows_sys::w!("kernel32.dll")) };
-        if kernel.is_null() {
-            return false;
-        }
-        // SAFETY: live `kernel32.dll` and NUL-terminated export name.
-        let Some(original) = (unsafe { GetProcAddress(kernel, export.as_ptr().cast()) }) else {
-            return false;
-        };
-        let original = original as usize;
-        let mut matched = false;
-        for slot_rva in (start..end).step_by(step) {
-            // SAFETY: aligned pointer inside the bounds-checked IAT directory.
-            let ptr = unsafe { base.add(slot_rva).cast::<usize>() };
-            // SAFETY: Windows loader initialized the IAT before returning the module.
-            let current = unsafe { ptr.read() };
-            if current == replacement {
-                matched = true;
-            } else if current == original && swap_iat_slot(ptr as usize, original, replacement).is_ok()
-            {
-                matched = true;
-            }
-        }
-        matched
-    }
-}
-
 /// Loads the DLL requested by the user for the life of the process. Title
 /// startup calls this before creating an NVIDIA device. `init` also calls
 /// it before `slInit`.
-pub(crate) fn load_mfg_unlocker(blackwell: bool) {
+pub(crate) fn load_mfg_unlocker() {
     static LOAD: std::sync::Once = std::sync::Once::new();
     LOAD.call_once(|| {
         let Some(path) = std::env::var_os("LARP_MFG_UNLOCKER").filter(|p| !p.is_empty()) else { return };
-        if should_skip_mfg_unlocker_on_blackwell(
-            blackwell,
-            std::env::var("LARP_MFG_UNLOCKER_FORCE").ok().as_deref(),
-        ) {
-            tracing::info!(
-                "MFG Unlocker: not loaded; RTX 50 supports Multi-Frame Generation natively (LARP_MFG_UNLOCKER_FORCE=1 overrides)"
-            );
-            return;
-        }
         if dlss_int8_wanted() && dlss_int8_fg() {
             tracing::info!(
                 "MFG Unlocker: not loaded; DLSS INT8 provides frame generation (the two crash together; LARP_DLSS_INT8_FG)"
@@ -783,6 +497,7 @@ pub(crate) fn load_mfg_unlocker(blackwell: bool) {
 /// The MFG Unlocker's DLL is loaded ([`load_mfg_unlocker`]).
 static MFG_UNLOCKER_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+// VODKA v0.7.7 #3123 (GPL-3.0-or-later).
 /// Raw residency, independent of the generated-frame multiplier policy.
 pub(crate) fn mfg_unlocker_resident() -> bool {
     MFG_UNLOCKER_LOADED.load(Relaxed)
@@ -791,6 +506,7 @@ pub(crate) fn mfg_unlocker_resident() -> bool {
 /// The DLSS INT8 proxy DLL was loaded with its frame-generation hook enabled.
 static DLSS_INT8_FG_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+// Adapted from VODKA v0.8.0 (GPL-3.0-or-later).
 /// Whether a non-native DLSS-G unlocker (MFG Unlocker or DLSS INT8 FG proxy)
 /// is resident in this process. Native RTX 40/50 DLSS-G returns false.
 pub(crate) fn dlss_fg_unlocker_active() -> bool {
@@ -830,25 +546,50 @@ fn dlss_int8_modes(value: &str) -> Result<Option<(&'static str, &'static str)>, 
 /// unloads its plugins and a stale sl.common callback left in
 /// nvngx_dlss.dll crashes the first DLSS call. So when both are asked for,
 /// the package does frame generation and the Unlocker is not loaded.
-/// `LARP_DLSS_INT8_FG=1`/`0` overrides that choice.
-fn dlss_int8_fg() -> bool {
-    match std::env::var("LARP_DLSS_INT8_FG").as_deref().map(str::trim) {
-        Ok("1") => true,
-        Ok("0") => false,
-        _ => std::env::var_os("LARP_MFG_UNLOCKER").is_some_and(|p| !p.is_empty()),
+/// `LARP_DLSS_INT8_FG=1`/`0` overrides that choice. Its XeSS engine
+/// ([`dlss_int8_xess`]) is asked for to generate frames, so it counts as well.
+pub(crate) fn dlss_int8_fg() -> bool {
+    let var = |name| std::env::var(name).ok();
+    let unlocker = std::env::var_os("LARP_MFG_UNLOCKER").is_some_and(|p| !p.is_empty());
+    int8_generates(var("LARP_DLSS_INT8_FG").as_deref(), unlocker || dlss_int8_xess(var("LARP_DLSS_INT8_FG_ENGINE").as_deref()))
+}
+
+fn int8_generates(said: Option<&str>, otherwise: bool) -> bool {
+    match said.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => otherwise,
     }
 }
 
+/// `LARP_DLSS_INT8_FG_ENGINE=xess`: the package generates with Intel's XeSS-FG
+/// model on the Tensor Cores, up to 4x, in place of DLSS-G's (sdli1995's
+/// `[FrameGeneration] Engine=XeSS`). Anything else is the package's own DLSS.
+fn dlss_int8_xess(engine: Option<&str>) -> bool {
+    engine.is_some_and(|v| v.trim().eq_ignore_ascii_case("xess"))
+}
+
+/// `LARP_XEMFG=1`: the MFG Unlocker is to generate with Intel's XeSS
+/// ("XeMFG standalone"), which it does on cards of any maker.
+pub(crate) fn xemfg_wanted() -> bool {
+    std::env::var("LARP_XEMFG").is_ok_and(|v| v.trim() == "1")
+}
+
 /// Whether `LARP_DLSS_INT8` asks for a mode (the proxy will be loaded).
-fn dlss_int8_wanted() -> bool {
+pub(crate) fn dlss_int8_wanted() -> bool {
     std::env::var("LARP_DLSS_INT8").ok().is_some_and(|v| matches!(dlss_int8_modes(&v), Ok(Some(_))))
 }
 
-fn dlss_int8_ini(sr_mode: &str, rr_mode: &str, fg: bool) -> String {
+/// `xess`: its engine for frame generation ([`dlss_int8_xess`]). Without it the
+/// file names none, and the package takes DLSS.
+fn dlss_int8_ini(sr_mode: &str, rr_mode: &str, fg: bool, xess: bool) -> String {
     let enabled = u8::from(fg);
+    // (Three generated frames, 4x, are the engine's most: with more it makes none.)
+    let engine = if fg && xess { "[FrameGeneration]\nEngine=XeSS\nMaxGeneratedFrames=3\n\n" } else { "" };
     format!(
         "; Generated by VODKA from LARP_DLSS_INT8\n\
          [General]\nEnabled={enabled}\n\n\
+         {engine}\
          [SuperResolution]\nMode={sr_mode}\n\n\
          [RayReconstruction]\nMode={rr_mode}\n\n\
          [Logging]\nLevel=2\nDirectory=dlssg_sm86\\logs\n"
@@ -888,8 +629,18 @@ pub(crate) fn load_dlss_int8() {
             );
             return;
         }
+        // Without its kernels the engine refuses every generated frame.
+        let kernels = dir.join("dlssg_sm86").join("xefg").join("xefg_kernels.dll");
+        let asked = dlss_int8_xess(std::env::var("LARP_DLSS_INT8_FG_ENGINE").ok().as_deref());
+        let xess = asked && kernels.is_file();
+        if asked && !xess {
+            tracing::warn!(
+                missing = %kernels.display(),
+                "DLSS INT8: frame generation stays with DLSS; install the DLSS INT8 runtime package again for its XeSS engine"
+            );
+        }
         let ini = dir.join("dlssg_sm86.ini");
-        if let Err(error) = std::fs::write(&ini, dlss_int8_ini(sr_mode, rr_mode, dlss_int8_fg())) {
+        if let Err(error) = std::fs::write(&ini, dlss_int8_ini(sr_mode, rr_mode, dlss_int8_fg(), xess)) {
             tracing::warn!(path = %ini.display(), %error, "DLSS INT8: could not write the runtime configuration");
             return;
         }
@@ -904,7 +655,8 @@ pub(crate) fn load_dlss_int8() {
             if fg {
                 DLSS_INT8_FG_LOADED.store(true, Relaxed);
             }
-            tracing::info!(path = %dll.display(), sr_mode, rr_mode, frame_generation = fg, "DLSS INT8: DLL loaded");
+            let engine = if xess { "XeSS" } else { "DLSS" };
+            tracing::info!(path = %dll.display(), sr_mode, rr_mode, frame_generation = fg, engine, "DLSS INT8: DLL loaded");
         }
     });
 }
@@ -976,12 +728,12 @@ pub(crate) fn support_error(result: i32) -> String {
     format!("{SUPPORT_RESULT}{result} - {advice}")
 }
 
-fn load(device: &ID3D12Device) -> Result<Api, Refused> {
+fn load(device: &ID3D12Device) -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let dir = folder().ok_or("no folder for its files")?;
     let interposer = dir.join("sl.interposer.dll");
     if !interposer.is_file() {
-        return Err(Refused { cause: Cause::Files, why: format!("no {}", interposer.display()) });
+        return Err(format!("no {}", interposer.display()));
     }
     verify_signature(&interposer)?;
     if !crate::host::on_wine() {
@@ -1003,14 +755,7 @@ fn load(device: &ID3D12Device) -> Result<Api, Refused> {
     // SAFETY: a terminated full path to a signed library.
     let module = unsafe { LoadLibraryW(path.as_ptr()) };
     if module.is_null() {
-        return Err(format!("{} would not load", interposer.display()).into());
-    }
-    let bypass_flip_metering = should_bypass_flip_metering(
-        !crate::host::on_wine() && crate::vendor::blackwell_gpu(),
-        std::env::var("LARP_SL_FLIP_METERING").ok().as_deref(),
-    );
-    if bypass_flip_metering {
-        flip_metering::arm_interposer(module);
+        return Err(format!("{} would not load", interposer.display()));
     }
     let export = |name: &CStr| {
         // SAFETY: a loaded module and a terminated name.
@@ -1077,11 +822,11 @@ fn load(device: &ID3D12Device) -> Result<Api, Refused> {
     // pointers for the run).
     let result = unsafe { sl_init(&preferences, SDK_VERSION) };
     if result != 0 {
-        return Err(format!("slInit: result {result} (sl_result.h)").into());
+        return Err(format!("slInit: result {result} (sl_result.h)"));
     }
     // From here Streamline is initialised: all of it is there, or it is
     // shut down again and the run goes on without it.
-    let set_up = || -> Result<Api, Refused> {
+    let set_up = || -> Result<Api, String> {
         // Frame generation on this card, system and driver, before anything
         // is made for it: the card the host device is on.
         // SAFETY: the host device.
@@ -1095,18 +840,12 @@ fn load(device: &ID3D12Device) -> Result<Api, Refused> {
         // SAFETY: an adapter description of the SDK's layout, alive for the call.
         let result = unsafe { supported(FEATURE_DLSS_G, &adapter) };
         if result != 0 {
-            return Err(Refused { cause: Cause::Unsupported(result), why: support_error(result) });
-        }
-        if bypass_flip_metering {
-            flip_metering::patch_loaded_dlssg();
+            return Err(support_error(result));
         }
         // SAFETY: the host device, which lives as long as the process.
         let result = unsafe { set_device(device.as_raw()) };
-        if bypass_flip_metering {
-            flip_metering::patch_loaded_dlssg();
-        }
         if result != 0 {
-            return Err(format!("slSetD3DDevice: result {result}").into());
+            return Err(format!("slSetD3DDevice: result {result}"));
         }
         let function = |feature: u32, name: &CStr| {
             let mut f = std::ptr::null_mut();
@@ -1319,6 +1058,41 @@ pub(crate) fn upgrade_factory(factory: &IDXGIFactory2) -> Option<IDXGIFactory2> 
     Some(upgraded)
 }
 
+/// The system's interface behind one of Streamline's, borrowed: it lives as long as `proxy` does. `None` without
+/// Streamline, or for something that is not its own.
+pub(crate) fn native(proxy: *mut c_void) -> Option<*mut c_void> {
+    use windows::core::{IUnknown, IUnknown_Vtbl, Interface};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    api()?;
+    // SAFETY: terminated names; the export has this signature in the SDK's `sl_core_api.h`.
+    let get = unsafe {
+        let module = GetModuleHandleW(windows::core::w!("sl.interposer.dll").as_ptr());
+        let export = GetProcAddress(module, c"slGetNativeInterface".as_ptr().cast())?;
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32>(export)
+    };
+    let ask = || {
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: a live interface and a writable local.
+        let result = unsafe { get(proxy, &mut raw) };
+        (result == 0 && !raw.is_null()).then_some(raw)
+    };
+    // SAFETY: a live interface pointer.
+    let references = |raw: *mut c_void| unsafe {
+        let table = &**(raw as *const *const IUnknown_Vtbl);
+        (table.AddRef)(raw);
+        (table.Release)(raw)
+    };
+    let raw = ask()?;
+    let one = references(raw);
+    let _ = ask()?;
+    // Each call hands out a reference in the SDK as it is now; given back, or the swap chain would outlive its window.
+    for _ in 0..if references(raw) > one { 2 } else { 0 } {
+        // SAFETY: a reference `ask` was given.
+        drop(unsafe { IUnknown::from_raw(raw) });
+    }
+    (raw != proxy).then_some(raw)
+}
+
 fn token(api: &Api, frame: u64) -> Option<Token> {
     let index = (frame as u32).max(1);
     let mut token: Token = std::ptr::null();
@@ -1345,6 +1119,22 @@ fn said(call: &'static str, result: i32) {
     }
 }
 
+/// A mode-only caller can supply the explicit frame-rate override. Use
+/// the settings parser's range and the clock's nearest-microsecond rule.
+#[allow(dead_code)]
+fn override_interval_us(fps: Option<&str>) -> u32 {
+    match fps.and_then(|s| s.trim().parse::<u32>().ok()) {
+        Some(n @ 1..=1000) => (1_000_000 + n / 2) / n,
+        _ => 0,
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn reflex_mode(mode: u32) -> bool {
+    let fps = std::env::var("LARP_FRAME_RATE").ok();
+    reflex_mode_with_limit(mode, override_interval_us(fps.as_deref()))
+}
+
 fn parse_markers_opt(value: Option<&str>) -> bool {
     value.is_some_and(|v| {
         let v = v.trim();
@@ -1352,25 +1142,48 @@ fn parse_markers_opt(value: Option<&str>) -> bool {
     })
 }
 
-/// Match NVIDIA Streamline's `sl_reflex.h` default and `recompdev/tequila`
-/// 0704de8a7e (GPL-3.0). Using markers for optimization is diagnostic opt-in.
-pub(crate) fn markers_to_optimize() -> bool {
+/// VODKA v0.8.0 #4108 (GPL-3.0-or-later): match NVIDIA Streamline's
+/// `sl_reflex.h` default. Letting the driver optimize from the title's markers
+/// is opt-in (`LARP_SL_REFLEX_MARKERS_OPT=1`), and never with DLSS FG.
+fn markers_to_optimize() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| parse_markers_opt(std::env::var("LARP_SL_REFLEX_MARKERS_OPT").ok().as_deref()))
+    *ENABLED.get_or_init(|| {
+        let on = parse_markers_opt(std::env::var("LARP_SL_REFLEX_MARKERS_OPT").ok().as_deref());
+        tracing::info!(
+            on,
+            unlocker = dlss_fg_unlocker_active(),
+            "Reflex: driver optimization from the title's markers (LARP_SL_REFLEX_MARKERS_OPT)"
+        );
+        on
+    })
 }
 
-/// Reflex's mode through Streamline: 0 off, 1 low latency, 2 with boost.
-/// False if Streamline refused it.
-pub(crate) fn reflex_mode(mode: u32, frame_limit_us: u32) -> bool {
-    let Some(api) = api() else { return false };
-    let options = ReflexOptions {
+/// `fg`: DLSS frame generation is on. The driver then neither optimizes from
+/// the title's markers, which follow its 60 Hz simulation and held the
+/// generated output with it, nor gets a limit (`crate::reflex`).
+/// `markers_opt`: [`markers_to_optimize`].
+fn reflex_options(mode: u32, interval_us: u32, switch: Option<&str>, fg: bool, markers_opt: bool) -> ReflexOptions {
+    let disabled = switch.is_some_and(|v| {
+        ["0", "off", "false", "no"].iter().any(|k| v.trim().eq_ignore_ascii_case(k))
+    });
+    ReflexOptions {
         base: Base::new(Guid(0xf03af81a, 0x6d0b, 0x4902, [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34]), 1),
         mode,
-        frame_limit_us,
-        use_markers_to_optimize: markers_to_optimize(),
+        frame_limit_us: if mode == 0 || disabled { 0 } else { interval_us },
+        use_markers_to_optimize: markers_opt && !fg,
         virtual_key: 0,
         id_thread: 0,
-    };
+    }
+}
+
+/// Send both fields together, including an interval-only change. The limit
+/// caps the frames presented, generated ones included, so with DLSS-G the
+/// caller gives 0 (`crate::reflex`). The caller serializes changes to the
+/// driver's mode.
+pub(crate) fn reflex_mode_with_limit(mode: u32, interval_us: u32) -> bool {
+    let Some(api) = api() else { return false };
+    let switch = std::env::var("LARP_REFLEX_FRAME_LIMIT").ok();
+    let options = reflex_options(mode, interval_us, switch.as_deref(), crate::dlssfg::dlss_wanted(), markers_to_optimize());
     // SAFETY: options of the SDK's layout, alive for the call.
     let result = unsafe { (api.reflex_set_options)(&options) };
     said("slReflexSetOptions", result);
@@ -1415,13 +1228,62 @@ pub(crate) struct Tag<'a> {
     pub texture: &'a ID3D12Resource,
     pub state: u32,
     pub extent: Extent,
+    /// It keeps its contents and `state` until the frames made from it at
+    /// the present are done: Streamline reads it there instead of copying
+    /// it now.
+    pub lasts: bool,
+}
+
+/// Whether a texture `width` x `height` holds a non-empty `extent`: a tag
+/// past its texture, or of nothing, is one Streamline cannot use.
+const fn extent_fits(width: u64, height: u32, extent: Extent) -> bool {
+    extent.width != 0
+        && extent.height != 0
+        && (extent.left as u64) + (extent.width as u64) <= width
+        && (extent.top as u64) + (extent.height as u64) <= height as u64
+}
+
+impl Tag<'_> {
+    fn fits(&self) -> bool {
+        // SAFETY: a live texture of ours.
+        let desc = unsafe { self.texture.GetDesc() };
+        extent_fits(desc.Width, desc.Height, self.extent)
+    }
 }
 
 /// Tags frame `frame`'s depth, motion vectors and (if there is one) its
 /// HUD-less picture on `list`, which runs before its present: Streamline
-/// copies each there.
-pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>, distortion: Option<Tag>) -> bool {
+/// copies each there, but for those that last ([`Tag::lasts`]). Depth or
+/// motion vectors that cannot be tagged are not
+/// given at all (false: the caller has DLSS-G off for the present, so
+/// Streamline never looks for a `kBufferTypeDepth` or
+/// `kBufferTypeMotionVectors` the frame lacks); an optional input that
+/// cannot be is left out. `cover`: how much the interface covers of the
+/// HUD-less picture; with both, DLSS-G moves the two apart ([`APART`]).
+pub(crate) fn tag(
+    frame: u64,
+    list: &ID3D12GraphicsCommandList,
+    depth: Tag,
+    vectors: Tag,
+    hudless: Option<Tag>,
+    cover: Option<Tag>,
+    distortion: Option<Tag>,
+) -> bool {
     let Some(api) = api() else { return false };
+    if !depth.fits() || !vectors.fits() {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                depth = format_args!("{}x{}", depth.extent.width, depth.extent.height),
+                vectors = format_args!("{}x{}", vectors.extent.width, vectors.extent.height),
+                "Streamline: depth or motion vectors outside their texture; DLSS-G off for such frames (said once)"
+            );
+        }
+        return false;
+    }
+    let hudless = hudless.filter(Tag::fits);
+    let cover = cover.filter(|cover| hudless.is_some() && cover.fits());
+    let distortion = distortion.filter(Tag::fits);
     let Some(token) = token(api, frame) else { return false };
     let resource = |t: &Tag| {
         // SAFETY: a live texture of ours.
@@ -1446,12 +1308,13 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
         }
     };
     let mut inputs = [
-        Some((resource(&depth), BUFFER_DEPTH, depth.extent)),
-        Some((resource(&vectors), BUFFER_MOTION_VECTORS, vectors.extent)),
-        hudless.as_ref().map(|h| (resource(h), BUFFER_HUDLESS, h.extent)),
-        distortion.as_ref().map(|d| (resource(d), BUFFER_DISTORTION, d.extent)),
+        Some((resource(&depth), BUFFER_DEPTH, depth.extent, depth.lasts)),
+        Some((resource(&vectors), BUFFER_MOTION_VECTORS, vectors.extent, vectors.lasts)),
+        hudless.as_ref().map(|h| (resource(h), BUFFER_HUDLESS, h.extent, h.lasts)),
+        cover.as_ref().map(|c| (resource(c), BUFFER_UI_ALPHA, c.extent, c.lasts)),
+        distortion.as_ref().map(|d| (resource(d), BUFFER_DISTORTION, d.extent, d.lasts)),
     ];
-    let mut tags = std::array::from_fn::<ResourceTag, 4, _>(|_| ResourceTag {
+    let mut tags = std::array::from_fn::<ResourceTag, 5, _>(|_| ResourceTag {
         base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
         resource: std::ptr::null_mut(),
         kind: 0,
@@ -1459,12 +1322,12 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
         extent: Extent::default(),
     });
     let mut count = 0usize;
-    for (r, kind, extent) in inputs.iter_mut().flatten() {
+    for (r, kind, extent, lasts) in inputs.iter_mut().flatten() {
         tags[count] = ResourceTag {
             base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
             resource: r,
             kind: *kind,
-            lifecycle: ONLY_VALID_NOW,
+            lifecycle: lifecycle(*lasts),
             extent: *extent,
         };
         count += 1;
@@ -1474,61 +1337,30 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
     // an open list of ours.
     let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count as u32, list.as_raw()) };
     said("slSetTagForFrame", result);
+    if result == 0 && cover.is_some() {
+        APART.store(true, Relaxed);
+    }
     result == 0
 }
 
-// Adapted from larp-more-better v0.8.0 (b72e757d06, GPL-3.0-or-later).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DlssgFormats {
-    color: u32,
-    mvec: u32,
-    depth: u32,
-    hudless: u32,
-    ui: u32,
+/// Whether DLSS-G is asked to move the interface apart from the scene
+/// (`enableUserInterfaceRecomposition`): from the first frame that had a
+/// HUD-less picture and the interface's cover until there is no cover any
+/// more ([`no_cover`]). Not frame by frame: a change makes the feature anew.
+static APART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The interface's cover is given with no frame from here on, until
+/// [`tag`] has one again.
+pub(crate) fn no_cover() {
+    APART.store(false, Relaxed);
 }
 
-pub(crate) fn normalize_dlssg_formats(color: DXGI_FORMAT, mvec: DXGI_FORMAT, depth: DXGI_FORMAT) -> DlssgFormats {
-    use windows::Win32::Graphics::Dxgi::Common::*;
-    let color = match color {
-        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
-        DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
-        DXGI_FORMAT_B8G8R8A8_TYPELESS => DXGI_FORMAT_B8G8R8A8_UNORM,
-        DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
-        other if other.0 > 0 => other,
-        _ => DXGI_FORMAT_R8G8B8A8_UNORM,
-    };
-    let mvec = match mvec {
-        DXGI_FORMAT_R32G32_TYPELESS => DXGI_FORMAT_R32G32_FLOAT,
-        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
-        DXGI_FORMAT_R32G32B32A32_TYPELESS => DXGI_FORMAT_R32G32B32A32_FLOAT,
-        DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
-        other if other.0 > 0 => other,
-        _ => DXGI_FORMAT_R16G16_FLOAT,
-    };
-    let depth = match depth {
-        DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_FLOAT,
-        DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS => DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
-        DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_R24_UNORM_X8_TYPELESS => DXGI_FORMAT_D24_UNORM_S8_UINT,
-        DXGI_FORMAT_R16_TYPELESS => DXGI_FORMAT_D16_UNORM,
-        other if other.0 > 0 => other,
-        _ => DXGI_FORMAT_D32_FLOAT,
-    };
-    // The HUD-less target matches the back buffer. No UI texture is tagged.
-    DlssgFormats {
-        color: color.0 as u32,
-        mvec: mvec.0 as u32,
-        depth: depth.0 as u32,
-        hudless: color.0 as u32,
-        ui: DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32,
-    }
-}
+/// The DLSS-G options last given ([`options_key`]): 0 for none yet.
+static GIVEN: AtomicU32 = AtomicU32::new(0);
 
-// Present and resize serialize SDK calls. Snapshot the mode and formats as
-// one value without holding the lock across Streamline callbacks.
-static GIVEN: Mutex<(u32, Option<DlssgFormats>)> = Mutex::new((0, None));
-
-fn given() -> std::sync::MutexGuard<'static, (u32, Option<DlssgFormats>)> {
-    GIVEN.lock().unwrap_or_else(|e| e.into_inner())
+/// 1 + mode * 8 + frames generated, and 16 more with the interface apart.
+const fn options_key(on: bool, count: u32, apart: bool) -> u32 {
+    1 + (apart as u32) * 16 + (on as u32) * 8 + count
 }
 
 /// If Streamline rejected a higher requested `num_frames_to_generate` (e.g.
@@ -1543,19 +1375,12 @@ pub(crate) fn stepped_down_max() -> Option<u32> {
     (cap > 0).then_some(cap)
 }
 
-// Preserve the existing on and pause keys. Releasing after a pause must
-// reach Streamline even when the mode and generated count did not change.
-fn dlssg_key(on: bool, count: u32, retain: bool) -> u32 {
-    1 + count + u32::from(on) * 8 + u32::from(!on && !retain) * 16
-}
-
-/// DLSS-G on with the tagged formats, or off (`None`) using the last formats,
-/// for the presents after this; given only where it changes. Temporary pauses retain
-/// resources for a fast restart. Leaving DLSS-G releases them.
+/// DLSS-G on (`count` frames generated to each of the title's) or off,
+/// for the presents after this; given only where it changes. Its resources
+/// are kept while it is off, so it comes back without a stall.
 /// Returns `Some(active_count)` on success (possibly stepped down to what the
 /// card supports), or `None` if Streamline refused even 1 generated frame.
-pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> Option<u32> {
-    let on = formats.is_some();
+pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
     let api = api()?;
     let requested = count.max(1);
     let effective = if on {
@@ -1564,11 +1389,9 @@ pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> 
     } else {
         requested
     };
-    let key = dlssg_key(on, effective, retain);
-    let (last_key, last_formats) = *given();
-    let formats = formats.or(last_formats)
-        .unwrap_or_else(|| normalize_dlssg_formats(DXGI_FORMAT(0), DXGI_FORMAT(0), DXGI_FORMAT(0)));
-    if last_key == key && last_formats == Some(formats) {
+    let apart = APART.load(Relaxed);
+    let key = options_key(on, effective, apart);
+    if GIVEN.load(Relaxed) == key {
         return Some(effective);
     }
     let viewport = viewport();
@@ -1578,7 +1401,7 @@ pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> 
             base: Base::new(Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]), 5),
             mode: u32::from(on),
             num_frames_to_generate: try_count,
-            flags: if retain { RETAIN_RESOURCES_WHEN_OFF } else { 0 },
+            flags: RETAIN_RESOURCES_WHEN_OFF | if only_generated() { SHOW_ONLY_GENERATED } else { 0 },
             dynamic_res_width: 0,
             dynamic_res_height: 0,
             num_back_buffers: 0,
@@ -1586,15 +1409,15 @@ pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> 
             mvec_depth_height: 0,
             color_width: 0,
             color_height: 0,
-            color_buffer_format: formats.color,
-            mvec_buffer_format: formats.mvec,
-            depth_buffer_format: formats.depth,
-            hudless_buffer_format: formats.hudless,
-            ui_buffer_format: formats.ui,
+            color_buffer_format: 0,
+            mvec_buffer_format: 0,
+            depth_buffer_format: 0,
+            hudless_buffer_format: 0,
+            ui_buffer_format: 0,
             on_error_callback: std::ptr::null(),
             reserved15: 2,
             queue_parallelism_mode: 0,
-            enable_user_interface_recomposition: 0,
+            enable_user_interface_recomposition: u8::from(apart),
             dynamic_target_frame_rate: 0.0,
         };
         // SAFETY: options of the SDK's layout, alive for the call.
@@ -1608,8 +1431,8 @@ pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> 
                     "Streamline: stepped DLSS-G generated frame count down to what this card supports"
                 );
             }
-            *given() = (dlssg_key(on, try_count, retain), Some(formats));
-            tracing::debug!(on, retain, count = try_count, result, "Streamline: DLSS-G options given");
+            GIVEN.store(options_key(on, try_count, apart), Relaxed);
+            tracing::debug!(on, count = try_count, apart, result, "Streamline: DLSS-G options given");
             return Some(try_count);
         }
         if on && try_count > 1 {
@@ -1626,15 +1449,15 @@ pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> 
 /// retries without calling `slDLSSGSetOptions` twice on the same frame (#227).
 ///
 /// This frame calls `slDLSSGSetOptions(Off)` once and leaves `GIVEN` in the off
-/// state; the next present's `dlssg(Some(formats), count, true)` call sees `GIVEN != on` and
+/// state; the next present's `dlssg(true, count)` call sees `GIVEN != on` and
 /// re-enables DLSS-G cleanly on frame N+1. Returns the count for that next
 /// request, or `None` if Streamline is unavailable or refused the off call.
 pub(crate) fn dlssg_rearm(count: u32) -> Option<u32> {
     // A failed off call must also invalidate the cached on state so the
     // next present retries instead of reporting a cache hit.
-    given().0 = 0;
-    dlssg(None, 1, true)?;
-    let requested = count.clamp(1, 3);
+    GIVEN.store(0, Relaxed);
+    dlssg(false, 1)?;
+    let requested = count.max(1);
     let cap = STEPPED_DOWN_MAX.load(Relaxed);
     Some(if cap > 0 { requested.min(cap) } else { requested })
 }
@@ -1646,8 +1469,8 @@ pub(crate) fn resizing() {
     if !active() {
         return;
     }
-    let _ = dlssg(None, 1, true);
-    given().0 = 0;
+    let _ = dlssg(false, 1);
+    GIVEN.store(0, Relaxed);
 }
 
 /// Whether Streamline reported DLSS-G VSync support (`is_vsync_support_available`):
@@ -1715,57 +1538,25 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn normalize_dlssg_formats_preserves_typed_sdr_hdr10_and_scrgb() {
-        use windows::Win32::Graphics::Dxgi::Common::*;
-        for (raw, typed) in [
-            (DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM),
-            (DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM),
-            (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
-            (DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB),
-            (DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM),
-            (DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT),
-        ] {
-            for color in [raw, typed] {
-                let formats = super::normalize_dlssg_formats(color, DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R32_TYPELESS);
-                assert_eq!(formats.color, typed.0 as u32);
-                assert_eq!(formats.hudless, formats.color);
-                assert_eq!(formats.ui, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
-                assert_eq!(formats.mvec, DXGI_FORMAT_R16G16_FLOAT.0 as u32);
-                assert_eq!(formats.depth, DXGI_FORMAT_R32_FLOAT.0 as u32);
-            }
-        }
-    }
-
-    #[test]
-    fn normalize_dlssg_formats_handles_unknown_and_depth_stencil_views() {
-        use windows::Win32::Graphics::Dxgi::Common::*;
-        let unknown = DXGI_FORMAT_UNKNOWN;
-        let defaults = super::normalize_dlssg_formats(unknown, unknown, unknown);
-        assert_eq!(defaults.color, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
-        assert_eq!(defaults.depth, DXGI_FORMAT_D32_FLOAT.0 as u32);
-        assert_eq!(defaults.mvec, DXGI_FORMAT_R16G16_FLOAT.0 as u32);
-        for (raw, typed) in [
-            (DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_D24_UNORM_S8_UINT),
-            (DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_FORMAT_D32_FLOAT_S8X24_UINT),
-            (DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_D16_UNORM),
-        ] {
-            let formats = super::normalize_dlssg_formats(unknown, DXGI_FORMAT_R32G32_TYPELESS, raw);
-            assert_eq!(formats.mvec, DXGI_FORMAT_R32G32_FLOAT.0 as u32);
-            assert_eq!(formats.depth, typed.0 as u32);
-        }
-    }
-
-    #[test]
-    fn pause_cannot_suppress_a_release() {
-        for count in 1..=3 {
-            assert_ne!(super::dlssg_key(false, count, true), super::dlssg_key(false, count, false));
-            for retain in [false, true] {
-                assert_eq!(super::dlssg_key(true, count, retain), 9 + count);
-            }
-        }
+    fn multiplier_mask_does_not_define_residency() {
+        assert!(!super::unlocker_multiplier(false, None));
+        assert!(super::unlocker_multiplier(true, None));
+        assert!(super::unlocker_multiplier(true, Some("0")));
+        assert!(!super::unlocker_multiplier(true, Some(" 1 ")));
     }
 
     use super::{dlss_int8_ini, dlss_int8_modes};
+
+    #[test]
+    fn reflex_frame_rate_override_matches_the_live_clock_rounding() {
+        use super::override_interval_us;
+        for (fps, us) in [(" 60 ", 16_667), ("40", 25_000), ("30", 33_333), ("1000", 1000)] {
+            assert_eq!(override_interval_us(Some(fps)), us);
+        }
+        for fps in [None, Some("0"), Some("1001"), Some("default")] {
+            assert_eq!(override_interval_us(fps), 0);
+        }
+    }
 
     #[test]
     fn reflex_marker_optimization_requires_explicit_opt_in() {
@@ -1779,11 +1570,21 @@ mod tests {
     }
 
     #[test]
-    fn multiplier_mask_does_not_define_residency() {
-        assert!(!super::unlocker_multiplier(false, None));
-        assert!(super::unlocker_multiplier(true, None));
-        assert!(super::unlocker_multiplier(true, Some("0")));
-        assert!(!super::unlocker_multiplier(true, Some(" 1 ")));
+    fn reflex_interval_changes_preserve_mode_and_markers() {
+        use super::reflex_options;
+        for mode in [1, 2] {
+            for us in [16_667, 25_000, 0, 8_333] {
+                let options = reflex_options(mode, us, None, false, true);
+                assert_eq!((options.mode, options.frame_limit_us), (mode, us));
+                assert!(options.use_markers_to_optimize);
+                assert!(!reflex_options(mode, us, None, true, true).use_markers_to_optimize);
+                assert!(!reflex_options(mode, us, None, false, false).use_markers_to_optimize);
+            }
+            for switch in ["0", " Off ", "FALSE", "no"] {
+                assert_eq!(reflex_options(mode, 25_000, Some(switch), false, false).frame_limit_us, 0);
+            }
+        }
+        assert_eq!(reflex_options(0, 25_000, Some("1"), false, false).frame_limit_us, 0);
     }
 
     #[test]
@@ -1863,7 +1664,7 @@ mod tests {
     fn dlss_int8_ini_configures_sr_and_rr_with_frame_generation_disabled() {
         let (sr_mode, rr_mode) = dlss_int8_modes("preset-l-performance").unwrap().unwrap();
         assert_eq!(
-            dlss_int8_ini(sr_mode, rr_mode, false),
+            dlss_int8_ini(sr_mode, rr_mode, false, false),
             concat!(
                 "; Generated by VODKA from LARP_DLSS_INT8\n",
                 "[General]\nEnabled=0\n\n",
@@ -1876,8 +1677,43 @@ mod tests {
 
     #[test]
     fn dlss_int8_ini_enables_the_package_frame_generation_when_asked() {
-        let ini = dlss_int8_ini("Auto-INT8", "Mixed", true);
-        assert!(ini.contains("[General]\nEnabled=1\n"), "{ini}");
+        // The whole file, as it was before there was an engine to choose.
+        assert_eq!(
+            dlss_int8_ini("Auto-INT8", "Mixed", true, false),
+            concat!(
+                "; Generated by VODKA from LARP_DLSS_INT8\n",
+                "[General]\nEnabled=1\n\n",
+                "[SuperResolution]\nMode=Auto-INT8\n\n",
+                "[RayReconstruction]\nMode=Mixed\n\n",
+                "[Logging]\nLevel=2\nDirectory=dlssg_sm86\\logs\n",
+            )
+        );
+    }
+
+    #[test]
+    fn dlss_int8_ini_names_the_xess_engine_only_when_it_generates() {
+        let ini = dlss_int8_ini("Auto-INT8", "Mixed", true, true);
+        assert!(
+            ini.contains("[General]\nEnabled=1\n\n[FrameGeneration]\nEngine=XeSS\nMaxGeneratedFrames=3\n\n[SuperResolution]\n"),
+            "{ini}"
+        );
+        assert_eq!(dlss_int8_ini("Auto-INT8", "Mixed", false, true), dlss_int8_ini("Auto-INT8", "Mixed", false, false));
+    }
+
+    #[test]
+    fn dlss_int8_generates_with_xess_only_when_asked() {
+        use super::{dlss_int8_xess, int8_generates};
+        for engine in [None, Some(""), Some("dlss"), Some("DLSS"), Some("1"), Some("fsr")] {
+            assert!(!dlss_int8_xess(engine), "{engine:?}");
+        }
+        assert!(dlss_int8_xess(Some("xess")) && dlss_int8_xess(Some(" XeSS ")));
+        // `LARP_DLSS_INT8_FG` goes before the unlocker and the engine.
+        for otherwise in [false, true] {
+            assert_eq!(int8_generates(None, otherwise), otherwise);
+            assert_eq!(int8_generates(Some("auto"), otherwise), otherwise);
+            assert!(int8_generates(Some(" 1 "), otherwise));
+            assert!(!int8_generates(Some("0"), otherwise));
+        }
     }
 
     #[test]
@@ -1890,73 +1726,50 @@ mod tests {
     }
 
     #[test]
+    fn only_a_tag_that_lasts_is_read_at_the_present() {
+        use super::lifecycle;
+        // sl_core_types.h: eOnlyValidNow 0, eValidUntilPresent 1.
+        assert_eq!([lifecycle(false), lifecycle(true)], [0, 1]);
+    }
+
+    #[test]
+    fn tags_need_a_non_empty_extent_inside_their_texture() {
+        use super::{Extent, extent_fits};
+        let at = |left, top, width, height| Extent { top, left, width, height };
+        assert!(extent_fits(1707, 960, at(0, 0, 1707, 960)));
+        assert!(extent_fits(1920, 1080, at(0, 0, 1707, 960)), "a render region inside a larger copy");
+        assert!(!extent_fits(1707, 960, at(0, 0, 1920, 1080)), "past the texture");
+        assert!(!extent_fits(1707, 960, at(1, 0, 1707, 960)), "offset past the texture");
+        assert!(!extent_fits(1707, 960, at(0, 0, 0, 960)), "empty width");
+        assert!(!extent_fits(1707, 960, at(0, 0, 1707, 0)), "empty height");
+        assert!(!extent_fits(u64::from(u32::MAX), u32::MAX, at(u32::MAX, u32::MAX, u32::MAX, u32::MAX)), "no overflow");
+    }
+
+    #[test]
+    fn options_are_given_again_for_a_change_of_any_of_them() {
+        let mut keys = std::collections::HashSet::from([0]);
+        for on in [false, true] {
+            for count in 1..=5 {
+                for apart in [false, true] {
+                    assert!(keys.insert(super::options_key(on, count, apart)), "{on} {count} {apart}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_swap_chain_is_the_systems_own_until_frame_generation_is_asked_for() {
+        assert!(super::plain(true, true, false));
+        assert!(!super::plain(true, true, true));
+        for wanted in [false, true] {
+            assert!(!super::plain(false, true, wanted), "without the switch always the proxy");
+            assert!(!super::plain(true, false, wanted), "no Streamline to leave out");
+        }
+    }
+
+    #[test]
     fn dlssg_rearm_fails_without_streamline() {
         assert!(super::api().is_none());
         assert_eq!(super::dlssg_rearm(2), None);
-    }
-
-    #[test]
-    fn blackwell_skips_mfg_unlocker_unless_forced() {
-        for force in [None, Some(""), Some("0"), Some("off"), Some("false")] {
-            assert!(super::should_skip_mfg_unlocker_on_blackwell(true, force));
-            assert!(!super::should_skip_mfg_unlocker_on_blackwell(false, force));
-        }
-        for force in ["1", "on", "ON", "true", " Yes "] {
-            assert!(!super::should_skip_mfg_unlocker_on_blackwell(true, Some(force)));
-            assert!(!super::should_skip_mfg_unlocker_on_blackwell(false, Some(force)));
-        }
-    }
-
-    #[test]
-    fn flip_metering_bypass_defaults_to_native_blackwell_and_respects_overrides() {
-        for unset in [None, Some(""), Some("invalid")] {
-            assert!(super::should_bypass_flip_metering(true, unset));
-            assert!(!super::should_bypass_flip_metering(false, unset));
-        }
-        for force_on in ["1", "on", "TRUE", " yes "] {
-            assert!(!super::should_bypass_flip_metering(true, Some(force_on)));
-            assert!(!super::should_bypass_flip_metering(false, Some(force_on)));
-        }
-        for force_off in ["0", "off", "FALSE", " no "] {
-            assert!(super::should_bypass_flip_metering(true, Some(force_off)));
-            assert!(super::should_bypass_flip_metering(false, Some(force_off)));
-        }
-    }
-
-    #[test]
-    fn flip_metering_query_filter_blocks_only_flip_config_interfaces() {
-        use super::flip_metering::{
-            NVAPI_GET_FLIP_CONFIG_CAPS, NVAPI_SET_FLIP_CONFIG, dlssg_get_proc_address,
-            filter_nvapi_query, is_nvapi_query_name,
-        };
-        assert!(!is_nvapi_query_name(std::ptr::null()));
-        assert!(!is_nvapi_query_name(1 as *const u8));
-        assert!(!is_nvapi_query_name(usize::from(u16::MAX) as *const u8));
-        assert!(!is_nvapi_query_name(c"GetCurrentThreadId".as_ptr().cast()));
-        assert!(is_nvapi_query_name(c"nvapi_QueryInterface".as_ptr().cast()));
-
-        let sentinel = 0x1234usize as *mut std::ffi::c_void;
-        assert!(filter_nvapi_query(NVAPI_SET_FLIP_CONFIG, |_| panic!("must not forward")).is_null());
-        assert!(
-            filter_nvapi_query(NVAPI_GET_FLIP_CONFIG_CAPS, |_| panic!("must not forward")).is_null()
-        );
-        assert_eq!(filter_nvapi_query(0x548C_224F, |_| sentinel), sentinel);
-
-        // SAFETY: `kernel32.dll` is loaded; tests null, ordinal, and valid export names.
-        unsafe {
-            let kernel =
-                windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(windows_sys::w!(
-                    "kernel32.dll"
-                ));
-            assert!(!kernel.is_null());
-            assert!(dlssg_get_proc_address(kernel, std::ptr::null()).is_none());
-            let real = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
-                kernel,
-                c"GetCurrentThreadId".as_ptr().cast(),
-            );
-            let passthrough =
-                dlssg_get_proc_address(kernel, c"GetCurrentThreadId".as_ptr().cast());
-            assert_eq!(passthrough.map(|f| f as usize), real.map(|f| f as usize));
-        }
     }
 }

@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="BOBA">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0D1333"/>
+      <stop offset="50%" stop-color="#5B246E"/>
+      <stop offset="78%" stop-color="#B03A88"/>
+      <stop offset="100%" stop-color="#FF6B9D"/>
+    </linearGradient>
+    <radialGradient id="topGlow" cx="78%" cy="16%" r="55%">
+      <stop offset="0%" stop-color="#FFA35C" stop-opacity="0.52"/>
+      <stop offset="55%" stop-color="#FF4FA3" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#0D1333" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="borderGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#B9C9FF" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#FFD1BD" stop-opacity="0.62"/>
+    </linearGradient>
+    <linearGradient id="strawGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF78BE"/>
+      <stop offset="50%" stop-color="#FF408E"/>
+      <stop offset="100%" stop-color="#FFA75C"/>
+    </linearGradient>
+    <linearGradient id="lidGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.98"/>
+      <stop offset="60%" stop-color="#DFE8FF" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#BACBFA" stop-opacity="0.78"/>
+    </linearGradient>
+    <linearGradient id="teaFill" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FAF6FF"/>
+      <stop offset="30%" stop-color="#E7CEFF"/>
+      <stop offset="68%" stop-color="#FF96C4"/>
+      <stop offset="100%" stop-color="#FFAE6C"/>
+    </linearGradient>
+    <radialGradient id="pearlGrad" cx="35%" cy="30%" r="68%">
+      <stop offset="0%" stop-color="#533375"/>
+      <stop offset="48%" stop-color="#221436"/>
+      <stop offset="100%" stop-color="#0F091B"/>
+    </radialGradient>
+    <clipPath id="cupClip">
+      <path d="M 79 112 L 177 112 L 163 207 Q 161.5 216 152.5 216 L 103.5 216 Q 94.5 216 93 207 Z"/>
+    </clipPath>
+    <filter id="drop" x="-18%" y="-18%" width="136%" height="136%">
+      <feDropShadow dx="0" dy="8" stdDeviation="8" flood-color="#070817" flood-opacity="0.58"/>
+    </filter>
+  </defs>
+
+  <!-- Rounded squircle app tile -->
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bgGrad)"/>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#topGlow)"/>
+  <rect x="9.5" y="9.5" width="237" height="237" rx="52.5" fill="none" stroke="url(#borderGrad)" stroke-width="3"/>
+
+  <!-- Centered large-silhouette boba tea cup -->
+  <g filter="url(#drop)">
+    <!-- Wide angled boba straw -->
+    <g transform="rotate(15 135 95)">
+      <rect x="129" y="25" width="22" height="90" rx="7.5" fill="url(#strawGrad)" stroke="#FFFFFF" stroke-opacity="0.65" stroke-width="2"/>
+      <rect x="133.5" y="32" width="5" height="62" rx="2.5" fill="#FFFFFF" fill-opacity="0.46"/>
+      <ellipse cx="140" cy="27.5" rx="9.6" ry="3.8" fill="#FFA4D4" stroke="#FFFFFF" stroke-opacity="0.78" stroke-width="1.5"/>
+    </g>
+
+    <!-- Cup glass outer shell -->
+    <path d="M 76 110 L 180 110 L 165.5 208.5 Q 163.8 219 153 219 L 103 219 Q 92.2 219 90.5 208.5 Z"
+          fill="#FFFFFF" fill-opacity="0.22" stroke="#FFFFFF" stroke-opacity="0.92" stroke-width="4.2"/>
+
+    <!-- Milk tea & pearls clipped inside cup -->
+    <g clip-path="url(#cupClip)">
+      <path d="M 76 124 Q 102 115 128 123 Q 154 131 180 121 L 180 220 L 76 220 Z" fill="url(#teaFill)"/>
+      <path d="M 76 124 Q 102 115 128 123 Q 154 131 180 121 L 180 137 Q 154 147 128 139 Q 102 131 76 140 Z" fill="#FFFFFF" fill-opacity="0.34"/>
+      <g transform="rotate(15 135 95)" opacity="0.38">
+        <rect x="129" y="25" width="22" height="190" rx="7.5" fill="#FF3E8D"/>
+      </g>
+      <!-- 6 bold glossy tapioca pearls -->
+      <circle cx="111" cy="186" r="10.2" fill="url(#pearlGrad)"/>
+      <circle cx="107.6" cy="182.6" r="2.7" fill="#FFFFFF" fill-opacity="0.58"/>
+      <circle cx="137" cy="183" r="9.8" fill="url(#pearlGrad)"/>
+      <circle cx="133.8" cy="179.8" r="2.6" fill="#FFFFFF" fill-opacity="0.56"/>
+
+      <circle cx="104" cy="204" r="11.2" fill="url(#pearlGrad)"/>
+      <circle cx="100.2" cy="200.0" r="3.0" fill="#FFFFFF" fill-opacity="0.66"/>
+      <circle cx="128" cy="205.5" r="11.5" fill="url(#pearlGrad)"/>
+      <circle cx="124.2" cy="201.5" r="3.1" fill="#FFFFFF" fill-opacity="0.68"/>
+      <circle cx="151.5" cy="203.5" r="10.6" fill="url(#pearlGrad)"/>
+      <circle cx="148.0" cy="199.8" r="2.9" fill="#FFFFFF" fill-opacity="0.64"/>
+
+      <circle cx="122" cy="164" r="7.5" fill="url(#pearlGrad)"/>
+      <circle cx="119.5" cy="161.5" r="2.0" fill="#FFFFFF" fill-opacity="0.56"/>
+
+      <!-- Glass specular streak -->
+      <path d="M 88 119 L 97.5 119 L 107 211 L 98.5 211 Z" fill="#FFFFFF" fill-opacity="0.34"/>
+      <path d="M 159 120 L 163.5 120 L 154 206 L 149.5 206 Z" fill="#FFFFFF" fill-opacity="0.16"/>
+    </g>
+
+    <!-- Dome lid -->
+    <path d="M 76 104 C 76 74 99 58 128 58 C 157 58 180 74 180 104 Z"
+          fill="url(#lidGrad)" fill-opacity="0.72" stroke="#FFFFFF" stroke-opacity="0.94" stroke-width="3.6"/>
+    <path d="M 91 96 C 95 79 108 69 125 68" fill="none" stroke="#FFFFFF" stroke-opacity="0.88" stroke-width="4.8" stroke-linecap="round"/>
+
+    <!-- Rim collar -->
+    <rect x="66" y="101" width="124" height="13.5" rx="6.75" fill="url(#lidGrad)" stroke="#FFFFFF" stroke-width="2.4"/>
+    <line x1="77" y1="105.5" x2="162" y2="105.5" stroke="#FFFFFF" stroke-opacity="0.86" stroke-width="2.5" stroke-linecap="round"/>
+  </g>
+</svg>

@@ -59,12 +59,6 @@ pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize)
 /// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("larp.wndproc");
 
-/// Whether `hwnd` is a title window subclassed by [`hook`].
-pub(crate) fn is_title_window(hwnd: HWND) -> bool {
-    // SAFETY: read-only Win32 property lookup on an HWND.
-    !hwnd.is_null() && unsafe { !wm::GetPropW(hwnd, TITLE_PROC).is_null() }
-}
-
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -168,16 +162,6 @@ fn hook(hwnd: HWND) {
     }
 }
 
-/// A later subclass gets first refusal on cursor and mouse messages.
-/// Never splice it out or install our procedure again above it.
-pub(crate) fn title_subclassed(hwnd: HWND) -> bool {
-    // SAFETY: read-only queries on our foreground window.
-    unsafe {
-        !wm::GetPropW(hwnd, TITLE_PROC).is_null()
-            && wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC) != window_proc as *const () as isize
-    }
-}
-
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -192,14 +176,6 @@ extern "system" fn window_proc(
     if larp_gpu::closes_game_window(hwnd, message, wparam) {
         end_title("window closed", Box::new(|| {}));
         return 0;
-    }
-    // The user signs out or shuts Windows down with the title open: the same
-    // ending, and the message is held until it is done (ported from VIctory
-    // Bogdy PR #661 by `@Habluer`, GPL-3.0-or-later).
-    if let Some(answer) =
-        larp_gpu::session_end(hwnd, message, wparam, || end_title("Windows session ending", Box::new(|| {})))
-    {
-        return answer;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
     // loop on the thread that owns the window, which is the title's. The
@@ -292,7 +268,7 @@ const RELAUNCHED_FROM: &str = "LARP_RELAUNCHED_FROM";
 /// Starts `larp` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
-    use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.
     let duplicated = unsafe {
@@ -314,10 +290,6 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
         }
         command.spawn()
     });
-    if duplicated {
-        // SAFETY: the child already inherited its own copy (or spawn failed).
-        unsafe { CloseHandle(me) };
-    }
     match spawned {
         Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
         Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
@@ -350,167 +322,13 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    // TerminateProcess skips atexit: clear the DLSS 5 (openNR) session
+    // marker here, or a normal close reads as a crash and the next run
+    // turns DLSS 5 off ("Previous NR session was interrupted").
     larp_gpu::dlss::nr::clean_exit(0);
-    let switch = std::env::var_os("LARP_CLEAN_EXIT");
-    let wine = larp_gpu::runs_under_wine();
-    // Even without generated frames, Streamline may own the swap chain.
-    let streamline = larp_gpu::streamline::active();
-    let frame_generation = larp_gpu::dlssfg::running().is_some() || larp_gpu::dlssfg::xess_presents();
-    let clean = clean_exit(switch.as_deref(), wine, streamline || frame_generation)
-        && prepare_clean_exit();
-    tracing::info!(
-        wine, streamline, frame_generation, switch = ?switch,
-        "title: calling {}",
-        if clean { "ExitProcess" } else { "TerminateProcess" }
-    );
     larp_core::logging::shutdown();
-    if clean {
-        // SAFETY: end this process normally so the Wine host exit handlers
-        // can commit NVIDIA's driver shader cache (#3842).
-        unsafe { windows_sys::Win32::System::Threading::ExitProcess(0) };
-    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
-}
-
-/// Whether `end` ends the process with `ExitProcess` (DLL teardown and,
-/// under Wine, the host's exit handlers) instead of `TerminateProcess`.
-/// `LARP_CLEAN_EXIT=1`/`0` decides; otherwise only under Wine, and not
-/// with Streamline or frame generation (avoid DLL teardown under their threads).
-fn clean_exit(env: Option<&std::ffi::OsStr>, wine: bool, teardown_risk: bool) -> bool {
-    match env.and_then(|v| v.to_str()).map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => wine && !teardown_risk,
-    }
-}
-
-/// How long `ExitProcess` may take before the watchdog ends the process
-/// with `TerminateProcess`.
-const CLEAN_EXIT_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// The watchdog delay: `LARP_CLEAN_EXIT_TIMEOUT_MS` in milliseconds, `0`
-/// turns the watchdog off (`None`); unset or unparsable means the default.
-fn clean_exit_timeout(env: Option<&std::ffi::OsStr>) -> Option<Duration> {
-    match env.and_then(|v| v.to_str()).map(|v| v.trim().parse::<u64>()) {
-        Some(Ok(0)) => None,
-        Some(Ok(ms)) => Some(Duration::from_millis(ms)),
-        _ => Some(CLEAN_EXIT_TIMEOUT),
-    }
-}
-
-/// Hide the windows first because Wine can take a minute to exit. Count
-/// visible windows, since an asynchronous hide request may still be pending.
-fn prepare_clean_exit() -> bool {
-    let visible_windows = hide_windows();
-    let Some(timeout) = clean_exit_timeout(std::env::var_os("LARP_CLEAN_EXIT_TIMEOUT_MS").as_deref()) else {
-        tracing::info!(visible_windows, "title: ExitProcess watchdog disabled");
-        return true;
-    };
-    let timeout_ms = timeout.as_millis() as u64;
-    match arm_exit_watchdog(timeout) {
-        Ok(()) => {
-            tracing::info!(visible_windows, timeout_ms, "title: ExitProcess watchdog started");
-            true
-        }
-        Err(error) => {
-            tracing::warn!(
-                visible_windows, timeout_ms, %error,
-                "title: ExitProcess watchdog failed to start, falling back to TerminateProcess"
-            );
-            false
-        }
-    }
-}
-
-/// Ends the process with `TerminateProcess` if `ExitProcess` has not
-/// finished after `timeout`. This covers a stall before `ExitProcess` ends
-/// the other threads (e.g. waiting for the loader lock); a stall after that
-/// point also ends this thread, and only the hidden windows remain.
-fn arm_exit_watchdog(timeout: Duration) -> std::io::Result<()> {
-    std::thread::Builder::new()
-        .name("larp: exit watchdog".into())
-        .spawn(move || {
-            std::thread::sleep(timeout);
-            // Logging may already be down. Ignore errors from a closed stderr.
-            use std::io::Write;
-            let _ = writeln!(std::io::stderr(), "larp: clean exit timed out, calling TerminateProcess");
-            // SAFETY: ends this process, as `end` does without a clean exit.
-            unsafe { TerminateProcess(GetCurrentProcess(), 0) };
-        })
-        .map(drop)
-}
-
-/// Hides this process's visible top-level windows. Windows of other threads
-/// are hidden asynchronously (their thread may be busy or blocked), so wait
-/// a moment, bounded, for them to go. Returns how many were visible.
-fn hide_windows() -> usize {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
-    unsafe extern "system" fn collect(hwnd: HWND, windows: LPARAM) -> i32 {
-        let mut pid = 0u32;
-        // SAFETY: `hwnd` comes from `EnumWindows`; `pid` is a local.
-        unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
-        // SAFETY: as above.
-        if pid == unsafe { GetCurrentProcessId() } && unsafe { wm::IsWindowVisible(hwnd) } != 0 {
-            // SAFETY: `windows` is the `Vec` `hide_windows` passes below.
-            unsafe { (*(windows as *mut Vec<HWND>)).push(hwnd) };
-        }
-        1
-    }
-    let mut windows: Vec<HWND> = Vec::new();
-    // SAFETY: `collect` only pushes into `windows`, which outlives the call.
-    unsafe { wm::EnumWindows(Some(collect), &mut windows as *mut Vec<HWND> as LPARAM) };
-    // SAFETY: plain calls on window handles of this process.
-    unsafe {
-        let me = GetCurrentThreadId();
-        for &hwnd in &windows {
-            if wm::GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) == me {
-                wm::ShowWindow(hwnd, wm::SW_HIDE);
-            } else {
-                wm::ShowWindowAsync(hwnd, wm::SW_HIDE);
-            }
-        }
-        let deadline = std::time::Instant::now() + Duration::from_millis(250);
-        while windows.iter().any(|&hwnd| wm::IsWindowVisible(hwnd) != 0)
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    windows.len()
-}
-
-#[cfg(test)]
-mod exit_tests {
-    use super::{CLEAN_EXIT_TIMEOUT, clean_exit, clean_exit_timeout};
-    use std::ffi::OsStr;
-    use std::time::Duration;
-
-    #[test]
-    fn clean_exit_only_under_wine_without_frame_generation() {
-        assert!(clean_exit(None, true, false));
-        assert!(!clean_exit(None, true, true));
-        assert!(!clean_exit(None, false, false));
-        assert!(!clean_exit(Some(OsStr::new("")), false, false));
-    }
-
-    #[test]
-    fn clean_exit_switch_overrides_the_default() {
-        assert!(clean_exit(Some(OsStr::new("1")), false, true));
-        assert!(!clean_exit(Some(OsStr::new("0")), true, false));
-        assert!(clean_exit(Some(OsStr::new("junk")), true, false));
-    }
-
-    #[test]
-    fn clean_exit_timeout_parses_the_switch() {
-        assert_eq!(clean_exit_timeout(None), Some(CLEAN_EXIT_TIMEOUT));
-        assert_eq!(clean_exit_timeout(Some(OsStr::new("5000"))), Some(Duration::from_millis(5000)));
-        assert_eq!(clean_exit_timeout(Some(OsStr::new(" 1500 "))), Some(Duration::from_millis(1500)));
-        assert_eq!(clean_exit_timeout(Some(OsStr::new("0"))), None);
-        assert_eq!(clean_exit_timeout(Some(OsStr::new(""))), Some(CLEAN_EXIT_TIMEOUT));
-        assert_eq!(clean_exit_timeout(Some(OsStr::new("-1"))), Some(CLEAN_EXIT_TIMEOUT));
-        assert_eq!(clean_exit_timeout(Some(OsStr::new("20s"))), Some(CLEAN_EXIT_TIMEOUT));
-    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -590,165 +408,5 @@ mod close_tests {
             assert_eq!(log.matches("entered suspend").count(), 1, "{mode}: {log}");
             assert_eq!(log.contains("returned from suspend"), mode == "quick", "{mode}: {log}");
         }
-    }
-}
-
-/// Session messages through the hooked procedure of a real window (ported from
-/// VIctory Bogdy PR #661 by `@Habluer`, GPL-3.0-or-later). The ending
-/// terminates the process, so each case is a child of its own, whose window is
-/// on a desktop of its own: nothing shows on the user's.
-#[cfg(test)]
-mod session_tests {
-    use super::*;
-    use std::process::{Command, Stdio};
-    use std::time::Instant;
-
-    const CHILD: &str = "LARP_TEST_SESSION_END";
-    /// Exit code of a child whose window answered while the title still ran.
-    const LIVES: i32 = 41;
-    static WINDOW: AtomicUsize = AtomicUsize::new(0);
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn CreateDesktopW(
-            name: PCWSTR,
-            device: *const u16,
-            mode: *const c_void,
-            flags: u32,
-            access: u32,
-            security: *const c_void,
-        ) -> *mut c_void;
-        fn SetThreadDesktop(desktop: *mut c_void) -> i32;
-    }
-
-    /// As titles do: the suspend is handed to the window's thread.
-    extern "system" fn suspend(_: u8, _: *mut c_void) {
-        eprintln!("entered suspend");
-        // SAFETY: a message without pointers to the test's own window.
-        unsafe { wm::SendMessageW(WINDOW.load(Ordering::SeqCst) as HWND, wm::WM_NULL, 0, 0) };
-        super::super::xgamesave::accept_slow_commit(Duration::from_millis(700), || {
-            eprintln!("save landed")
-        });
-        eprintln!("returned from suspend");
-    }
-
-    /// The child: its window thread gets the messages of `mode`.
-    fn child(mode: &str) -> ! {
-        // SAFETY: a new desktop for this thread, which has no window yet, and
-        // a window on it; the messages carry no pointers.
-        unsafe {
-            const GENERIC_ALL: u32 = 0x1000_0000;
-            let name: Vec<u16> = format!("boba-test-{}\0", std::process::id())
-                .encode_utf16()
-                .collect();
-            let desktop = CreateDesktopW(
-                name.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-                GENERIC_ALL,
-                std::ptr::null(),
-            );
-            assert!(
-                !desktop.is_null() && SetThreadDesktop(desktop) != 0,
-                "no desktop for the test"
-            );
-            let window = |style| {
-                CreateWindowExW(
-                    0,
-                    w!("STATIC"),
-                    w!("test"),
-                    style,
-                    0,
-                    0,
-                    64,
-                    64,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                )
-            };
-            let hwnd = window(wm::WS_POPUP | wm::WS_VISIBLE);
-            assert!(!hwnd.is_null());
-            WINDOW.store(hwnd as usize, Ordering::SeqCst);
-            let mut id = 0;
-            RegisterAppStateChangeNotification(Some(suspend), std::ptr::null_mut(), &mut id);
-            assert_eq!(wm::SendMessageW(hwnd, wm::WM_QUERYENDSESSION, 0, 0), 1);
-            match mode {
-                "canceled" => assert_eq!(wm::SendMessageW(hwnd, wm::WM_ENDSESSION, 0, 0), 0),
-                "other window" => {
-                    let hidden = window(wm::WS_POPUP);
-                    wm::SendMessageW(hidden, wm::WM_ENDSESSION, 1, 0);
-                }
-                "closing already" => {
-                    wm::SendMessageW(hwnd, wm::WM_CLOSE, 0, 0);
-                    wm::SendMessageW(hwnd, wm::WM_ENDSESSION, 1, 0);
-                }
-                _ => {
-                    wm::SendMessageW(hwnd, wm::WM_ENDSESSION, 1, 0);
-                }
-            }
-            // What Windows does once the message is answered.
-            eprintln!("answered");
-            TerminateProcess(GetCurrentProcess(), LIVES as u32);
-        }
-        unreachable!()
-    }
-
-    #[test]
-    fn the_session_ends_only_after_the_saves() {
-        let test = concat!(module_path!(), "::the_session_ends_only_after_the_saves")
-            .split_once("::")
-            .unwrap()
-            .1;
-        if std::env::args().any(|arg| arg == test)
-            && let Ok(mode) = std::env::var(CHILD)
-        {
-            // The harness's thread may own windows already; a new one does not.
-            let _ = std::thread::spawn(move || child(&mode)).join();
-            std::process::exit(99);
-        }
-        let mut failed = Vec::new();
-        for (mode, ends) in [
-            ("ending", true),
-            ("closing already", true),
-            ("canceled", false),
-            ("other window", false),
-        ] {
-            let start = Instant::now();
-            let mut child = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", test, "--nocapture"])
-                .env(CHILD, mode)
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            while child.try_wait().unwrap().is_none() {
-                if start.elapsed() > Duration::from_secs(20) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("{mode}: hung");
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            let result = child.wait_with_output().unwrap();
-            let log = String::from_utf8_lossy(&result.stderr);
-            let count = |line: &str| log.matches(line).count();
-            let right = if ends {
-                // Suspended once, on time, the save landed, and only then the end.
-                result.status.code() == Some(0)
-                    && count("entered suspend") == 1
-                    && count("returned from suspend") == 1
-                    && count("save landed") == 1
-                    && count("answered") == 0
-            } else {
-                result.status.code() == Some(LIVES) && count("entered suspend") == 0
-            };
-            if !right {
-                failed.push(format!("{mode}: {:?}\n{log}", result.status));
-            }
-        }
-        assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 }

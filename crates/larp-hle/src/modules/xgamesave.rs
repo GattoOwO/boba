@@ -8,8 +8,7 @@
 //! from the previous version), flushed to disk, and one directory rename
 //! commits it (`v<N>`); the highest committed version is the container.
 //! A crash leaves the old version or the new one, never a mix; leftovers
-//! are removed once a counted version is readable. Deleting a container
-//! renames it away first.
+//! are removed on sight. Deleting a container renames it away first.
 //!
 //! Names are exact: a version's `manifest` holds the container's name, its
 //! display name and the blob names (blob `i` is the file `i`), so case,
@@ -81,25 +80,6 @@ pub(super) fn flush_on_console_event() {
     if !SAVES.flush(std::time::Duration::from_secs(3)) {
         tracing::warn!("game save: console close timed out waiting for pending updates");
     }
-}
-
-/// Accepts a commit that takes `time` and then runs `landed`.
-#[cfg(test)]
-pub(super) fn accept_slow_commit(time: std::time::Duration, landed: fn()) {
-    let hr = SAVES.schedule(
-        || Ok(|_: HRESULT| None),
-        move |_turn| {
-            std::thread::sleep(time);
-            landed();
-            S_OK
-        },
-    );
-    assert_eq!(hr, S_OK);
-}
-
-/// Whether a save update is currently queued or writing to disk.
-pub(crate) fn save_pending() -> bool {
-    !SAVES.flush(std::time::Duration::ZERO)
 }
 
 /// Allow accepted commits a shared grace period across orderly exit paths.
@@ -213,16 +193,11 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     committed.sort_unstable_by(|a, b| b.cmp(a));
     for (i, number) in committed.iter().enumerate() {
         let path = dir.join(format!("v{number}"));
-        let Some(layout::Manifest { name, display, blobs, blob_sizes, counted }) = layout::complete_manifest(&path)? else {
+        let Some(layout::Manifest { name, display, blobs, blob_sizes }) = layout::complete_manifest(&path)? else {
             continue;
         };
-        // Without a count, losing both the last files and their names looks
-        // like an intentional deletion. Read it, but keep the older versions
-        // until a counted commit establishes a new cleanup point.
-        if counted {
-            for old in &committed[i + 1..] {
-                let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
-            }
+        for old in &committed[i + 1..] {
+            let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
         }
         return Ok(Some(Version { dir: path, highest, name, display, blobs, blob_sizes }));
     }
@@ -277,8 +252,36 @@ fn commit(
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
-    Ok(())
+    rename_patiently(&staged, &dir.join(format!("v{number}")), RENAME_PATIENCE)
+}
+
+/// How long a refused rename is tried again.
+const RENAME_PATIENCE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The one step that commits a save. Windows refuses to rename a folder while any file in it is
+/// open, and a virus scanner, a backup or a sync client opens a new file as soon as it is there.
+/// Such a refusal passes in a moment; taken as final, the player's save failed.
+fn rename_patiently(from: &Path, to: &Path, patience: std::time::Duration) -> std::io::Result<()> {
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+    const PASSING: [i32; 3] = [5, 32, 33];
+    let since = std::time::Instant::now();
+    let mut refused = 0_u32;
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => {
+                if refused != 0 {
+                    tracing::info!(refused, waited_ms = since.elapsed().as_millis() as u64,
+                        "game save: another program had the new files open, committed once it let go");
+                }
+                return Ok(());
+            }
+            Err(e) if e.raw_os_error().is_some_and(|code| PASSING.contains(&code)) && since.elapsed() < patience => {
+                refused += 1;
+                std::thread::sleep(std::time::Duration::from_millis(u64::from(refused.min(5)) * 10));
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 // As with a new blob, flush an independent copy before committing it: the
@@ -621,100 +624,6 @@ mod legacy_tests {
 
     fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         summaries(root).into_iter().map(|v| (v.name, v.dir.parent().unwrap().to_owned())).collect()
-    }
-
-    #[test]
-    fn a_torn_uncounted_manifest_cannot_prune_the_last_save_or_seed_the_next_update() {
-        for kept in 0..2 {
-            let fixture = Fixture::new();
-            let dir = container_dir(&fixture.0, "slot");
-            let old = [
-                ("meta", Source::Data(b"old")),
-                ("story", Source::Data(b"progress")),
-            ];
-            let new = [
-                ("meta", Source::Data(b"new")),
-                ("story", Source::Data(b"partial")),
-            ];
-            commit(&dir, 1, "slot", "", &old).unwrap();
-            commit(&dir, 2, "slot", "", &new).unwrap();
-            // Both versions predate the count. The newer manifest ends cleanly
-            // after the display name or the first blob name, with both files intact.
-            fs::remove_file(dir.join("v1/blobs")).unwrap();
-            fs::remove_file(dir.join("v2/blobs")).unwrap();
-            let names = ["meta", "story"];
-            fs::write(
-                dir.join("v2/manifest"),
-                manifest("slot", "", &names[..kept]),
-            )
-            .unwrap();
-
-            let c = Container {
-                dir: dir.clone(),
-                name: "slot".into(),
-            };
-            let recovered = read(&c, None).unwrap();
-            assert!(dir.join("v1").is_dir(), "pruned v1 with {kept} names left");
-            assert_eq!(
-                recovered,
-                [
-                    ("meta".into(), b"old".to_vec()),
-                    ("story".into(), b"progress".to_vec())
-                ]
-            );
-            assert_eq!(used_bytes(&fixture.0), 11);
-
-            let update = Update {
-                dir: dir.clone(),
-                name: "slot".into(),
-                display: None,
-                changes: vec![("meta".into(), Some(b"next".to_vec()))],
-            };
-            assert_eq!(update.submit(), S_OK);
-            assert!(dir.join("v3/manifest").is_file());
-            assert_eq!(read(&c, None).unwrap()[1].1, b"progress");
-        }
-    }
-
-    #[test]
-    fn an_uncounted_prefix_is_readable_but_cannot_prune_an_older_version() {
-        for kept in 0..2 {
-            let fixture = Fixture::new();
-            let dir = container_dir(&fixture.0, "slot");
-            let old = [("meta", Source::Data(b"old")), ("story", Source::Data(b"progress"))];
-            let new = [("meta", Source::Data(b"new")), ("story", Source::Data(b"partial"))];
-            commit(&dir, 1, "slot", "", &old).unwrap();
-            commit(&dir, 2, "slot", "", &new).unwrap();
-            fs::remove_file(dir.join("v2/blobs")).unwrap();
-            for i in kept..new.len() {
-                fs::remove_file(dir.join("v2").join(i.to_string())).unwrap();
-            }
-            // Indistinguishable from intentionally deleting the last blob(s).
-            let names = ["meta", "story"];
-            fs::write(dir.join("v2/manifest"), manifest("slot", "", &names[..kept])).unwrap();
-            let current = current(&dir).unwrap().unwrap();
-            assert_eq!(current.dir, dir.join("v2"));
-            assert_eq!(current.blobs, names[..kept]);
-            assert_eq!(used_bytes(&fixture.0), kept as u64 * 3);
-            assert_eq!(fs::read(dir.join("v1/1")).unwrap(), b"progress");
-
-            // A subsequent counted commit can clean up normally.
-            commit(&dir, 3, "slot", "", &new).unwrap();
-            assert_eq!(used_bytes(&fixture.0), 10);
-            assert!(!dir.join("v1").exists());
-            assert!(!dir.join("v2").exists());
-        }
-    }
-
-    #[test]
-    fn an_uncounted_version_with_a_gap_before_a_surviving_blob_is_torn() {
-        let fixture = Fixture::new();
-        let dir = container_dir(&fixture.0, "slot");
-        commit(&dir, 1, "slot", "", &[("story", Source::Data(b"progress"))]).unwrap();
-        commit(&dir, 2, "slot", "", &[]).unwrap();
-        fs::remove_file(dir.join("v2/blobs")).unwrap();
-        fs::write(dir.join("v2/1"), b"orphan").unwrap();
-        assert_eq!(current(&dir).unwrap().unwrap().dir, dir.join("v1"));
     }
 
     #[test]
@@ -1090,6 +999,33 @@ mod legacy_tests {
         assert!(!old.exists());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_save_waits_for_another_program_to_let_go_of_its_files() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::Duration;
+        let fixture = Fixture::new();
+        let (staged, committed) = (fixture.0.join("v1.new"), fixture.0.join("v1"));
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("0"), b"progress").unwrap();
+        // As a scanner opens it: for reading, everything shared.
+        let scanned = fs::OpenOptions::new().read(true).share_mode(7).open(staged.join("0")).unwrap();
+        assert!(rename_patiently(&staged, &committed, Duration::ZERO).is_err());
+        assert_eq!(fs::read(staged.join("0")).unwrap(), b"progress");
+        let scanner = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(scanned);
+        });
+        rename_patiently(&staged, &committed, Duration::from_secs(20)).unwrap();
+        scanner.join().unwrap();
+        assert_eq!(fs::read(committed.join("0")).unwrap(), b"progress");
+        assert!(!staged.exists());
+        // What does not pass with time is said at once.
+        let since = std::time::Instant::now();
+        assert!(rename_patiently(&staged, &committed, Duration::from_secs(20)).is_err());
+        assert!(since.elapsed() < Duration::from_secs(10));
+    }
+
     #[test]
     fn copied_blob_survives_removal_of_its_source() {
         let fixture = Fixture::new();
@@ -1182,7 +1118,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     }
     let gone = dir.with_extension("gone");
     let _ = std::fs::remove_dir_all(&gone);
-    if let Err(e) = std::fs::rename(&dir, &gone) {
+    if let Err(e) = rename_patiently(&dir, &gone, RENAME_PATIENCE) {
         return io_error!("delete_container", e);
     }
     let _ = std::fs::remove_dir_all(&gone);

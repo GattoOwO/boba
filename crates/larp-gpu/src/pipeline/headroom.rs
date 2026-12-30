@@ -60,7 +60,7 @@ static SAMPLER: Sampler = Sampler::new();
 /// Commit and physical headroom, at most `max_age` old and never from before
 /// the last [`invalidate`]. `None` if Windows does not say.
 pub(crate) fn sample(max_age: Duration) -> Option<Sample> {
-    SAMPLER.sample(max_age, Instant::now(), super::make::avail_memory_headroom)
+    SAMPLER.sample(max_age, Instant::now(), super::avail_memory_headroom)
 }
 
 pub(crate) fn generation() -> u64 {

@@ -97,7 +97,7 @@
 // - every other offset (the tile list's, the masks', the view record's, the decal's, a vertex's:
 //   computed from a group, a view, a decal or an index the listing does not bound): the wrap test and
 //   min 2147483584 (`at`). A constant view's row: min 2147483584 alone, as the translation has it.
-// - the shift's index into t253 (min 2097151): the layer's root view, kept.
+// - the shift's index into t253 is at most 999999, below the 2097151 clamp.
 //
 // Kept everywhere: precise.
 //
@@ -134,7 +134,7 @@ uint heap_slot(uint b) { return min(b >> 5u, TITLE_SLOTS_END); }
 
 // A view of the heap: its slot and the bytes its raw view begins before the console's.
 struct View { uint slot; uint shift; };
-View view_of(uint slot) { View v; v.slot = slot; v.shift = view_shifts.Load(min(min(slot, 2097151u) << 2u, MAX_BYTE)); return v; }
+View view_of(uint slot) { View v; v.slot = slot; v.shift = view_shifts.Load(slot << 2u); return v; }
 uint shifted(View v, uint off) { uint b = off + v.shift; return b < v.shift ? off : b; }
 uint at(View v, uint off) { return min(shifted(v, off), MAX_BYTE); }
 // An offset the listing bounds below 2^32 - 12: no wrap test.
@@ -180,8 +180,8 @@ uint3 triangle_indices(uint w0, uint tri)
     // offsets), per group a base, and 16-bit indices.
     View s = view_of(heap_slot(w0 << 5u));
     ByteAddressBuffer b = srv_nu(s.slot);
-    uint e = b.Load(near(s, (((b.Load(near(s, 0u)) << 4u) & 0x1ffff0u) | 12u) + (tri << 2u)));
     uint2 h0 = b.Load2(near(s, 0u));
+    uint e = b.Load(near(s, (((h0.x << 4u) & 0x1ffff0u) | 12u) + (tri << 2u)));
     uint2 h1 = b.Load2(near(s, ((e >> 17u) & 0x7ff0u) + 12u));
     uint base = (((h0.x << 4u) & 0x1ffff0u) | 12u) + (h0.y << 2u) + ((((h1.x << 2u) & 0x10000u) | (h1.y & 0xffffu)) << 1u);
     uint3 off = base + uint3((e << 1u) & 0xfeu, (e >> 6u) & 0xfeu, (e >> 13u) & 0xfeu);
@@ -252,11 +252,8 @@ bool pixel_position(uint table0, uint table1, uint consts, uint px, uint py, out
     if (!(key != 0u && view != 0xffffffffu && mask_set < 64u)) return false;
 
     // 0x1d4-0x250.
-    uint w0 = 0u, w1 = 0u;
-    if (has_obj) {
-        w0 = ob.Load(near(objects, obj * 12u));
-        w1 = ob.Load(near(objects, obj * 12u + 4u));
-    }
+    uint2 descriptors = has_obj ? ob.Load2(near(objects, obj * 12u)) : 0u;
+    uint w0 = descriptors.x, w1 = descriptors.y;
     const float k24 = asfloat(0x33800001u);
     float bz = float(vis.z & 0xffffffu);
     float bw = float(vis.w & 0xffffffu);
@@ -298,12 +295,19 @@ groupshared uint mask_words[4];
 // 0xec4-0xfb0: the sums of the 64 lanes' positions, as the console's reduction adds them: a pairwise
 // tree over the lanes in order (float addition commutes exactly, so each step's operand order does not
 // matter, only the grouping).
-float3 tree_sum()
+// The sum of the 64 slots' positions (an invalid slot holds +0), and in `valid` the slots' valid words
+// (0 or 1) as a mask of 64 bits, lane j at bit j & 31 of word j >> 5: one read of each slot for both.
+float3 tree_sum(out uint2 valid)
 {
+    valid = uint2(0u, 0u);
     float3 s8[8];
     [unroll] for (uint g = 0u; g < 8u; g++) {
         float3 x[8];
-        [unroll] for (uint k = 0u; k < 8u; k++) x[k] = asfloat(lane_pos[8u * g + k].xyz);
+        [unroll] for (uint k = 0u; k < 8u; k++) {
+            uint4 r = lane_pos[8u * g + k];
+            x[k] = asfloat(r.xyz);
+            valid[g >> 2u] |= r.w << (((g & 3u) << 3u) | k);
+        }
         s8[g] = ((x[0] + x[1]) + (x[2] + x[3])) + ((x[4] + x[5]) + (x[6] + x[7]));
     }
     float3 r = ((s8[0] + s8[1]) + (s8[2] + s8[3])) + ((s8[4] + s8[5]) + (s8[6] + s8[7]));
@@ -353,17 +357,15 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
 
     if (inside) {
-        // 0xfb4, 0x1044: the valid lanes' count and the first of them.
-        uint count = 0u, first = 64u;
-        [loop] for (uint j = 0u; j < 64u; j++) {
-            uint w = lane_pos[j].w;
-            count += w;
-            if (w != 0u && first == 64u) first = j;
-        }
+        // 0xec4-0xfb0: the sums of the positions; 0xfb4, 0x1044: the valid lanes' count and the first of
+        // them (read only when there is one), from the same reads of the slots.
+        uint2 valid;
+        float3 sum = tree_sum(valid);
+        uint count = countbits(valid.x) + countbits(valid.y);
+        uint first = valid.x != 0u ? firstbitlow(valid.x) : 32u + firstbitlow(valid.y);
         // 0x108c-0x1098: the decals are tested when a lane is valid.
         if (count != 0u) {
-            // 0xec4-0xfc8: the mean position.
-            float3 sum = tree_sum();
+            // 0xfc0-0xfc8: the mean position.
             float rc = 1.0f / float(count & 0xffu);   // v_cvt_f32_ubyte0, v_rcp_iflag_f32
             float3 mean = sum * rc;
             // 0xfcc-0x1038, 0x1058: the radius, the largest distance of a valid lane from the mean.
@@ -398,9 +400,9 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
             // 0x1190-0x12cc: decals t and t + 64; a decal of the mask whose sphere (the half at
             // half_at times its scale, plus the tile's radius) holds its box's packed position sets
             // its bit.
+            uint bit = 1u << (t & 31u);   // t and t + 64 address the same bit in different words
             [loop] for (uint i = t;;) {
                 uint m = (i >> 5u) == 3u ? mask.w : (i >> 5u) == 2u ? mask.z : (i >> 5u) == 1u ? mask.y : mask.x; // 0x1198-0x11dc
-                uint bit = 1u << (i & 31u);
                 if ((m & bit) != 0u) {
                     uint r = (first_decal + i) * 420u;
                     int bx = int(asfloat(dc.Load(at(decals, r))));

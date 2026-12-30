@@ -1,8 +1,11 @@
 //! Protect a whole request with a single priority change in each direction.
 //! The two primaries share 60 ms of non-file time in a rolling 100 ms.
 //! Admission is per read. Already admitted reads can overrun the allowance.
+//!
+//! From VODKA v0.9.1 (68313d96, 96bb2da8, 16a865df, 39914895),
+//! GPL-3.0-or-later. Tequila: a read counts as aged by its boost.
 
-use super::{Destination, Job, set_worker_priority};
+use super::{Destination, Job, ReadBoost, set_worker_priority};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard};
@@ -17,7 +20,9 @@ const LIMIT: Duration = Duration::from_millis(60);
 const WINDOW: Duration = Duration::from_millis(100);
 
 pub(super) fn eligible(burst: bool, reader: usize, job: &Job) -> bool {
-    !burst && reader < 2 && (job.class >= 2 || job.aged || matches!(job.into, Some(Destination::Buffer(_))))
+    !burst
+        && reader < 2
+        && (job.class >= 2 || job.boost == ReadBoost::Urgent || matches!(job.into, Some(Destination::Buffer(_))))
 }
 
 #[derive(Default)]
@@ -36,12 +41,11 @@ impl Budget {
         self.spent < LIMIT
     }
 
-    fn charge(&mut self, now: Instant, wall: Duration, file: Duration) -> (Duration, bool) {
+    fn charge(&mut self, now: Instant, wall: Duration, file: Duration) {
         let cost = wall.saturating_sub(file);
-        let available = self.available(now);
+        self.available(now);
         self.spent += cost;
         self.charges.push_back((now, cost));
-        (cost, available && self.spent >= LIMIT)
     }
 }
 
@@ -52,7 +56,7 @@ static BUDGET: Mutex<Budget> = Mutex::new(Budget { spent: Duration::ZERO, charge
 #[derive(Clone, Copy)]
 enum Active {
     High { start: Instant, file: Duration },
-    Fallback { refused: bool },
+    Fallback,
 }
 
 thread_local! {
@@ -97,16 +101,15 @@ fn raise_with(available: bool) -> Guard {
         ACTIVE.set(Some(Active::High { start: Instant::now(), file: Duration::ZERO }));
     } else if set_worker_priority(THREAD_PRIORITY_ABOVE_NORMAL, false) {
         // Keep at least the legacy urgent primary lift on budget refusal.
-        ACTIVE.set(Some(Active::Fallback { refused: !available }));
+        ACTIVE.set(Some(Active::Fallback));
     } else {
         // An earlier large-host read may have left the worker at +1.
         restore();
-        if !available { super::score::shield(None); }
     }
     Guard(std::marker::PhantomData)
 }
 
-// Helpers can own lanes and the landing score mutex at below-normal
+// Helpers can own the lanes at below-normal
 // priority. Keep the guard on uncontended updates only. A contended
 // update relinquishes it once, before the blocking lock acquisition.
 fn try_protected<'a, T>(mutex: &'a Mutex<T>, guard: &mut Option<Guard>) -> Option<MutexGuard<'a, T>> {
@@ -138,14 +141,9 @@ fn end() {
             // Demotion can itself deschedule us. Stop the clock first.
             let wall = start.elapsed();
             restore();
-            let (charged, expired) = BUDGET.lock().unwrap_or_else(|e| e.into_inner())
-                .charge(Instant::now(), wall, file);
-            super::score::shield(Some((charged, wall, expired)));
+            BUDGET.lock().unwrap_or_else(|e| e.into_inner()).charge(Instant::now(), wall, file);
         }
-        Some(Active::Fallback { refused }) => {
-            restore();
-            if refused { super::score::shield(None); }
-        }
+        Some(Active::Fallback) => restore(),
         None => {}
     }
 }
@@ -215,9 +213,11 @@ mod tests {
         let mut b = Budget::default();
         let at = Instant::now();
         let ms = Duration::from_millis;
-        assert_eq!(b.charge(at, ms(90), ms(50)), (ms(40), false));
+        b.charge(at, ms(90), ms(50));
+        assert_eq!(b.spent, ms(40));
         assert!(b.available(at + ms(20)));
-        assert_eq!(b.charge(at + ms(30), ms(24), ms(3)), (ms(21), true));
+        b.charge(at + ms(30), ms(24), ms(3));
+        assert_eq!(b.spent, ms(61));
         assert!(!b.available(at + ms(99)));
         assert!(b.available(at + ms(100)));
         assert_eq!(b.spent, ms(21));

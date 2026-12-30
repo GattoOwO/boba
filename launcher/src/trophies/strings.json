@@ -1,0 +1,21 @@
+{
+  "title": "Trophies",
+  "count": "{0} of {1} unlocked",
+  "customize": "Customize",
+  "place": "Notice position",
+  "placeHint": "Click where the notice should appear. From the next start.",
+  "filter": "Show",
+  "all": "All",
+  "unlocked": "Unlocked",
+  "locked": "Locked",
+  "secret": "Secret trophy",
+  "secretText": "Keep playing to find out what it is.",
+  "on": "Unlocked on {0}",
+  "before": "Already in your save",
+  "offTitle": "Trophies are not recorded yet.",
+  "offText": "Turn this on, then start the game once: what your save already has shows up here within a minute.",
+  "waitTitle": "Nothing recorded yet.",
+  "waitText": "Start the game and load your save: what it already has shows up here within a minute.",
+  "none": "Nothing here yet.",
+  "unavailable": "Trophies unavailable"
+}

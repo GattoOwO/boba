@@ -12,6 +12,35 @@ use super::HostShader;
 use super::container::SigElement;
 use crate::dxbc::{Container, FourCC};
 
+/// Whether DXIL container `dxil` binds the layer constants CBV (`b13, space50`).
+pub fn declares_layer_constants(dxil: &[u8]) -> bool {
+    const CBV: u32 = 2;
+    const REGISTER: u32 = 13;
+    const SPACE: u32 = 50;
+    let Some(psv) = Container::parse(dxil)
+        .ok()
+        .and_then(|c| c.part(FourCC::PSV0).map(|p| p.data))
+    else {
+        return false;
+    };
+    let word = |at: usize| psv.get(at..at.checked_add(4)?).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let Some(at) = word(0).map(|info| 4 + info as usize) else {
+        return false;
+    };
+    let (Some(count), Some(size)) = (word(at), word(at + 4)) else {
+        return false;
+    };
+    let size = size as usize;
+    size >= 16
+        && (0..count as usize).any(|i| {
+            let r = at + 8 + i * size;
+            word(r) == Some(CBV)
+                && word(r + 4) == Some(SPACE)
+                && word(r + 8).is_some_and(|lower| lower <= REGISTER)
+                && word(r + 12).is_some_and(|upper| upper >= REGISTER)
+        })
+}
+
 /// Borrowed inputs to one D3D12 creation call. The GPU layer can protect
 /// this call during offline checks without wrapping Rust code in SEH.
 pub enum PipelineDesc<'a> {
@@ -366,6 +395,28 @@ impl Host {
                     ShaderVisibility: vis,
                 });
             }
+        }
+        let mut layer_vis: Option<D3D12_SHADER_VISIBILITY> = None;
+        for &(s, vis) in stages {
+            if declares_layer_constants(&s.dxil) {
+                layer_vis = Some(match layer_vis {
+                    None => vis,
+                    Some(_) => D3D12_SHADER_VISIBILITY_ALL,
+                });
+            }
+        }
+        if let Some(vis) = layer_vis {
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: 13,
+                        RegisterSpace: 50,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                    },
+                },
+                ShaderVisibility: vis,
+            });
         }
         let mut samplers = Vec::new();
         for &(s, vis) in stages {

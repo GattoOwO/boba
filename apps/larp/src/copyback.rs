@@ -370,6 +370,12 @@ extern "system" fn free_copy_dest(item: u64) -> u64 {
 // the original initializer without changing any fields.
 static PHOTO_LAYOUTS: AtomicBool = AtomicBool::new(false);
 
+/// `LARP_PHOTO_LAYOUT` (default on; `0`/`off`/`false`/`no` leaves the three
+/// calls, and so the readers' own pitches, as they are).
+fn photo_layouts_requested(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| ["0", "off", "false", "no"].iter().any(|o| v.eq_ignore_ascii_case(o)))
+}
+
 fn install_photo_layouts<E: std::fmt::Display>(
     sites: &[CallSite; 3],
     matches: impl Fn(&CallSite) -> bool,
@@ -390,6 +396,7 @@ fn install_photo_layouts<E: std::fmt::Display>(
         }
     }
     enabled.store(true, Ordering::Release);
+    tracing::info!("photo layout pitch correction on (phone photo, JPEG and image export readers)");
 }
 
 extern "system" fn linear_layout_init(layout: u64, desc: u64) -> u64 {
@@ -671,6 +678,10 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
             }
         }
     }
+    if !photo_layouts_requested(std::env::var("LARP_PHOTO_LAYOUT").ok().as_deref()) {
+        tracing::info!("photo layout pitch correction off (LARP_PHOTO_LAYOUT)");
+        return Ok(());
+    }
     install_photo_layouts(
         &c.linear_layout_inits,
         // SAFETY: the image hash matched and the table names five-byte calls in it.
@@ -688,6 +699,16 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photo_layouts_are_on_unless_switched_off() {
+        for on in [None, Some(""), Some("1"), Some("on")] {
+            assert!(photo_layouts_requested(on), "{on:?}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!photo_layouts_requested(Some(off)), "{off}");
+        }
+    }
 
     #[test]
     fn photo_hooks_require_the_supported_image_and_all_three_calls() {

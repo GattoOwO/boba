@@ -1,5 +1,5 @@
 //! The submit path's zones in the profiler (builds that are its client,
-//! `larp_tracy::ON`; nothing otherwise): the title's queue calls and
+//! `larp_tracy::ZONES`; nothing otherwise): the title's queue calls and
 //! present, the frame event wait, the layer's places around a submission
 //! ([`enter`]), the stages of a submission one after another inside it
 //! ([`submission`], [`to`]), and the waits and host calls inside those
@@ -91,7 +91,7 @@ thread_local! {
 
 fn of(place: Place) -> Zone {
     use larp_tracy::location as at;
-    if !larp_tracy::connected() {
+    if !larp_tracy::recording() {
         return Zone::off();
     }
     Zone::at(match place {
@@ -133,7 +133,7 @@ pub(crate) struct Opened {
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
-    if !larp_tracy::ON {
+    if !larp_tracy::ZONES {
         return Opened { zone: None, outer: None };
     }
     let zone = of(place);
@@ -143,7 +143,7 @@ pub(crate) fn enter(place: Place) -> Opened {
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
-    if !larp_tracy::ON {
+    if !larp_tracy::ZONES {
         return Opened { zone: None, outer: None };
     }
     let zone = larp_tracy::zone!("submission");
@@ -153,7 +153,7 @@ pub(crate) fn submission() -> Opened {
 
 impl Drop for Opened {
     fn drop(&mut self) {
-        if !larp_tracy::ON {
+        if !larp_tracy::ZONES {
             return;
         }
         // Its last stage, then itself, then the stage it interrupted
@@ -167,7 +167,7 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
-    if !larp_tracy::ON {
+    if !larp_tracy::ZONES {
         return;
     }
     drop(STAGE.with(|s| s.take()));
@@ -178,7 +178,7 @@ pub(crate) fn to(place: Place) {
 /// A wait or host call, a zone until it goes.
 pub(crate) fn within(kind: Kind) -> Zone {
     use larp_tracy::location as at;
-    if !larp_tracy::connected() {
+    if !larp_tracy::recording() {
         return Zone::off();
     }
     Zone::at(match kind {

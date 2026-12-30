@@ -386,116 +386,94 @@ impl Port {
     }
 }
 
-/// Minimum warm worker threads retained by [`Pool`] even while idle.
-const MIN_IDLE_WORKERS: usize = 4;
-/// Hard ceiling on concurrent OS threads spawned by [`Pool`] during task bursts.
-const MAX_WORKERS: usize = 32;
-/// How long surplus idle workers above [`MIN_IDLE_WORKERS`] stay alive before exiting.
-const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-
-struct PoolState {
-    queue: VecDeque<ScheduledTask>,
-    /// Workers currently parked in `ready.wait` / `ready.wait_timeout`.
-    idle: usize,
-    /// Workers spawned but not yet inside `Pool::work`.
-    spawning: usize,
-    /// Total live + spawning worker threads.
-    workers: usize,
-}
-
-impl PoolState {
-    const fn new() -> Self {
-        Self {
-            queue: VecDeque::new(),
-            idle: 0,
-            spawning: 0,
-            workers: 0,
-        }
-    }
-}
-
-/// The thread pool behind thread-pool ports: idle workers are reused, a new
-/// one starts up to [`MAX_WORKERS`] whenever queued work exceeds idle and
-/// spawning workers so blocking callbacks never starve, and surplus idle
-/// workers above [`MIN_IDLE_WORKERS`] exit after [`WORKER_IDLE_TIMEOUT`].
+/// The thread pool behind thread-pool ports: idle workers are reused, and a
+/// new one starts whenever more tasks wait than workers idle, so a callback
+/// that blocks on another never starves it. Workers stay for reuse.
 struct Pool {
     state: Mutex<PoolState>,
     ready: Condvar,
 }
 
-static POOL: Pool = Pool {
-    state: Mutex::new(PoolState::new()),
-    ready: Condvar::new(),
-};
+struct PoolState {
+    tasks: VecDeque<ScheduledTask>,
+    idle: usize,
+    // Workers not yet in work(), including launches still in progress.
+    spawning: usize,
+    // Tasks reserved by submitters until their spawn calls return.
+    reserved: usize,
+}
+
+static POOL: Pool = Pool::new();
 
 impl Pool {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(PoolState {
+                tasks: VecDeque::new(),
+                idle: 0,
+                spawning: 0,
+                reserved: 0,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
     fn submit(&'static self, task: ScheduledTask) -> Result<(), ScheduledTask> {
+        self.submit_with(task, || {
+            std::thread::Builder::new().spawn(move || {
+                larp_tracy::thread_name("xasync: worker");
+                super::placement::title_thread();
+                self.work()
+            }).is_ok()
+        })
+    }
+
+    fn submit_with(&self, task: ScheduledTask, spawn: impl FnOnce() -> bool) -> Result<(), ScheduledTask> {
         let mut state = lock(&self.state);
         if task.is_canceled() {
             return Err(task);
         }
-        let need_spawn = state.queue.len() >= state.idle + state.spawning && state.workers < MAX_WORKERS;
-        if need_spawn {
-            state.workers += 1;
+        if state.tasks.len() + state.reserved >= state.idle + state.spawning {
+            // A worker may reach work() before spawn returns. Reserve both
+            // sides so concurrent submitters cannot spend its slot twice.
             state.spawning += 1;
-            // Refuse before enqueueing if no worker exists and spawning fails.
-            let worker = std::thread::Builder::new().spawn(move || {
-                larp_tracy::thread_name("xasync: worker");
-                super::placement::title_thread();
-                self.work()
-            });
-            if worker.is_err() {
-                state.workers -= 1;
+            state.reserved += 1;
+            drop(state);
+            let started = spawn();
+            state = lock(&self.state);
+            state.reserved -= 1;
+            if !started {
                 state.spawning -= 1;
-                if state.workers == 0 {
-                    return Err(task);
-                }
-                self.ready.notify_one();
+                return Err(task);
             }
-        } else {
-            self.ready.notify_one();
+            // Termination may have drained the queue while we were unlocked.
+            if task.is_canceled() {
+                return Err(task);
+            }
         }
-        state.queue.push_back(task);
+        state.tasks.push_back(task);
+        drop(state);
+        self.ready.notify_one();
         Ok(())
     }
 
     fn drain_for(&self, accounting: &Arc<QueueAccounting>) -> Vec<ScheduledTask> {
-        let mut state = lock(&self.state);
-        drain_queue_tasks(&mut state.queue, accounting)
+        drain_queue_tasks(&mut lock(&self.state).tasks, accounting)
     }
 
     fn work(&self) {
-        self.work_with_limits(MIN_IDLE_WORKERS, WORKER_IDLE_TIMEOUT);
-    }
-
-    fn work_with_limits(&self, min_idle: usize, idle_timeout: Duration) {
         let mut state = lock(&self.state);
-        state.spawning = state.spawning.saturating_sub(1);
+        state.spawning -= 1;
         loop {
-            while state.queue.is_empty() {
+            while state.tasks.is_empty() {
                 state.idle += 1;
-                if state.workers > min_idle {
-                    let (next, waited) = self
-                        .ready
-                        .wait_timeout(state, idle_timeout)
-                        .unwrap_or_else(|e| e.into_inner());
-                    state = next;
-                    state.idle -= 1;
-                    if waited.timed_out() && state.queue.is_empty() && state.workers > min_idle {
-                        state.workers -= 1;
-                        return;
-                    }
-                } else {
-                    state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
-                    state.idle -= 1;
-                }
+                state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                state.idle -= 1;
             }
-            let task = state.queue.pop_front();
+            let task = state.tasks.pop_front().unwrap();
             drop(state);
-            if let Some(task) = task {
-                let canceled = task.is_canceled();
-                task.run(canceled);
-            }
+            let canceled = task.is_canceled();
+            task.run(canceled);
             state = lock(&self.state);
         }
     }
@@ -514,6 +492,7 @@ struct TermState {
 pub struct Queue {
     ports: [Arc<Port>; 2],
     monitors: Mutex<Vec<(u64, usize, usize)>>,
+    monitor_count: AtomicUsize,
     accounting: Arc<QueueAccounting>,
 }
 
@@ -545,6 +524,7 @@ impl Queue {
         Arc::new(Queue {
             ports,
             monitors: Mutex::default(),
+            monitor_count: AtomicUsize::new(0),
             accounting: QueueAccounting::new(),
         })
     }
@@ -591,6 +571,9 @@ impl Queue {
             return Err(task);
         };
         self.ports[port as usize].submit(task)?;
+        if self.monitor_count.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
         // Copied out: a monitor may unregister itself.
         let monitors = lock(&self.monitors).clone();
         if monitors.is_empty() {
@@ -871,7 +854,9 @@ pub fn XTaskQueueRegisterMonitor(
         return E_INVALIDARG;
     }
     let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    lock(&queue.monitors).push((id, context as usize, callback as usize));
+    let mut monitors = lock(&queue.monitors);
+    monitors.push((id, context as usize, callback as usize));
+    queue.monitor_count.store(monitors.len(), Ordering::Release);
     // SAFETY: checked non-null.
     unsafe { token.write(id) };
     S_OK
@@ -879,7 +864,9 @@ pub fn XTaskQueueRegisterMonitor(
 
 pub fn XTaskQueueUnregisterMonitor(handle: *const Queue, token: u64) {
     if let Some(queue) = queue(handle) {
-        lock(&queue.monitors).retain(|m| m.0 != token);
+        let mut monitors = lock(&queue.monitors);
+        monitors.retain(|m| m.0 != token);
+        queue.monitor_count.store(monitors.len(), Ordering::Release);
     }
 }
 
@@ -1782,6 +1769,61 @@ mod tests {
     mod provider_lifetime;
     mod text_entry;
 
+    #[test]
+    fn pool_launch_is_unlocked_and_rolls_back_on_failure_or_termination() {
+        let pool = Pool::new();
+        let owner = QueueAccounting::new();
+        let task = || ScheduledTask {
+            task: Task { context: 0, callback: TaskCallback::Background(Box::new(|| {})) },
+            work: owner.try_acquire_work().unwrap(),
+        };
+        let result = pool.submit_with(task(), || {
+            assert_eq!(pool.state.try_lock().unwrap().spawning, 1);
+            false
+        });
+        assert!(result.is_err());
+        drop(result);
+        assert_eq!(lock(&pool.state).spawning, 0);
+        assert!(lock(&pool.state).tasks.is_empty());
+        assert_eq!(lock(&pool.state).reserved, 0);
+        let result = pool.submit_with(task(), || {
+            // Simulate a worker arriving before spawn returns.
+            let mut state = lock(&pool.state);
+            state.spawning -= 1;
+            state.idle += 1;
+            drop(state);
+            assert!(pool.drain_for(&owner).is_empty());
+            owner.terminated.store(true, Ordering::Release);
+            true
+        });
+        assert!(result.is_err());
+        drop(result);
+        assert_eq!(lock(&pool.state).spawning, 0);
+        assert_eq!(lock(&pool.state).reserved, 0);
+        assert!(lock(&pool.state).tasks.is_empty());
+        assert_eq!(lock(&owner.term).outstanding, 0);
+    }
+
+    #[test]
+    fn unmonitored_delivery_skips_the_monitor_lock() {
+        extern "system" fn noop(_: *mut c_void, _: bool) {}
+        extern "system" fn monitor(_: *mut c_void, _: *const Queue, _: u32) {}
+        let q = Queue::new([Port::new(Mode::Immediate), Port::new(Mode::Manual)]);
+        let handle = Arc::as_ptr(&q);
+        let mut tokens = [0; 2];
+        for token in &mut tokens {
+            assert_eq!(XTaskQueueRegisterMonitor(handle, std::ptr::null_mut(), Some(monitor), token), S_OK);
+        }
+        assert_eq!(q.monitor_count.load(Ordering::Acquire), 2);
+        XTaskQueueUnregisterMonitor(handle, tokens[0]);
+        XTaskQueueUnregisterMonitor(handle, tokens[0]);
+        assert_eq!(q.monitor_count.load(Ordering::Acquire), 1);
+        XTaskQueueUnregisterMonitor(handle, tokens[1]);
+        let _guard = lock(&q.monitors);
+        assert_eq!(q.monitor_count.load(Ordering::Acquire), 0);
+        assert_eq!(q.submit(WORK, 0, Task::new(std::ptr::null_mut(), noop)), S_OK);
+    }
+
     fn manual_queue() -> *const Queue {
         let mut q = std::ptr::null();
         assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
@@ -2372,37 +2414,5 @@ mod tests {
 
         XTaskQueueCloseHandle(manual_comp);
         XTaskQueueCloseHandle(composite);
-    }
-
-    #[test]
-    fn pool_surplus_workers_exit_after_idle_timeout_while_keeping_min_idle() {
-        let pool = Box::leak(Box::new(Pool {
-            state: Mutex::new(PoolState::new()),
-            ready: Condvar::new(),
-        }));
-        let mut handles = Vec::new();
-        {
-            let mut st = lock(&pool.state);
-            st.workers = 3;
-            st.spawning = 3;
-        }
-        for _ in 0..3 {
-            let p: &'static Pool = pool;
-            handles.push(std::thread::spawn(move || {
-                p.work_with_limits(1, Duration::from_millis(40));
-            }));
-        }
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(2) {
-            let st = lock(&pool.state);
-            if st.workers == 1 && st.idle == 1 {
-                break;
-            }
-            drop(st);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let st = lock(&pool.state);
-        assert_eq!(st.workers, 1, "surplus workers above min_idle must exit after idle timeout");
-        assert_eq!(st.idle, 1);
     }
 }

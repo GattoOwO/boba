@@ -1,7 +1,7 @@
+// Ported from larp-more-better v0.8.1, GPL-3.0-or-later
 //! DualSense haptics (`LARP_DS_HAPTICS`, default on when a PlayStation
 //! controller is detected; `0` disables): the PS5 build's haptic sounds,
-//! played on the controller's actuators. Ported from lobomfz/VIctory-xmem#273
-//! (`crates/victory-loader/src/haptics.rs`, f9b5585), Windows only.
+//! played on the controller's actuators. Windows HID haptics output (GPL-3.0-or-later).
 //!
 //! Sounds meant for the pad's actuators carry effect route 7, which both
 //! builds' mixers send to the `PadHaptics` mix group. A mix group is one of
@@ -16,26 +16,34 @@
 //! that group's two channels into a ring; a thread of ours plays the ring on
 //! channels 3 and 4 (the actuators) of the controller's 4-channel USB audio
 //! endpoint, "Speakers (DualSense Wireless Controller)", through WASAPI in
-//! shared mode. Channels 1 and 2 (the pad's speaker) stay silent. When the
+//! shared mode. Route 6 (`Pad` speaker: phone calls, UI cues, chimes; and
+//! optionally police radio) is off by default so those sounds stay on the
+//! main output (TV/PC headphones) unless `LARP_DS_SPEAKER=1` enables it. When the
 //! group has nothing to play the title skips it, and the endpoint plays
 //! silence.
 //!
 //! Gain: the title's audio settings give haptics +14 dB on PC with a PS5
 //! controller (`Haptics_PC_With_PS5_Controller_Gain`, our case: Windows
 //! audio to the controller) and +20 dB on the PS5 (`Haptics_PS5_Gain`); the
-//! Xbox build applies neither. The default is +8 dB: in play the group peaks
-//! around -5 dBFS, so +14 clips the loudest events, and +8 felt right on a
-//! wired pad. `LARP_HAPTICS_GAIN_DB` overrides it. `LARP_HAPTICS_LOG=1`
-//! logs the group's state once and the levels and frame counts every few
-//! seconds.
+//! Xbox build applies neither. With the PS5 feel (`super::feel`) the title
+//! mixes at the PS5's gain and ours defaults to 0 dB; without it, +8 dB.
+//! `LARP_HAPTICS_GAIN_DB` overrides it. `LARP_HAPTICS_LOG=1` logs the
+//! group's state once and the levels and frame counts every few seconds.
+//!
+//! A DualSense plays its actuators and speaker only in haptics mode: while a
+//! stream is open, its output reports leave the rumble-emulation bits clear
+//! (`super::playstation`) and the motors the title asks for play here as a
+//! low hum. Over Bluetooth, which has no audio endpoint, the actuators get
+//! 3 kHz samples in HID report 0x32. Both links are low-passed below the
+//! pad's fold-back (`super::band`) with the PS5 feel on.
+//!
+//! `dualsense-ps5.dll` in a mods folder does all of this itself: with it,
+//! nothing here is placed.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 #[cfg(windows)]
 use std::sync::Condvar;
 use std::sync::Mutex;
-
-#[cfg(all(windows, feature = "diagnostics"))]
-mod cadence;
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
 /// (`push rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`, all
@@ -59,6 +67,62 @@ const GROUP_BUFFERS: usize = 0x670;
 const GROUP_CHANNELS: usize = 0x7d0;
 const GROUP_OUTPUT: usize = 0x7b0;
 const GROUP_SENDS: usize = 0x7cc;
+const GROUP_CAPACITY: usize = 0x10;
+const REGISTERED: usize = 0x1240;
+const REGISTERED_COUNT: usize = 0x12d0;
+const REGISTERED_MAX: i32 = ((REGISTERED_COUNT - REGISTERED) / 8) as i32;
+
+const PAD_HAPTICS_TAIL: usize = 0x5cb_302b;
+const PAD_HAPTICS_TAIL_BYTES: [u8; 5] = [0xe9, 0x70, 0x8a, 0xc4, 0xff];
+const REGISTER_GROUP: usize = 0x58f_baa0;
+const REGISTER_GROUP_PROLOGUE: [u8; 7] = [0x48, 0x63, 0x81, 0xd0, 0x12, 0x00, 0x00];
+const CREATE_GROUP: usize = 0x180_e380;
+const CREATE_GROUP_PROLOGUE: [u8; 12] = [
+    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x38,
+];
+const ROUTE_TABLE: usize = 0x674_f470;
+const ROUTE_FIRST: usize = 2;
+const ROUTE_SPEAKER: usize = 6;
+const ROUTE_HAPTICS: usize = 7;
+const ROUTE_NONE_TARGET: usize = 0x4de_7317;
+const ROUTE_HAPTICS_TARGET: usize = 0x4de_7344;
+const ROUTE_REWRITE: usize = 0x4de_69cf;
+const ROUTE_REWRITE_BYTES: [u8; 10] = [0xbf, 0x02, 0x00, 0x00, 0x00, 0xe9, 0xdf, 0xfd, 0xff, 0xff];
+const ROUTE_REWRITE_NEXT: usize = 0x4de_67b8;
+const ROUTE6_BRANCH: usize = 0x4de_6bc0;
+const ROUTE6_BRANCH_BYTES: [u8; 6] = [0x0f, 0x84, 0xf6, 0x03, 0x00, 0x00];
+const ROUTE6_CASE: usize = 0x4de_6fbc;
+const SEND: usize = 0x4de_7800;
+const SEND_PROLOGUE: [u8; 9] = [0x48, 0x83, 0xec, 0x48, 0x83, 0xf9, 0xff, 0x74, 0x43];
+const NO_GROUP: u32 = u32::MAX;
+const PAD_CHANNELS: u32 = 2;
+
+const RADIO_GROUP_STORE: usize = 0xb9_a3bd;
+const RADIO_GROUP_STORE_BYTES: [u8; 9] = [0x66, 0x41, 0x89, 0x84, 0x24, 0x82, 0x03, 0x00, 0x00];
+const RADIO_GROUP_STORE_NEXT: usize = RADIO_GROUP_STORE + RADIO_GROUP_STORE_BYTES.len();
+const RADIO_ROUTE_STORE: [u8; 9] = [0x41, 0xc6, 0x84, 0x24, 0x94, 0x03, 0x00, 0x00, 0x06];
+/// The radio's own way where nothing but the radio goes to the pad: a number the title gives no sound (its own end at 0x77, and it keeps 7 bits of
+/// it), so that the phone and the menus, which are 6 too, stay on the main output.
+const RADIO_ALONE: u8 = 0x7e;
+/// `cmp ebp, 6; je ROUTE6_CASE`: which way a sound goes, [`ROUTE6_BRANCH`] with the comparison before it.
+const ROUTE_CHOICE: usize = 0x4de_6bbd;
+const ROUTE_CHOICE_BYTES: [u8; 9] = [0x83, 0xfd, 0x06, 0x0f, 0x84, 0xf6, 0x03, 0x00, 0x00];
+const ROUTE_CHOICE_NEXT: usize = ROUTE_CHOICE + ROUTE_CHOICE_BYTES.len();
+/// `cmp byte ptr [rbp + 0x8fe], 6`: the pad's sounds get no echo of the place. What it says is read two instructions later.
+const DRY_ROUTE: usize = 0x148_1833;
+const DRY_ROUTE_BYTES: [u8; 7] = [0x80, 0xbd, 0xfe, 0x08, 0x00, 0x00, 0x06];
+const RADIO_UPDATE: usize = 0xb9_9f80;
+const RADIO_UPDATE_PROLOGUE: [u8; 19] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0x08,
+    0x04, 0x00, 0x00,
+];
+const RADIO_SOUND_B: usize = 0x18;
+const SOUND_OF_HANDLE: usize = 0x4da_31b0;
+const SOUND_OF_HANDLE_PROLOGUE: [u8; 5] = [0x44, 0x0f, 0xb6, 0x41, 0x06];
+const SOUND_STOP: usize = 0x95_19a0;
+const SOUND_STOP_PROLOGUE: [u8; 6] = [0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
+const SOUND_STOP_HASH: u32 = 0x7585_d45d;
+const RADIO_SEEN_MAX: usize = 64;
 
 /// Samples per channel in a mixer frame.
 const FRAME: usize = 256;
@@ -69,18 +133,39 @@ const RING: usize = 4096;
 /// Most frames kept waiting for the player (~43 ms).
 const BACKLOG: usize = 2048;
 const DEFAULT_GAIN_DB: f32 = 8.0;
+/// Safe clamp range for `LARP_HAPTICS_GAIN_DB` (dB).
+const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -24.0..=24.0;
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static HOOKED: AtomicBool = AtomicBool::new(false);
 static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static LIVE_DISABLED: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
 /// Linear gain, as f32 bits.
 static GAIN: AtomicU32 = AtomicU32::new(0);
+static SPEAKER_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
+static SPEAKER: AtomicBool = AtomicBool::new(false);
+static BT_SPEAKER: AtomicBool = AtomicBool::new(true);
+static PLAYING: AtomicBool = AtomicBool::new(false);
+static BT_SPEAKER_LIVE: AtomicBool = AtomicBool::new(false);
+static PAD_GROUP: AtomicUsize = AtomicUsize::new(0);
+static PAD_ROUTE: AtomicU32 = AtomicU32::new(NO_GROUP);
+static PAD_MANAGER: AtomicUsize = AtomicUsize::new(0);
+static PAD_DESCRIBED: AtomicBool = AtomicBool::new(false);
+static ROUTED: AtomicU32 = AtomicU32::new(0);
+static ROUTE_SLOT: AtomicUsize = AtomicUsize::new(0);
+static RADIO: AtomicBool = AtomicBool::new(true);
+/// Nothing but the police radio goes to the pad's speaker.
+static ONLY_RADIO: AtomicBool = AtomicBool::new(false);
+static RADIO_SLOT: AtomicUsize = AtomicUsize::new(0);
+static RADIO_GEN: AtomicU32 = AtomicU32::new(0);
+static RADIO_WAS_ON: AtomicBool = AtomicBool::new(false);
+static RADIO_SEEN: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+static RADIO_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static RADIO_BASE: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HapticsSetting {
@@ -186,42 +271,86 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
     RING_STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Writes `frames` (stereo, before gain) into `out`, an interleaved buffer of
-/// `channels` channels, on channels 3 and 4; every other channel is zero.
-fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) {
+static SPEAKER_RING: Mutex<Option<Ring>> = Mutex::new(None);
+
+fn lock_speaker() -> std::sync::MutexGuard<'static, Option<Ring>> {
+    SPEAKER_RING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn clear_rings() {
+    if let Some(ring) = lock().as_mut() {
+        ring.clear();
+    }
+    if let Some(ring) = lock_speaker().as_mut() {
+        ring.clear();
+    }
+}
+
+fn interleave(
+    haptics: &[[f32; 2]],
+    speaker: &[[f32; 2]],
+    gain: f32,
+    speaker_gain: f32,
+    channels: usize,
+    out: &mut [f32],
+) {
     out.fill(0.0);
     if channels < 4 {
         return;
     }
-    for (frame, o) in frames.iter().zip(out.chunks_exact_mut(channels)) {
-        o[2] = (frame[0] * gain).clamp(-1.0, 1.0);
-        o[3] = (frame[1] * gain).clamp(-1.0, 1.0);
+    for (i, o) in out.chunks_exact_mut(channels).enumerate() {
+        if let Some(frame) = speaker.get(i) {
+            o[0] = (frame[0] * speaker_gain).clamp(-1.0, 1.0);
+            o[1] = (frame[1] * speaker_gain).clamp(-1.0, 1.0);
+        }
+        if let Some(frame) = haptics.get(i) {
+            o[2] = (frame[0] * gain).clamp(-1.0, 1.0);
+            o[3] = (frame[1] * gain).clamp(-1.0, 1.0);
+        }
     }
 }
 
-/// The actuator gain's range in dB, for the variable and the F10 row alike.
-const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -24.0..=24.0;
-
-/// The linear actuator gain for `db`, clamped to [`GAIN_DB_RANGE`]; `None`
-/// for NaN or an infinity.
-fn linear_gain(db: f32) -> Option<f32> {
-    db.is_finite().then(|| 10f32.powf(db.clamp(*GAIN_DB_RANGE.start(), *GAIN_DB_RANGE.end()) / 20.0))
+fn decibels_to_gain(raw: Option<&str>, default_db: f32) -> f32 {
+    let db = raw
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|db| db.is_finite())
+        .map(|db| db.clamp(*GAIN_DB_RANGE.start(), *GAIN_DB_RANGE.end()))
+        .unwrap_or(default_db);
+    10f32.powf(db / 20.0)
 }
 
-/// The start gain from `LARP_HAPTICS_GAIN_DB`'s text: [`DEFAULT_GAIN_DB`]
-/// when it is unset or not a number, and clamped like the F10 row, so a
-/// value such as `40` cannot turn every effect into a clipped full-strength
-/// buzz.
-fn gain_from_text(text: Option<&str>) -> f32 {
-    let db = text.and_then(|v| v.trim().parse::<f32>().ok()).filter(|db| db.is_finite());
-    if let Some(db) = db.filter(|db| !GAIN_DB_RANGE.contains(db)) {
-        tracing::warn!(db, "LARP_HAPTICS_GAIN_DB is outside -24..+24 dB; clamped");
+#[cfg(test)]
+fn gain_from_text(raw: Option<&str>) -> f32 {
+    decibels_to_gain(raw, DEFAULT_GAIN_DB)
+}
+
+fn speaker_gain_from_text(raw: Option<&str>) -> f32 {
+    decibels_to_gain(raw, 0.0)
+}
+
+#[cfg(windows)]
+fn gain_from_env(ps5_gain: bool) -> f32 {
+    decibels_to_gain(
+        std::env::var("LARP_HAPTICS_GAIN_DB").ok().as_deref(),
+        default_gain_db(ps5_gain),
+    )
+}
+
+fn speaker_enabled(text: Option<&str>) -> bool {
+    parse_haptics_setting(text) == HapticsSetting::ForceOn
+}
+
+#[cfg(windows)]
+fn speaker_gain_from_env() -> f32 {
+    speaker_gain_from_text(std::env::var("LARP_DS_SPEAKER_GAIN_DB").ok().as_deref())
+}
+
+/// Drops queued `PadHaptics` audio when the title's Vibration & Haptics Strength
+/// slider is moved to 0 (#17).
+pub(super) fn clear_pending() {
+    if let Some(ring) = lock().as_mut() {
+        ring.clear();
     }
-    db.and_then(linear_gain).unwrap_or_else(|| 10f32.powf(DEFAULT_GAIN_DB / 20.0))
-}
-
-fn gain_from_env() -> f32 {
-    gain_from_text(std::env::var("LARP_HAPTICS_GAIN_DB").ok().as_deref())
 }
 
 /// The `PadHaptics` group, once the title has made it.
@@ -246,18 +375,19 @@ unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
 
 /// In front of the mixer's per-group output step.
 unsafe extern "system" fn output_step(group: usize) -> usize {
-    #[cfg(all(windows, feature = "diagnostics"))]
-    // SAFETY: the displaced prologue reads this live group's output object.
-    unsafe {
-        cadence::observe(group);
-    }
-    let feedback = super::Feedback::current();
-    if feedback.enabled() && ACTIVE.load(Ordering::Relaxed) {
+    if ACTIVE.load(Ordering::Relaxed) {
         let base = IMAGE.load(Ordering::Relaxed);
-        // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
         unsafe {
             if pad_haptics_group(base) == Some(group) {
-                take(group, feedback);
+                let feedback = super::Feedback::current();
+                if ENABLED.load(Ordering::Acquire) && feedback.enabled() {
+                    take(group, feedback);
+                }
+            } else if SPEAKER.load(Ordering::Relaxed)
+                && group != 0
+                && PAD_GROUP.load(Ordering::Acquire) == group
+            {
+                take_speaker(group);
             }
         }
     }
@@ -297,12 +427,303 @@ unsafe fn take(group: usize, feedback: super::Feedback) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if let Some(ring) = lock().as_mut()
-            && feedback.allows()
+        let mut guard = lock();
+        if feedback.allows()
+            && let Some(ring) = guard.as_mut()
         {
             ring.push(left, right);
         }
     }
+}
+
+unsafe fn take_speaker(group: usize) {
+    unsafe {
+        if LOG.load(Ordering::Relaxed) && !PAD_DESCRIBED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                group = format_args!("{group:#x}"),
+                channels = std::ptr::read_volatile((group + GROUP_CHANNELS) as *const u32),
+                "haptics: first Pad (speaker) frame"
+            );
+        }
+        if let Some(ring) = lock_speaker().as_mut() {
+            take_mono(group, ring);
+        }
+    }
+}
+
+unsafe fn take_mono(group: usize, ring: &mut Ring) {
+    unsafe {
+        let channels = std::ptr::read_volatile((group + GROUP_CHANNELS) as *const u32);
+        if channels == 0 {
+            return;
+        }
+        let first = std::ptr::read_volatile((group + GROUP_BUFFERS) as *const *const f32);
+        if first.is_null() {
+            return;
+        }
+        let mono = std::slice::from_raw_parts(first, FRAME);
+        ring.push(mono, mono);
+    }
+}
+
+type CreateGroup = unsafe extern "system" fn(usize, *const u8, u32, u8, u8, i32) -> usize;
+type RegisterGroup = unsafe extern "system" fn(usize, usize) -> usize;
+
+unsafe extern "system" fn after_pad_haptics(manager: usize, group: usize) -> usize {
+    let base = IMAGE.load(Ordering::Relaxed);
+    unsafe {
+        let register = std::mem::transmute::<usize, RegisterGroup>(base + REGISTER_GROUP);
+        let result = register(manager, group);
+        make_pad_group(
+            manager,
+            std::mem::transmute::<usize, CreateGroup>(base + CREATE_GROUP),
+            register,
+        );
+        result
+    }
+}
+
+unsafe fn make_pad_group(manager: usize, create: CreateGroup, register: RegisterGroup) {
+    if manager == 0 || PAD_MANAGER.swap(manager, Ordering::AcqRel) == manager {
+        return;
+    }
+    unsafe {
+        let capacity = std::ptr::read_volatile((manager + GROUP_CAPACITY) as *const u32);
+        let count = std::ptr::read_volatile((manager + GROUP_COUNT) as *const u32);
+        let registered = std::ptr::read_volatile((manager + REGISTERED_COUNT) as *const i32);
+        if count >= capacity || !(0..REGISTERED_MAX).contains(&registered) {
+            tracing::warn!(
+                count,
+                capacity,
+                registered,
+                "haptics: no room for the Pad group; the pad speaker's sounds stay on the TV"
+            );
+            return;
+        }
+        let group = create(manager, c"Pad".as_ptr().cast(), PAD_CHANNELS, 1, 0, -1);
+        let groups = std::ptr::read_volatile((manager + GROUPS) as *const usize);
+        if group == 0
+            || groups == 0
+            || group < groups
+            || !(group - groups).is_multiple_of(GROUP_SIZE)
+        {
+            tracing::warn!("haptics: the title did not make the Pad group");
+            return;
+        }
+        register(manager, group);
+        let Ok(id) = u32::try_from((group - groups) / GROUP_SIZE) else {
+            return;
+        };
+        PAD_ROUTE.store(id, Ordering::Release);
+        PAD_GROUP.store(group, Ordering::Release);
+        refresh_route_six();
+        tracing::info!(
+            id,
+            channels = PAD_CHANNELS,
+            group = format_args!("{group:#x}"),
+            "haptics: made the Pad group (route 6, the pad speaker's sounds)"
+        );
+    }
+}
+
+/// `LARP_DS_SPEAKER=police`: the police radio plays on the pad, the phone and the menus on the main output.
+fn only_police_radio(text: Option<&str>) -> bool {
+    text.is_some_and(|text| text.trim().eq_ignore_ascii_case("police"))
+}
+
+fn should_hook_pad_speaker(speaker_enabled: bool) -> bool {
+    speaker_enabled
+}
+
+pub(super) fn speaker_live_for(bluetooth: bool) -> bool {
+    let output_ready = if bluetooth {
+        BT_SPEAKER_LIVE.load(Ordering::Acquire)
+    } else {
+        PLAYING.load(Ordering::Acquire)
+    };
+    ACTIVE.load(Ordering::Relaxed)
+        && output_ready
+        && SPEAKER.load(Ordering::Relaxed)
+        && PAD_GROUP.load(Ordering::Acquire) != 0
+        && PAD_ROUTE.load(Ordering::Acquire) != NO_GROUP
+}
+
+pub(super) fn speaker_live() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+        && (PLAYING.load(Ordering::Relaxed) || BT_SPEAKER_LIVE.load(Ordering::Relaxed))
+        && SPEAKER.load(Ordering::Relaxed)
+        && PAD_GROUP.load(Ordering::Acquire) != 0
+        && PAD_ROUTE.load(Ordering::Acquire) != NO_GROUP
+}
+
+fn route_six() -> u32 {
+    if speaker_live() && !ONLY_RADIO.load(Ordering::Relaxed) { 6 } else { 2 }
+}
+
+fn radio_on() -> bool {
+    RADIO.load(Ordering::Relaxed) && speaker_live()
+}
+
+fn refresh_route_six() {
+    let slot = ROUTE_SLOT.load(Ordering::Acquire);
+    if slot != 0 {
+        unsafe { (*(slot as *const AtomicU32)).store(route_six(), Ordering::Relaxed) };
+    }
+    let slot = RADIO_SLOT.load(Ordering::Acquire);
+    if slot != 0 {
+        unsafe { (*(slot as *const AtomicU32)).store(u32::from(radio_on()), Ordering::Relaxed) };
+    }
+    let on = radio_on();
+    if RADIO_WAS_ON.swap(on, Ordering::Relaxed) != on {
+        RADIO_GEN.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn set_playing(playing: bool) {
+    PLAYING.store(playing, Ordering::Release);
+    refresh_route_six();
+}
+
+fn set_bt_speaker_live(live: bool) {
+    if BT_SPEAKER_LIVE.swap(live, Ordering::AcqRel) != live {
+        refresh_route_six();
+    }
+}
+
+extern "system" fn speaker_route(_engine: usize, _route: u32, _flag: u32) -> i32 {
+    if speaker_live() {
+        ROUTED.fetch_add(1, Ordering::Relaxed);
+        PAD_ROUTE.load(Ordering::Acquire) as i32
+    } else {
+        0
+    }
+}
+
+fn radio_needs_restart(seen: &mut Vec<(usize, u32)>, emitter: usize, generation: u32) -> bool {
+    if generation == 0 {
+        return false;
+    }
+    if let Some(entry) = seen.iter_mut().find(|(e, _)| *e == emitter) {
+        if entry.1 == generation {
+            return false;
+        }
+        entry.1 = generation;
+        return true;
+    }
+    if seen.len() >= RADIO_SEEN_MAX {
+        seen.remove(0);
+    }
+    seen.push((emitter, generation));
+    true
+}
+
+extern "system" fn radio_update(emitter: usize, a: usize, b: usize, c: usize) -> usize {
+    let generation = RADIO_GEN.load(Ordering::Relaxed);
+    let restart = emitter != 0
+        && radio_needs_restart(
+            &mut RADIO_SEEN.lock().unwrap_or_else(|e| e.into_inner()),
+            emitter,
+            generation,
+        );
+    let base = RADIO_BASE.load(Ordering::Acquire);
+    if restart && base != 0 {
+        unsafe {
+            let sound_of: extern "system" fn(usize) -> usize =
+                std::mem::transmute(base + SOUND_OF_HANDLE);
+            let stop: extern "system" fn(usize, u8, u32) = std::mem::transmute(base + SOUND_STOP);
+            let sound = sound_of(emitter + RADIO_SOUND_B);
+            if sound != 0 {
+                stop(sound, 1, SOUND_STOP_HASH);
+                tracing::info!(
+                    emitter = format_args!("{emitter:#x}"),
+                    "haptics: police radio restarted on its new route"
+                );
+            }
+        }
+    }
+    let original: extern "system" fn(usize, usize, usize, usize) -> usize =
+        unsafe { std::mem::transmute(RADIO_ORIGINAL.load(Ordering::Acquire)) };
+    original(emitter, a, b, c)
+}
+
+fn radio_stub(at: usize, flag: usize, back: usize, route: u8) -> Option<[u8; 44]> {
+    let disp = i32::try_from(flag as i64 - (at + 19) as i64).ok()?;
+    let mut c = [0u8; 44];
+    c[0..9].copy_from_slice(&RADIO_GROUP_STORE_BYTES);
+    c[9..11].copy_from_slice(&[0xf7, 0x05]);
+    c[11..15].copy_from_slice(&disp.to_le_bytes());
+    c[15..19].copy_from_slice(&1u32.to_le_bytes());
+    c[19..21].copy_from_slice(&[0x74, 30 - 21]);
+    c[21..30].copy_from_slice(&RADIO_ROUTE_STORE);
+    c[29] = route;
+    c[30..32].copy_from_slice(&[0xff, 0x25]);
+    c[36..44].copy_from_slice(&(back as u64).to_le_bytes());
+    Some(c)
+}
+
+const SELECTOR_SIX_LEN: usize = 94;
+
+fn selector_six(route: usize, send: usize, case: usize) -> [u8; SELECTOR_SIX_LEN] {
+    let mut c = [0u8; SELECTOR_SIX_LEN];
+    c[0..7].copy_from_slice(&[0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51]);
+    c[7..11].copy_from_slice(&[0x48, 0x83, 0xec, 0x48]);
+    c[11..17].copy_from_slice(&[0xc5, 0xf8, 0x11, 0x44, 0x24, 0x20]);
+    c[17..23].copy_from_slice(&[0xc5, 0xf8, 0x11, 0x4c, 0x24, 0x30]);
+    c[23..25].copy_from_slice(&[0x48, 0xb8]);
+    c[25..33].copy_from_slice(&(route as u64).to_le_bytes());
+    c[33..35].copy_from_slice(&[0x8b, 0x08]);
+    c[35..39].copy_from_slice(&[0xc5, 0xca, 0x58, 0xce]);
+    c[39..42].copy_from_slice(&[0x49, 0x89, 0xf8]);
+    c[42..45].copy_from_slice(&[0x45, 0x31, 0xc9]);
+    c[45..47].copy_from_slice(&[0x48, 0xb8]);
+    c[47..55].copy_from_slice(&(send as u64).to_le_bytes());
+    c[55..57].copy_from_slice(&[0xff, 0xd0]);
+    c[57..63].copy_from_slice(&[0xc5, 0xf8, 0x10, 0x44, 0x24, 0x20]);
+    c[63..69].copy_from_slice(&[0xc5, 0xf8, 0x10, 0x4c, 0x24, 0x30]);
+    c[69..73].copy_from_slice(&[0x48, 0x83, 0xc4, 0x48]);
+    c[73..80].copy_from_slice(&[0x41, 0x59, 0x41, 0x58, 0x5a, 0x59, 0x58]);
+    c[80..86].copy_from_slice(&[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]);
+    c[86..94].copy_from_slice(&(case as u64).to_le_bytes());
+    c
+}
+
+const ROUTE_CHOOSER_LEN: usize = 55;
+
+/// In the place of [`ROUTE_CHOICE`]: 6 goes where it went, [`RADIO_ALONE`] to `selector` while the pad plays (`flag`), and all else on.
+fn route_chooser(at: usize, flag: usize, selector: usize, on: usize, case: usize) -> Option<[u8; ROUTE_CHOOSER_LEN]> {
+    let near = |from: usize, to: usize| i32::try_from(to as i64 - from as i64).ok();
+    let mut c = [0u8; ROUTE_CHOOSER_LEN];
+    c[0..5].copy_from_slice(&[0x83, 0xfd, 0x06, 0x74, 41 - 5]);
+    c[5..10].copy_from_slice(&[0x83, 0xfd, RADIO_ALONE, 0x75, 27 - 10]);
+    c[10..12].copy_from_slice(&[0xf7, 0x05]);
+    c[12..16].copy_from_slice(&near(at + 20, flag)?.to_le_bytes());
+    c[16..20].copy_from_slice(&1u32.to_le_bytes());
+    c[20..22].copy_from_slice(&[0x74, 27 - 22]);
+    c[22] = 0xe9;
+    c[23..27].copy_from_slice(&near(at + 27, selector)?.to_le_bytes());
+    c[27..41].copy_from_slice(&absolute_jump(on));
+    c[41..55].copy_from_slice(&absolute_jump(case));
+    Some(c)
+}
+
+const DRY_CHOOSER_LEN: usize = 30;
+
+/// In the place of [`DRY_ROUTE`]: the radio's own way counts as 6 there.
+fn dry_chooser(back: usize) -> [u8; DRY_CHOOSER_LEN] {
+    let mut c = [0u8; DRY_CHOOSER_LEN];
+    c[0..7].copy_from_slice(&DRY_ROUTE_BYTES);
+    c[7..9].copy_from_slice(&[0x74, 16 - 9]);
+    c[9..16].copy_from_slice(&DRY_ROUTE_BYTES);
+    c[15] = RADIO_ALONE;
+    c[16..30].copy_from_slice(&absolute_jump(back));
+    c
+}
+
+fn branch_to(at: usize, target: usize) -> Option<[u8; 6]> {
+    let rel = i32::try_from(target as i64 - (at + ROUTE6_BRANCH_BYTES.len()) as i64).ok()?;
+    let mut je = [0x0f, 0x84, 0, 0, 0, 0];
+    je[2..].copy_from_slice(&rel.to_le_bytes());
+    Some(je)
 }
 
 /// Starts the WASAPI player thread and enables ring capture once (at startup
@@ -314,6 +735,7 @@ fn start_player() {
         return;
     }
     *lock() = Some(Ring::new(RING));
+    *lock_speaker() = Some(Ring::new(RING));
     ACTIVE.store(true, Ordering::Release);
     if let Err(e) = std::thread::Builder::new()
         .name("larp-haptics".into())
@@ -329,8 +751,11 @@ fn start_player() {
             "{:.1}",
             20.0 * f32::from_bits(GAIN.load(Ordering::Relaxed)).log10()
         ),
+        speaker = SPEAKER.load(Ordering::Relaxed),
+        only_police_radio = ONLY_RADIO.load(Ordering::Relaxed),
+        police_radio = RADIO.load(Ordering::Relaxed),
         log = LOG.load(Ordering::Relaxed),
-        "haptics: the PadHaptics submix goes to the DualSense's actuators (LARP_DS_HAPTICS, LARP_HAPTICS_GAIN_DB, LARP_HAPTICS_LOG)"
+        "haptics: PadHaptics goes to the DualSense's actuators, the Pad group (route 6) to its speaker (LARP_DS_HAPTICS, LARP_DS_SPEAKER, LARP_DS_POLICE_RADIO, LARP_HAPTICS_GAIN_DB, LARP_DS_SPEAKER_GAIN_DB, LARP_HAPTICS_LOG)"
     );
 }
 
@@ -347,7 +772,7 @@ fn wake_seq() -> u64 {
 }
 
 #[cfg(windows)]
-fn wake_player() {
+pub(super) fn wake_player() {
     let mut seq = WAKE_SEQ
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -365,85 +790,195 @@ fn wait_for_retry(since_seq: u64, timeout: std::time::Duration) {
     });
 }
 
+static ENABLED: AtomicBool = AtomicBool::new(true);
+static BLUETOOTH_STREAMING: AtomicBool = AtomicBool::new(false);
+static MOTORS: AtomicU32 = AtomicU32::new(0);
+static BAND: AtomicBool = AtomicBool::new(false);
+static DEFERRED: AtomicBool = AtomicBool::new(false);
+
+/// File names the standalone DualSense PS5 mod goes by in a mods folder; it
+/// plays the haptics, the pad speaker and the PS5 feel itself.
+pub const DUALSENSE_MOD: [&str; 2] = ["dualsense-ps5.dll", "dualsense_ps5.dll"];
+
+/// Whether haptics stream to a DualSense on this link now: its output
+/// reports must then leave the rumble-emulation bits clear.
+pub(super) fn streaming(bluetooth: bool) -> bool {
+    if bluetooth {
+        BLUETOOTH_STREAMING.load(Ordering::Acquire)
+    } else {
+        PLAYING.load(Ordering::Acquire)
+    }
+}
+
+/// The motor speeds (heavy, light) the title asks of a streaming DualSense,
+/// played as a hum.
+pub(super) fn set_motors((heavy, light): (u16, u16)) {
+    MOTORS.store(u32::from(heavy >> 8) << 8 | u32::from(light >> 8), Ordering::Relaxed);
+}
+
+fn motors() -> (f32, f32) {
+    let m = MOTORS.load(Ordering::Relaxed);
+    (f32::from((m >> 8) as u8) / 255.0, f32::from(m as u8) / 255.0)
+}
+
+/// Leaves haptics, the pad speaker and the PS5 feel to [`DUALSENSE_MOD`].
+pub(super) fn defer_to_mod() {
+    DEFERRED.store(true, Ordering::Release);
+}
+
+#[cfg(windows)]
+fn dualsense_mod_loaded() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    DUALSENSE_MOD.iter().any(|name| {
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        !unsafe { GetModuleHandleW(wide.as_ptr()) }.is_null()
+    })
+}
+
+#[cfg(windows)]
+fn yields_to_mod() -> bool {
+    DEFERRED.load(Ordering::Acquire) || dualsense_mod_loaded()
+}
+
+#[derive(Default)]
+struct Hum {
+    t: u32,
+}
+
+impl Hum {
+    const HEAVY_HZ: f32 = 60.0;
+    const LIGHT_HZ: f32 = 160.0;
+    const LEVEL: f32 = 0.5;
+
+    fn add(&mut self, frames: &mut [[f32; 2]], (heavy, light): (f32, f32), scale: f32) -> bool {
+        if heavy == 0.0 && light == 0.0 {
+            self.t = 0;
+            return false;
+        }
+        let step = std::f32::consts::TAU / RATE as f32;
+        for frame in frames {
+            let t = self.t as f32 * step;
+            frame[0] += heavy * Self::LEVEL * scale * (Self::HEAVY_HZ * t).sin();
+            frame[1] += light * Self::LEVEL * scale * (Self::LIGHT_HZ * t).sin();
+            self.t = (self.t + 1) % (RATE / 20);
+        }
+        true
+    }
+}
+
+const BT_STEP: usize = 16;
+const BT_BLOCK: usize = BT_STEP * super::playstation::HAPTICS_SAMPLES / 2;
+/// DualSense plays each 480-sample Opus frame over one `512 / 48_000 s` tick
+/// (`10.6667 ms`, effectively 45 kHz), so resample `512 -> 480` (ratio 16:15).
+const BT_SPEAKER_FRAMES: usize = 480;
+
+/// How long the Bluetooth stream stays awake at the end of a wait and looks at the clock. A sleep of Windows' ends some hundredths of a millisecond late,
+/// so a report still goes out in time after 0.3 ms. With feedback off nothing goes out, and it only sleeps. `LARP_DS_BT_WAIT_OPT=0`: 1 ms always, as before.
+fn bluetooth_awake(feedback: bool, short: bool) -> std::time::Duration {
+    std::time::Duration::from_micros(match (short, feedback) {
+        (false, _) => 1000,
+        (true, true) => 300,
+        (true, false) => 0,
+    })
+}
+
+/// Sleeps until `awake` before `next`, and looks at the clock for the rest. How long it did that.
+fn rest_until(next: std::time::Instant, awake: std::time::Duration) -> std::time::Duration {
+    let left = next.saturating_duration_since(std::time::Instant::now());
+    if left > awake {
+        std::thread::sleep(left - awake);
+    }
+    let began = std::time::Instant::now();
+    if !awake.is_zero() {
+        while std::time::Instant::now() < next {
+            std::hint::spin_loop();
+        }
+    }
+    began.elapsed()
+}
+const BT_SPEAKER_BITRATE: i32 = 160_000;
+/// Number of silence frames (~213 ms) sent after speaker audio ends so the
+/// controller's Opus decoder decays cleanly before dropping back to `0x32`.
+const BT_SPEAKER_TAIL: u32 = 20;
+/// The longest Opus frame that fits report `0x35` beside the haptics (a frame at
+/// [`BT_SPEAKER_BITRATE`] is 200 bytes).
+const BT_SPEAKER_FRAME_MAX: usize = 251;
+
+fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    0.5 * ((2.0 * y1)
+        + (-y0 + y2) * t
+        + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t * t
+        + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t * t * t)
+}
+
+#[derive(Default)]
+struct SpeakerResampler {
+    hist: [f32; 3],
+}
+
+impl SpeakerResampler {
+    fn reset(&mut self) {
+        self.hist = [0.0; 3];
+    }
+
+    fn process(&mut self, input: &[f32; BT_BLOCK], out: &mut [f32; BT_SPEAKER_FRAMES]) {
+        let mut buf = [0.0f32; BT_BLOCK + 3];
+        buf[..3].copy_from_slice(&self.hist);
+        buf[3..].copy_from_slice(input);
+        for (k, dst) in out.iter_mut().enumerate() {
+            let num = k * 16;
+            let idx = num / 15;
+            let t = (num % 15) as f32 / 15.0;
+            let base = 2 + idx;
+            *dst = catmull_rom(buf[base - 1], buf[base], buf[base + 1], buf[base + 2], t)
+                .clamp(-1.0, 1.0);
+        }
+        self.hist.copy_from_slice(&input[BT_BLOCK - 3..]);
+    }
+}
+
+fn bluetooth_samples(
+    band: &mut super::band::Band,
+    frames: &[[f32; 2]; BT_BLOCK],
+    gain: f32,
+) -> [i8; super::playstation::HAPTICS_SAMPLES] {
+    let mut out = [0i8; super::playstation::HAPTICS_SAMPLES];
+    for (chunk, pair) in frames.chunks_exact(BT_STEP).zip(out.chunks_exact_mut(2)) {
+        let mut last = [0.0; 2];
+        for frame in chunk {
+            last = band.push([frame[0] * gain, frame[1] * gain]);
+        }
+        for (sample, value) in pair.iter_mut().zip(last) {
+            *sample = (value * 127.0).round() as i8;
+        }
+    }
+    out
+}
+
+fn default_gain_db(ps5_gain: bool) -> f32 {
+    if ps5_gain { 0.0 } else { DEFAULT_GAIN_DB }
+}
+
+#[cfg(all(windows, test))]
+fn set_haptics(on: bool) {
+    ENABLED.store(on, Ordering::Release);
+    if on && HOOKED.load(Ordering::Acquire) && super::playstation::present() {
+        start_player();
+    } else if !on {
+        clear_pending();
+    }
+    wake_player();
+}
+
 /// Called by [`super::playstation`] when a PlayStation pad connects after
 /// launch so USB PadHaptics starts automatically even if the pad was asleep or
 /// unplugged at startup, and wakes an already-running player thread immediately
 /// on USB replug instead of waiting out the 3-second retry sleep.
 #[cfg(windows)]
 pub(super) fn on_playstation_connected() {
-    if HOOKED.load(Ordering::Acquire)
-        && !STOPPING.load(Ordering::Acquire)
-        && !LIVE_DISABLED.load(Ordering::Acquire)
-    {
+    if ENABLED.load(Ordering::Acquire) && HOOKED.load(Ordering::Acquire) && !STOPPING.load(Ordering::Acquire) {
         start_player();
         wake_player();
-    }
-}
-
-/// Updates the USB actuator gain live in dB (clamped to `-24..=24` dB).
-#[allow(dead_code)] // live F10 setting in LarpCity; VODKA sets it at start
-pub(super) fn set_gain_db(db: f32) {
-    if let Some(linear) = linear_gain(db) {
-        GAIN.store(linear.to_bits(), Ordering::Relaxed);
-    }
-}
-
-/// Whether the PadHaptics mixer hook is installed (so live toggling is available).
-#[cfg(windows)]
-#[allow(dead_code)] // live F10 setting in LarpCity; VODKA sets it at start
-pub(super) fn is_hooked() -> bool {
-    HOOKED.load(Ordering::Acquire)
-}
-
-/// Applies a live USB PadHaptics mode (`"0"`, `"1"`, or `"auto"`) from the F10
-/// menu. Returns `true` if applied immediately, or `false` if the mixer hook
-/// was disabled at startup (requires restart).
-#[cfg(windows)]
-#[allow(dead_code)] // live F10 setting in LarpCity; VODKA sets it at start
-pub(super) fn set_live_mode(mode: &str) -> bool {
-    if !HOOKED.load(Ordering::Acquire) || STOPPING.load(Ordering::Acquire) {
-        return false;
-    }
-    match parse_haptics_setting(Some(mode)) {
-        HapticsSetting::Off => {
-            LIVE_DISABLED.store(true, Ordering::Release);
-            ACTIVE.store(false, Ordering::Release);
-            if let Some(ring) = lock().as_mut() {
-                ring.clear();
-            }
-        }
-        HapticsSetting::ForceOn => {
-            LIVE_DISABLED.store(false, Ordering::Release);
-            if PLAYER_STARTED.load(Ordering::Acquire) {
-                ACTIVE.store(true, Ordering::Release);
-            } else {
-                start_player();
-            }
-        }
-        HapticsSetting::Auto => {
-            LIVE_DISABLED.store(false, Ordering::Release);
-            if super::playstation::present() {
-                if PLAYER_STARTED.load(Ordering::Acquire) {
-                    ACTIVE.store(true, Ordering::Release);
-                } else {
-                    start_player();
-                }
-            } else {
-                ACTIVE.store(false, Ordering::Release);
-                if let Some(ring) = lock().as_mut() {
-                    ring.clear();
-                }
-            }
-        }
-    }
-    true
-}
-
-/// Drop mixed audio without tearing down the controller or overriding the
-/// user's choice of haptics backend.
-pub(super) fn clear_pending() {
-    if let Some(ring) = lock().as_mut() {
-        ring.clear();
     }
 }
 
@@ -453,7 +988,10 @@ pub(super) fn clear_pending() {
 pub(super) fn stop() {
     STOPPING.store(true, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
-    clear_pending();
+    BLUETOOTH_STREAMING.store(false, Ordering::Release);
+    set_playing(false);
+    set_bt_speaker_live(false);
+    clear_rings();
     wake_player();
 }
 
@@ -466,30 +1004,17 @@ pub(super) fn player_started_for_test() -> bool {
 pub(super) fn reset_for_test() {
     STOPPING.store(false, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
-    LIVE_DISABLED.store(false, Ordering::Release);
+    BLUETOOTH_STREAMING.store(false, Ordering::Release);
+    set_bt_speaker_live(false);
 }
 
 #[cfg(windows)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HookDisabledBy {
-    Haptics,
-    DualSense,
-}
-
-// Only Auto consults the HID setting. Explicit haptics can use USB audio
-// independently of HID.
-#[cfg(windows)]
-fn hook_disabled_by(
-    setting: HapticsSetting,
-    mode: impl FnOnce() -> super::playstation::Mode,
-) -> Option<HookDisabledBy> {
-    match setting {
-        HapticsSetting::Off => Some(HookDisabledBy::Haptics),
-        HapticsSetting::Auto if mode() == super::playstation::Mode::Off => {
-            Some(HookDisabledBy::DualSense)
-        }
-        HapticsSetting::Auto | HapticsSetting::ForceOn => None,
-    }
+fn ps5_feel_enabled(
+    mode: super::playstation::Mode,
+    setting: Option<&str>,
+    sony_present: impl FnOnce() -> bool,
+) -> bool {
+    mode != super::playstation::Mode::Off && super::feel::wanted(setting, sony_present)
 }
 
 /// Puts the hook in front of the mixer's output step and starts the player
@@ -504,37 +1029,40 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
     };
     let setting = parse_haptics_setting(std::env::var("LARP_DS_HAPTICS").ok().as_deref());
-    match hook_disabled_by(setting, super::playstation::mode) {
-        Some(HookDisabledBy::Haptics) => {
-            #[cfg(feature = "diagnostics")]
-            cadence::on_hook(Err(
-                "LARP_DS_HAPTICS=0 disables the mixer hook. Restore Auto for haptics and DualSense, then restart.",
-            ));
-            tracing::debug!("haptics: disabled by LARP_DS_HAPTICS=0");
-            return;
-        }
-        Some(HookDisabledBy::DualSense) => {
-            #[cfg(feature = "diagnostics")]
-            cadence::on_hook(Err(
-                "LARP_DUALSENSE=0 disables the mixer hook with automatic haptics. Restore Auto for DualSense and restart.",
-            ));
-            tracing::debug!("haptics: skipped because LARP_DUALSENSE=0");
-            return;
-        }
-        None => {}
+    ENABLED.store(setting != HapticsSetting::Off, Ordering::Release);
+    if yields_to_mod() {
+        tracing::info!(
+            "haptics: dualsense-ps5.dll is in the mods; its haptics, pad speaker and PS5 feel are used instead of ours"
+        );
+        return;
+    }
+    let mut sony_at_boot = None;
+    let mut sony_present = || *sony_at_boot.get_or_insert_with(super::playstation::present);
+    let pad_mode = super::playstation::mode();
+    let ps5_feel = ps5_feel_enabled(pad_mode, std::env::var("LARP_DS_PS5_FEEL").ok().as_deref(), &mut sony_present);
+    let feel = if ps5_feel {
+        // SAFETY: the title is mapped and has yet to start.
+        unsafe { super::feel::install(base, size) }
+    } else {
+        super::feel::Placed::default()
+    };
+    tracing::info!(
+        ps5_gain = feel.gain,
+        engine_haptics = feel.engine,
+        shake_levels = feel.shake,
+        "haptics: DualSense PS5 feel"
+    );
+    if setting != HapticsSetting::ForceOn && pad_mode == super::playstation::Mode::Off {
+        return;
     }
     LOG.store(super::playstation::env_flag("LARP_HAPTICS_LOG"), Ordering::Relaxed);
     if OUTPUT_STEP + OUTPUT_PROLOGUE.len() > size {
-        #[cfg(feature = "diagnostics")]
-        cadence::on_hook(Err("mixer output step outside the main image"));
         return;
     }
     let at = base + OUTPUT_STEP;
     // SAFETY: inside the mapped image (checked above); nothing runs yet.
     let found = unsafe { std::slice::from_raw_parts(at as *const u8, OUTPUT_PROLOGUE.len()) };
     if found != OUTPUT_PROLOGUE {
-        #[cfg(feature = "diagnostics")]
-        cadence::on_hook(Err("unexpected mixer output step prologue"));
         tracing::warn!(
             "haptics: not hooked, the mixer's output step is not the expected code (another build?)"
         );
@@ -556,8 +1084,6 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     }
     .cast::<u8>();
     if trampoline.is_null() {
-        #[cfg(feature = "diagnostics")]
-        cadence::on_hook(Err("mixer trampoline allocation failed"));
         return;
     }
     // SAFETY: our page: the displaced prologue, then a jump back after it.
@@ -570,7 +1096,21 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
             back.len(),
         );
     }
-    GAIN.store(gain_from_env().to_bits(), Ordering::Relaxed);
+    BAND.store(ps5_feel, Ordering::Relaxed);
+    GAIN.store(
+        gain_from_env(feel.gain).to_bits(),
+        Ordering::Relaxed,
+    );
+    let asked = std::env::var("LARP_DS_SPEAKER").ok();
+    let only_radio = only_police_radio(asked.as_deref());
+    let speaker = only_radio || speaker_enabled(asked.as_deref());
+    SPEAKER.store(speaker, Ordering::Relaxed);
+    ONLY_RADIO.store(only_radio, Ordering::Relaxed);
+    let bt_speaker = parse_haptics_setting(std::env::var("LARP_DS_BT_SPEAKER").ok().as_deref());
+    BT_SPEAKER.store(bt_speaker != HapticsSetting::Off, Ordering::Relaxed);
+    SPEAKER_GAIN.store(speaker_gain_from_env().to_bits(), Ordering::Relaxed);
+    let radio = parse_haptics_setting(std::env::var("LARP_DS_POLICE_RADIO").ok().as_deref());
+    RADIO.store(only_radio || radio != HapticsSetting::Off, Ordering::Relaxed);
     TRAMPOLINE.store(trampoline as usize, Ordering::Relaxed);
     IMAGE.store(base, Ordering::Relaxed);
     let mut patch = [0x90u8; OUTPUT_PROLOGUE.len()];
@@ -587,24 +1127,25 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
             &mut old,
         ) == 0
         {
-            TRAMPOLINE.store(0, Ordering::Relaxed);
-            windows_sys::Win32::System::Memory::VirtualFree(
-                trampoline.cast(),
-                0,
-                windows_sys::Win32::System::Memory::MEM_RELEASE,
-            );
-            #[cfg(feature = "diagnostics")]
-            cadence::on_hook(Err("mixer output step not writable"));
             tracing::warn!("haptics: not hooked, the mixer's code would not become writable");
             return;
         }
         std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, patch.len());
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
+    if should_hook_pad_speaker(speaker) {
+        if !unsafe { hook_pad_speaker(base, size) } {
+            tracing::warn!(
+                "haptics: the pad speaker is not hooked (another build?); its sounds stay on the TV"
+            );
+        }
+    } else {
+        tracing::info!(
+            "haptics: pad speaker off by default (LARP_DS_SPEAKER=1 enables, =police for the police radio alone); controller-speaker and police-radio audio stay on main output"
+        );
+    }
     HOOKED.store(true, Ordering::Release);
-    #[cfg(feature = "diagnostics")]
-    cadence::on_hook(Ok(()));
-    if setting == HapticsSetting::ForceOn || super::playstation::present() {
+    if setting == HapticsSetting::ForceOn || (setting != HapticsSetting::Off && sony_present()) {
         start_player();
     } else {
         tracing::info!(
@@ -613,11 +1154,234 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     }
 }
 
+#[cfg(windows)]
+pub(super) unsafe fn alloc_near(base: usize) -> *mut u8 {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
+    };
+    const GRANULE: usize = 0x1_0000;
+    const REACH: usize = 0x6000_0000;
+    let mut at = (base & !(GRANULE - 1)).saturating_sub(GRANULE);
+    let lowest = base.saturating_sub(REACH).max(GRANULE);
+    while at >= lowest {
+        let page = unsafe {
+            VirtualAlloc(
+                at as *const _,
+                0x1000,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+        };
+        if !page.is_null() {
+            return page.cast();
+        }
+        at -= GRANULE;
+    }
+    std::ptr::null_mut()
+}
+
+#[cfg(windows)]
+pub(super) unsafe fn write_image(at: usize, bytes: &[u8]) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    let mut old = 0;
+    unsafe {
+        if VirtualProtect(
+            at as *const _,
+            bytes.len(),
+            PAGE_EXECUTE_READWRITE,
+            &mut old,
+        ) == 0
+        {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
+        VirtualProtect(at as *const _, bytes.len(), old, &mut old);
+    }
+    true
+}
+
+#[cfg(windows)]
+pub(super) fn absolute_jump(to: usize) -> [u8; 14] {
+    let mut j = [0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    j[6..].copy_from_slice(&(to as u64).to_le_bytes());
+    j
+}
+
+#[cfg(windows)]
+unsafe fn hook_pad_speaker(base: usize, size: usize) -> bool {
+    let entry = |route: usize| ROUTE_TABLE + (route - ROUTE_FIRST) * 4;
+    let in_image = |at: usize, len: usize| at + len <= size;
+    if !in_image(PAD_HAPTICS_TAIL, PAD_HAPTICS_TAIL_BYTES.len())
+        || !in_image(ROUTE_REWRITE, ROUTE_REWRITE_BYTES.len())
+        || !in_image(ROUTE6_BRANCH, ROUTE6_BRANCH_BYTES.len())
+        || !in_image(SEND, SEND_PROLOGUE.len())
+        || !in_image(RADIO_GROUP_STORE, RADIO_GROUP_STORE_BYTES.len())
+        || !in_image(RADIO_UPDATE, RADIO_UPDATE_PROLOGUE.len())
+        || !in_image(SOUND_OF_HANDLE, SOUND_OF_HANDLE_PROLOGUE.len())
+        || !in_image(SOUND_STOP, SOUND_STOP_PROLOGUE.len())
+        || !in_image(REGISTER_GROUP, REGISTER_GROUP_PROLOGUE.len())
+        || !in_image(CREATE_GROUP, CREATE_GROUP_PROLOGUE.len())
+        || !in_image(entry(ROUTE_HAPTICS), 4)
+    {
+        return false;
+    }
+    let bytes =
+        |at: usize, len: usize| unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) };
+    let table =
+        |route: usize| unsafe { std::ptr::read_unaligned((base + entry(route)) as *const i32) };
+    let points_at = |route: usize, target: usize| {
+        (ROUTE_TABLE as i64 + i64::from(table(route))) == target as i64
+    };
+    if bytes(PAD_HAPTICS_TAIL, PAD_HAPTICS_TAIL_BYTES.len()) != PAD_HAPTICS_TAIL_BYTES
+        || bytes(ROUTE_REWRITE, ROUTE_REWRITE_BYTES.len()) != ROUTE_REWRITE_BYTES
+        || bytes(ROUTE6_BRANCH, ROUTE6_BRANCH_BYTES.len()) != ROUTE6_BRANCH_BYTES
+        || bytes(SEND, SEND_PROLOGUE.len()) != SEND_PROLOGUE
+        || bytes(RADIO_GROUP_STORE, RADIO_GROUP_STORE_BYTES.len()) != RADIO_GROUP_STORE_BYTES
+        || bytes(RADIO_UPDATE, RADIO_UPDATE_PROLOGUE.len()) != RADIO_UPDATE_PROLOGUE
+        || bytes(SOUND_OF_HANDLE, SOUND_OF_HANDLE_PROLOGUE.len()) != SOUND_OF_HANDLE_PROLOGUE
+        || bytes(SOUND_STOP, SOUND_STOP_PROLOGUE.len()) != SOUND_STOP_PROLOGUE
+        || bytes(REGISTER_GROUP, REGISTER_GROUP_PROLOGUE.len()) != REGISTER_GROUP_PROLOGUE
+        || bytes(CREATE_GROUP, CREATE_GROUP_PROLOGUE.len()) != CREATE_GROUP_PROLOGUE
+        || !points_at(ROUTE_SPEAKER, ROUTE_NONE_TARGET)
+        || !points_at(ROUTE_HAPTICS, ROUTE_HAPTICS_TARGET)
+    {
+        return false;
+    }
+    let only_radio = ONLY_RADIO.load(Ordering::Relaxed);
+    if only_radio
+        && (!in_image(ROUTE_CHOICE, ROUTE_CHOICE_BYTES.len())
+            || !in_image(DRY_ROUTE, DRY_ROUTE_BYTES.len())
+            || bytes(ROUTE_CHOICE, ROUTE_CHOICE_BYTES.len()) != ROUTE_CHOICE_BYTES
+            || bytes(DRY_ROUTE, DRY_ROUTE_BYTES.len()) != DRY_ROUTE_BYTES)
+    {
+        return false;
+    }
+    let page = unsafe { alloc_near(base) };
+    if page.is_null() {
+        return false;
+    }
+    let page = page as usize;
+    let tail_stub = page;
+    let route_stub = page + 16;
+    let rewrite_stub = page + 32;
+    let slot = page + 64;
+    let radio_flag = page + 72;
+    let radio_at = page + 96;
+    let update_trampoline = page + 160;
+    let update_stub = page + 208;
+    let selector_stub = page + 240;
+    let chooser_stub = page + 352;
+    let dry_stub = page + 416;
+    let rel = |from: usize, to: usize| i32::try_from(to as i64 - from as i64).ok();
+    let (Some(tail_rel), Some(route_rel), Some(rewrite_rel), Some(slot_rel)) = (
+        rel(base + PAD_HAPTICS_TAIL + PAD_HAPTICS_TAIL_BYTES.len(), tail_stub),
+        rel(base + ROUTE_TABLE, route_stub),
+        rel(base + ROUTE_REWRITE + 5, rewrite_stub),
+        rel(rewrite_stub + 6, slot),
+    ) else {
+        return false;
+    };
+    let Some(update_rel) = rel(base + RADIO_UPDATE + 5, update_stub) else {
+        return false;
+    };
+    let (Some(radio), Some(radio_rel)) = (
+        radio_stub(radio_at, radio_flag, base + RADIO_GROUP_STORE_NEXT, if only_radio { RADIO_ALONE } else { ROUTE_SPEAKER as u8 }),
+        rel(base + RADIO_GROUP_STORE + 5, radio_at),
+    ) else {
+        return false;
+    };
+    let Some(selector_branch) = branch_to(base + ROUTE6_BRANCH, selector_stub) else {
+        return false;
+    };
+    let (Some(chooser), Some(choice_rel), Some(dry_rel)) = (
+        route_chooser(chooser_stub, radio_flag, selector_stub, base + ROUTE_CHOICE_NEXT, base + ROUTE6_CASE),
+        rel(base + ROUTE_CHOICE + 5, chooser_stub),
+        rel(base + DRY_ROUTE + 5, dry_stub),
+    ) else {
+        return false;
+    };
+    let dry = dry_chooser(base + DRY_ROUTE + DRY_ROUTE_BYTES.len());
+    let selector = selector_six(
+        std::ptr::from_ref(&PAD_ROUTE) as usize,
+        base + SEND,
+        base + ROUTE6_CASE,
+    );
+    unsafe {
+        let after =
+            absolute_jump(after_pad_haptics as unsafe extern "system" fn(usize, usize) -> usize as usize);
+        std::ptr::copy_nonoverlapping(after.as_ptr(), tail_stub as *mut u8, after.len());
+        let route =
+            absolute_jump(speaker_route as extern "system" fn(usize, u32, u32) -> i32 as usize);
+        std::ptr::copy_nonoverlapping(route.as_ptr(), route_stub as *mut u8, route.len());
+        let mut load = [0x8b, 0x3d, 0, 0, 0, 0];
+        load[2..].copy_from_slice(&slot_rel.to_le_bytes());
+        std::ptr::copy_nonoverlapping(load.as_ptr(), rewrite_stub as *mut u8, load.len());
+        let on = absolute_jump(base + ROUTE_REWRITE_NEXT);
+        std::ptr::copy_nonoverlapping(on.as_ptr(), (rewrite_stub + 6) as *mut u8, on.len());
+        (*(slot as *const AtomicU32)).store(2, Ordering::Relaxed);
+        std::ptr::copy_nonoverlapping(radio.as_ptr(), radio_at as *mut u8, radio.len());
+        (*(radio_flag as *const AtomicU32)).store(0, Ordering::Relaxed);
+        let prologue = RADIO_UPDATE_PROLOGUE;
+        std::ptr::copy_nonoverlapping(
+            prologue.as_ptr(),
+            update_trampoline as *mut u8,
+            prologue.len(),
+        );
+        let back = absolute_jump(base + RADIO_UPDATE + prologue.len());
+        std::ptr::copy_nonoverlapping(
+            back.as_ptr(),
+            (update_trampoline + prologue.len()) as *mut u8,
+            back.len(),
+        );
+        let ours = absolute_jump(
+            radio_update as extern "system" fn(usize, usize, usize, usize) -> usize as usize,
+        );
+        std::ptr::copy_nonoverlapping(ours.as_ptr(), update_stub as *mut u8, ours.len());
+        std::ptr::copy_nonoverlapping(selector.as_ptr(), selector_stub as *mut u8, selector.len());
+        std::ptr::copy_nonoverlapping(chooser.as_ptr(), chooser_stub as *mut u8, chooser.len());
+        std::ptr::copy_nonoverlapping(dry.as_ptr(), dry_stub as *mut u8, dry.len());
+    }
+    ROUTE_SLOT.store(slot, Ordering::Release);
+    RADIO_SLOT.store(radio_flag, Ordering::Release);
+    RADIO_ORIGINAL.store(update_trampoline, Ordering::Release);
+    RADIO_BASE.store(base, Ordering::Release);
+    let mut update_jump = [0xe9, 0, 0, 0, 0];
+    update_jump[1..].copy_from_slice(&update_rel.to_le_bytes());
+    let mut radio_jump = [0xe9, 0, 0, 0, 0, 0x0f, 0x1f, 0x40, 0x00];
+    radio_jump[1..5].copy_from_slice(&radio_rel.to_le_bytes());
+    let mut tail = [0xe9, 0, 0, 0, 0];
+    tail[1..].copy_from_slice(&tail_rel.to_le_bytes());
+    let mut rewrite = [0xe9, 0, 0, 0, 0];
+    rewrite[1..].copy_from_slice(&rewrite_rel.to_le_bytes());
+    unsafe {
+        write_image(base + PAD_HAPTICS_TAIL, &tail)
+            && write_image(base + entry(ROUTE_SPEAKER), &route_rel.to_le_bytes())
+            && if only_radio {
+                let mut choice = [0xe9, 0, 0, 0, 0, 0x0f, 0x1f, 0x40, 0x00];
+                choice[1..5].copy_from_slice(&choice_rel.to_le_bytes());
+                let mut dry = [0xe9, 0, 0, 0, 0, 0x66, 0x90];
+                dry[1..5].copy_from_slice(&dry_rel.to_le_bytes());
+                write_image(base + ROUTE_CHOICE, &choice) && write_image(base + DRY_ROUTE, &dry)
+            } else {
+                write_image(base + ROUTE6_BRANCH, &selector_branch)
+            }
+            && write_image(base + ROUTE_REWRITE, &rewrite)
+            && write_image(base + RADIO_GROUP_STORE, &radio_jump)
+            && write_image(base + RADIO_UPDATE, &update_jump)
+    }
+}
+
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
-    use super::super::Feedback;
-    use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, interleave, lock};
+    use super::{
+        BACKLOG, BAND, BLUETOOTH_STREAMING, BT_BLOCK, BT_SPEAKER, BT_SPEAKER_BITRATE,
+        BT_SPEAKER_FRAME_MAX, BT_SPEAKER_FRAMES, BT_SPEAKER_TAIL, GAIN, Hum, LOG, RATE, ROUTED,
+        SPEAKER, SPEAKER_GAIN, STOPPING, SpeakerResampler, bluetooth_samples, clear_rings,
+        interleave, lock, lock_speaker, motors, set_bt_speaker_live, set_playing,
+    };
+    use super::super::band::Band;
+    use super::super::playstation::{BluetoothHaptics, bluetooth_audio_report, haptics_report};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -648,11 +1412,26 @@ mod player {
     /// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`.
     const FLOAT_SUBTYPE: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
-    struct ComGuard;
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            // SAFETY: balanced with `CoInitializeEx` on this thread.
-            unsafe { windows::Win32::System::Com::CoUninitialize() };
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum AudioTransport {
+        None,
+        Usb,
+        Bluetooth,
+    }
+
+    pub(super) fn select_audio_transport(
+        hid_bt: Option<bool>,
+        usb_endpoint_found: bool,
+        bt_available: bool,
+    ) -> AudioTransport {
+        match hid_bt {
+            Some(true) if bt_available => AudioTransport::Bluetooth,
+            Some(true) => AudioTransport::None,
+            Some(false) if usb_endpoint_found => AudioTransport::Usb,
+            Some(false) => AudioTransport::None,
+            None if usb_endpoint_found => AudioTransport::Usb,
+            None if bt_available => AudioTransport::Bluetooth,
+            None => AudioTransport::None,
         }
     }
 
@@ -662,33 +1441,63 @@ mod player {
             tracing::warn!(error = %e, "haptics: no COM; not played");
             return;
         }
-        let _com = ComGuard;
         let mut announced = false;
         while !STOPPING.load(Ordering::Acquire) {
             let before_probe = super::wake_seq();
-            // SAFETY: COM calls with parameters built here.
-            match unsafe { find() } {
+            let hid_bt = super::super::playstation::dualsense_transport();
+            // SAFETY: COM calls with parameters built here (skipped while BT owns the pad).
+            let usb = if hid_bt == Some(true) {
+                Ok(None)
+            } else {
+                unsafe { find() }
+            };
+            match usb {
                 Ok(Some((device, name))) => {
                     announced = false;
                     // SAFETY: as above.
-                    if let Err(e) = unsafe { play(&device, &name) } {
-                        if !STOPPING.load(Ordering::Acquire) {
-                            tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
-                        }
+                    let played = unsafe { play(&device, &name) };
+                    set_playing(false);
+                    if let Err(e) = played
+                        && !STOPPING.load(Ordering::Acquire)
+                    {
+                        tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
                     }
                 }
-                Ok(None) if !announced => {
-                    tracing::warn!(
-                        "haptics: no 4-channel DualSense audio endpoint (connect it by USB); looking again every few seconds"
-                    );
-                    announced = true;
+                Ok(None) => {
+                    let bt_link = if hid_bt == Some(false) {
+                        None
+                    } else {
+                        BluetoothHaptics::open()
+                    };
+                    match select_audio_transport(hid_bt, false, bt_link.is_some()) {
+                        AudioTransport::Bluetooth => {
+                            if let Some(link) = bt_link {
+                                announced = false;
+                                play_bluetooth(&link);
+                            }
+                        }
+                        AudioTransport::None if !announced => {
+                            if hid_bt == Some(true) {
+                                tracing::warn!(
+                                    "haptics: Bluetooth DualSense open but could not open HID write handle; retrying"
+                                );
+                            } else if hid_bt == Some(false) {
+                                tracing::warn!(
+                                    "haptics: wired DualSense connected without a 4-channel USB audio endpoint yet; retrying"
+                                );
+                            } else {
+                                tracing::warn!(
+                                    "haptics: no 4-channel DualSense audio endpoint and no Bluetooth DualSense; looking again every few seconds"
+                                );
+                            }
+                            announced = true;
+                        }
+                        _ => {}
+                    }
                 }
-                Ok(None) => {}
                 Err(e) => tracing::warn!(error = %e, "haptics: could not list audio endpoints"),
             }
-            if let Some(ring) = lock().as_mut() {
-                ring.clear();
-            }
+            clear_rings();
             if STOPPING.load(Ordering::Acquire) {
                 break;
             }
@@ -812,36 +1621,52 @@ mod player {
             }
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
-            client.Start()?;
-            let mut applied = Feedback::default();
+            let mut applied = super::super::Feedback::current();
+            if applied.enabled() {
+                client.Start()?;
+                set_playing(true);
+            }
             tracing::info!(
                 name,
                 channels,
                 rate,
                 bits,
                 buffer = size,
-                "haptics: playing on the controller's channels 3 and 4"
+                "haptics: playing on the controller's channels 3 and 4, its speaker on 1 and 2"
             );
             let target = TARGET_FRAMES.min(size);
             let mut frames = vec![[0f32; 2]; size as usize];
+            let mut speaker_frames = vec![[0f32; 2]; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
+            let mut hum = Hum::default();
+            let mut band = Band::new();
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
+            let mut usb_polls = 0u32;
             while !STOPPING.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(3));
                 if STOPPING.load(Ordering::Acquire) {
                     break;
                 }
-                // Reset the dedicated controller stream to discard samples
-                // already submitted to WASAPI, including a fast mute/unmute.
-                let now = Feedback::current();
+                usb_polls = usb_polls.wrapping_add(1);
+                if usb_polls % 16 == 0
+                    && super::super::playstation::dualsense_transport() == Some(true)
+                {
+                    tracing::info!(
+                        "haptics: DualSense switched to Bluetooth; leaving USB audio endpoint"
+                    );
+                    break;
+                }
+                let now = super::super::Feedback::current();
                 if now != applied {
                     if applied.enabled() {
-                        client.Stop()?;
-                        client.Reset()?;
+                        set_playing(false);
+                        let _ = client.Stop();
+                        let _ = client.Reset();
                     }
                     if now.enabled() {
                         client.Start()?;
+                        set_playing(true);
                     }
                     applied = now;
                 }
@@ -853,7 +1678,8 @@ mod player {
                     continue;
                 }
                 let want = (target - padding) as usize;
-                let (got, stats) = {
+                let reset = LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5);
+                let (got_haptics, stats) = {
                     let mut guard = lock();
                     let Some(ring) = guard.as_mut() else {
                         return Ok(());
@@ -861,20 +1687,64 @@ mod player {
                     ring.trim(BACKLOG);
                     let got = ring.pop_into(&mut frames[..want]);
                     let stats = (ring.frames, ring.dropped, ring.peak);
-                    if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
+                    if reset {
                         ring.frames = 0;
                         ring.dropped = 0;
                         ring.peak = 0.0;
                     }
                     (got, stats)
                 };
+                let speaker_enabled = SPEAKER.load(Ordering::Relaxed);
+                let (got_speaker, speaker_peak) = if speaker_enabled {
+                    let mut guard = lock_speaker();
+                    let Some(ring) = guard.as_mut() else {
+                        return Ok(());
+                    };
+                    ring.trim(BACKLOG);
+                    let got = ring.pop_into(&mut speaker_frames[..want]);
+                    let peak = ring.peak;
+                    if reset {
+                        ring.frames = 0;
+                        ring.dropped = 0;
+                        ring.peak = 0.0;
+                    }
+                    (got, peak)
+                } else {
+                    if let Some(ring) = lock_speaker().as_mut() {
+                        ring.clear();
+                    }
+                    (0, 0.0)
+                };
+                let motors = motors();
+                let humming = motors != (0.0, 0.0);
+                let got = got_haptics.max(got_speaker).max(if humming { want } else { 0 });
                 // Nothing to play: let the endpoint run dry (it plays silence)
                 // rather than add latency ahead of the next haptic sound.
-                if got > 0 && applied.allows() {
+                if got > 0 {
                     let data = render.GetBuffer(got as u32)?;
-                    let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+                    let mut gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+                    let speaker_gain = if SPEAKER.load(Ordering::Relaxed) {
+                        f32::from_bits(SPEAKER_GAIN.load(Ordering::Relaxed))
+                    } else {
+                        0.0
+                    };
+                    frames[got_haptics..got].fill([0.0; 2]);
+                    hum.add(&mut frames[..got], motors, 1.0 / gain);
+                    if BAND.load(Ordering::Relaxed) {
+                        for frame in &mut frames[..got] {
+                            *frame = band.push([frame[0] * gain, frame[1] * gain]);
+                        }
+                        gain = 1.0;
+                    }
                     let out = &mut mixed[..got * channels];
-                    interleave(&frames[..got], gain, channels, out);
+                    interleave(
+                        &frames[..got],
+                        &speaker_frames[..got_speaker],
+                        gain,
+                        speaker_gain,
+                        channels,
+                        out,
+                    );
                     if float {
                         std::ptr::copy_nonoverlapping(out.as_ptr(), data.cast::<f32>(), out.len());
                     } else {
@@ -894,6 +1764,8 @@ mod player {
                         mixer_frames_per_s = stats.0 as f32 / secs,
                         dropped = stats.1,
                         peak_db = 20.0 * stats.2.max(1e-9).log10(),
+                        speaker_peak_db = 20.0 * speaker_peak.max(1e-9).log10(),
+                        route6 = ROUTED.swap(0, Ordering::Relaxed),
                         played_per_s = played as f32 / secs,
                         starved,
                         "haptics: levels"
@@ -907,6 +1779,279 @@ mod player {
             Ok(())
         }
     }
+
+    fn play_bluetooth(link: &BluetoothHaptics) {
+        use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+
+        struct TimerPeriod(u32);
+        impl Drop for TimerPeriod {
+            fn drop(&mut self) {
+                // SAFETY: balances `timeBeginPeriod` called when creating `self`.
+                unsafe {
+                    timeEndPeriod(self.0);
+                }
+            }
+        }
+
+        const PERIOD: Duration = Duration::from_nanos(1_000_000_000 * BT_BLOCK as u64 / RATE as u64);
+        const FAILED_MAX: u32 = 20;
+
+        let mut encoder = match larp_opus::Encoder::new(
+            RATE,
+            1,
+            larp_opus::Application::RestrictedLowDelay,
+        ) {
+            Ok(mut enc) => {
+                if let Err(err) = enc
+                    .set_bitrate(BT_SPEAKER_BITRATE)
+                    .and_then(|()| enc.set_vbr(false))
+                {
+                    tracing::warn!(
+                        ?err,
+                        "haptics: failed to configure Bluetooth Opus speaker encoder; continuing with haptics only"
+                    );
+                    None
+                } else {
+                    Some(enc)
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    "haptics: failed to initialize Bluetooth Opus speaker encoder; continuing with haptics only"
+                );
+                None
+            }
+        };
+
+        // SAFETY: balanced by `_timer` drop.
+        let _timer = {
+            unsafe {
+                timeBeginPeriod(1);
+            }
+            TimerPeriod(1)
+        };
+
+        let mut band = Band::new();
+        let mut hum = Hum::default();
+        let mut resampler = SpeakerResampler::default();
+        let mut frames = [[0f32; 2]; BT_BLOCK];
+        let mut speaker_frames = [[0f32; 2]; BT_BLOCK];
+        let mut speaker_mono = [0f32; BT_BLOCK];
+        let mut speaker_480 = [0f32; BT_SPEAKER_FRAMES];
+        let mut opus_buf = [0u8; 256];
+        let (mut counter, mut failed, mut ticks) = (0u8, 0u32, 0u32);
+        let mut flowing = false;
+        let mut speaker_flowing = false;
+        let mut speaker_tail = 0u32;
+        let mut speaker_idle_reset = true;
+        let mut logged = Instant::now();
+        let (mut log_ticks, mut log_audio_pkts, mut log_failed) = (0u64, 0u64, 0u64);
+        let initial_enabled = super::super::Feedback::current().enabled();
+        let initial_want_speaker = encoder.is_some()
+            && initial_enabled
+            && SPEAKER.load(Ordering::Relaxed)
+            && BT_SPEAKER.load(Ordering::Relaxed)
+            && !link.headphones();
+        BLUETOOTH_STREAMING.store(initial_enabled, Ordering::Release);
+        set_bt_speaker_live(initial_want_speaker);
+        // Give the BT reader thread a brief window to send the `0x31` haptics-mode
+        // and speaker-routing report before the first `0x32`/`0x35` stream packet.
+        std::thread::sleep(Duration::from_millis(20));
+
+        let short_waits = !std::env::var("LARP_DS_BT_WAIT_OPT").is_ok_and(|v| v.trim() == "0");
+        let mut feedback = initial_enabled;
+        let mut next = Instant::now();
+        if encoder.is_some() && SPEAKER.load(Ordering::Relaxed) && BT_SPEAKER.load(Ordering::Relaxed)
+        {
+            tracing::info!(
+                "haptics: playing on the Bluetooth DualSense's actuators (0x32) and speaker (0x35)"
+            );
+        } else {
+            tracing::info!(
+                "haptics: playing on the Bluetooth DualSense's actuators (report 0x32)"
+            );
+        }
+        while failed < FAILED_MAX && !STOPPING.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if next > now {
+                super::rest_until(next, super::bluetooth_awake(feedback, short_waits));
+            } else if now - next > PERIOD * 4 {
+                next = now;
+            }
+            next += PERIOD;
+            ticks = ticks.wrapping_add(1);
+            log_ticks += 1;
+            if ticks % 10 == 0
+                && (!link.connected()
+                    || super::super::playstation::dualsense_transport() == Some(false))
+            {
+                break;
+            }
+            let enabled = super::super::Feedback::current().enabled();
+            feedback = enabled;
+            BLUETOOTH_STREAMING.store(enabled, Ordering::Release);
+            let headphones = link.headphones();
+            let want_speaker = encoder.is_some()
+                && enabled
+                && SPEAKER.load(Ordering::Relaxed)
+                && BT_SPEAKER.load(Ordering::Relaxed)
+                && !headphones;
+            set_bt_speaker_live(want_speaker);
+            if !enabled {
+                clear_rings();
+                speaker_flowing = false;
+                speaker_tail = 0;
+                continue;
+            }
+            let got = {
+                let mut guard = lock();
+                let Some(ring) = guard.as_mut() else {
+                    break;
+                };
+                ring.trim(BACKLOG);
+                flowing = ring.len >= if flowing { 1 } else { BT_BLOCK * 3 / 2 };
+                if flowing { ring.pop_into(&mut frames) } else { 0 }
+            };
+            frames[got..].fill([0.0; 2]);
+            let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+            hum.add(&mut frames, motors(), 1.0 / gain);
+            let samples = bluetooth_samples(&mut band, &frames, gain);
+
+            let reset_log = LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5);
+            let mut speaker_peak = 0.0f32;
+            let mut sent_audio = false;
+            let pkt = if want_speaker {
+                let got_speaker = {
+                    let mut guard = lock_speaker();
+                    let Some(ring) = guard.as_mut() else {
+                        break;
+                    };
+                    ring.trim(BACKLOG);
+                    speaker_flowing =
+                        ring.len >= if speaker_flowing { 1 } else { BT_BLOCK * 3 / 2 };
+                    let n = if speaker_flowing {
+                        ring.pop_into(&mut speaker_frames)
+                    } else {
+                        0
+                    };
+                    speaker_peak = ring.peak;
+                    if reset_log {
+                        ring.frames = 0;
+                        ring.dropped = 0;
+                        ring.peak = 0.0;
+                    }
+                    n
+                };
+                let encode_audio = if got_speaker > 0 {
+                    let spk_gain = f32::from_bits(SPEAKER_GAIN.load(Ordering::Relaxed));
+                    for (dst, src) in speaker_mono[..got_speaker]
+                        .iter_mut()
+                        .zip(&speaker_frames[..got_speaker])
+                    {
+                        *dst = (src[0] * spk_gain).clamp(-1.0, 1.0);
+                    }
+                    speaker_mono[got_speaker..].fill(0.0);
+                    speaker_tail = BT_SPEAKER_TAIL;
+                    speaker_idle_reset = false;
+                    true
+                } else if speaker_tail > 0 {
+                    speaker_tail -= 1;
+                    speaker_mono.fill(0.0);
+                    true
+                } else {
+                    if !speaker_idle_reset {
+                        resampler.reset();
+                        if let Some(enc) = encoder.as_mut() {
+                            let _ = enc.reset_state();
+                        }
+                        speaker_idle_reset = true;
+                    }
+                    false
+                };
+                if encode_audio
+                    && let Some(enc) = encoder.as_mut()
+                {
+                    resampler.process(&speaker_mono, &mut speaker_480);
+                    match enc.encode_float(&speaker_480, BT_SPEAKER_FRAMES, &mut opus_buf) {
+                        Ok(len @ 1..=BT_SPEAKER_FRAME_MAX) => {
+                            sent_audio = true;
+                            bluetooth_audio_report(
+                                0x35,
+                                counter & 0x0F,
+                                counter,
+                                Some(&samples),
+                                &opus_buf[..len],
+                                link.length(),
+                            )
+                        }
+                        Ok(_) => haptics_report(counter, &samples, link.length()),
+                        Err(err) => {
+                            tracing::warn!(
+                                ?err,
+                                "haptics: Bluetooth Opus encode failed; disabling BT speaker"
+                            );
+                            encoder = None;
+                            set_bt_speaker_live(false);
+                            haptics_report(counter, &samples, link.length())
+                        }
+                    }
+                } else {
+                    haptics_report(counter, &samples, link.length())
+                }
+            } else {
+                if let Some(ring) = lock_speaker().as_mut() {
+                    ring.clear();
+                    if reset_log {
+                        ring.frames = 0;
+                        ring.dropped = 0;
+                        ring.peak = 0.0;
+                    }
+                }
+                speaker_flowing = false;
+                speaker_tail = 0;
+                if !speaker_idle_reset {
+                    resampler.reset();
+                    if let Some(enc) = encoder.as_mut() {
+                        let _ = enc.reset_state();
+                    }
+                    speaker_idle_reset = true;
+                }
+                haptics_report(counter, &samples, link.length())
+            };
+            if sent_audio {
+                log_audio_pkts += 1;
+            }
+            if link.send(&pkt) {
+                failed = 0;
+            } else {
+                failed += 1;
+                log_failed += 1;
+            }
+            counter = counter.wrapping_add(1);
+            if reset_log {
+                let secs = logged.elapsed().as_secs_f32();
+                tracing::info!(
+                    bt_ticks_per_s = log_ticks as f32 / secs,
+                    bt_audio_packets_per_s = log_audio_pkts as f32 / secs,
+                    failed = log_failed,
+                    speaker_peak_db = 20.0 * speaker_peak.max(1e-9).log10(),
+                    route6 = ROUTED.swap(0, Ordering::Relaxed),
+                    headphones,
+                    "haptics: bluetooth levels"
+                );
+                logged = Instant::now();
+                log_ticks = 0;
+                log_audio_pkts = 0;
+                log_failed = 0;
+            }
+        }
+        set_bt_speaker_live(false);
+        BLUETOOTH_STREAMING.store(false, Ordering::Release);
+        if failed >= FAILED_MAX {
+            tracing::warn!("haptics: the Bluetooth DualSense stopped taking haptics reports");
+        }
+    }
 }
 
 /// Hooks the mixer when `LARP_DS_HAPTICS` is on (default on when a PlayStation
@@ -918,8 +2063,6 @@ pub(super) fn install() {
         return;
     }
     let Some(base) = crate::runtime::main_image() else {
-        #[cfg(feature = "diagnostics")]
-        cadence::on_hook(Err("main image unavailable"));
         return;
     };
     // SAFETY: called while the HLE modules are set up, before the title runs.
@@ -931,60 +2074,106 @@ mod tests {
     use super::*;
 
     #[test]
-    fn title_slider_mutes_all_feedback_and_discards_pending_data() {
-        use super::super::{Feedback, playstation};
+    fn the_bluetooth_stream_sleeps_for_most_of_a_wait() {
+        use std::time::{Duration, Instant};
+        assert_eq!(bluetooth_awake(true, true), Duration::from_micros(300));
+        assert_eq!(bluetooth_awake(false, true), Duration::ZERO, "nothing goes out: nothing to be in time for");
+        assert_eq!([true, false].map(|feedback| bluetooth_awake(feedback, false)), [Duration::from_millis(1); 2], "as before");
 
-        // Isolate title settings, the audio ring and the live trigger gate
-        // from the other tests. This fixture opens no hardware devices.
-        const CHILD: &str = "LARP_TEST_CONTROLLER_FEEDBACK";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
-                .env(CHILD, "1")
-                .env("LARP_DS_TRIGGERS", "1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed;"),
-                "{stdout}{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
+        let awake = bluetooth_awake(true, true);
+        let mut looked: Vec<Duration> = (0..41)
+            .map(|_| {
+                let next = Instant::now() + Duration::from_millis(5);
+                let looked = rest_until(next, awake);
+                assert!(Instant::now() >= next, "never before its time");
+                looked
+            })
+            .collect();
+        looked.sort_unstable();
+        assert!(looked[20] <= awake + Duration::from_micros(100), "{:?}", looked[20]);
+        // Late already: it goes on at once.
+        let (began, late) = (Instant::now(), Instant::now() - Duration::from_millis(1));
+        rest_until(late, awake);
+        assert!(began.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn the_motors_hum_on_the_actuators_only_while_they_run() {
+        let mut hum = Hum::default();
+        let mut frames = [[0.0f32; 2]; 480];
+        assert!(!hum.add(&mut frames, (0.0, 0.0), 1.0));
+        assert!(frames.iter().all(|f| *f == [0.0, 0.0]));
+        assert!(hum.add(&mut frames, (1.0, 0.0), 0.5));
+        let peak = |c: usize| frames.iter().fold(0f32, |m, f| m.max(f[c].abs()));
+        assert!((peak(0) - Hum::LEVEL * 0.5).abs() < 0.01);
+        assert_eq!(peak(1), 0.0);
+        assert_eq!(hum.t, 480 % (RATE / 20));
+        assert!(!hum.add(&mut frames, (0.0, 0.0), 1.0));
+        assert_eq!(hum.t, 0);
+    }
+
+    #[test]
+    fn set_motors_keeps_the_high_bytes_heavy_first() {
+        set_motors((0xFF00, 0x8000));
+        let (heavy, light) = motors();
+        assert_eq!(heavy, 1.0);
+        assert!((light - 128.0 / 255.0).abs() < 1e-6);
+        set_motors((0, 0));
+        assert_eq!(motors(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn each_link_streams_on_its_own_flag() {
+        BLUETOOTH_STREAMING.store(true, Ordering::Release);
+        assert!(streaming(true));
+        BLUETOOTH_STREAMING.store(false, Ordering::Release);
+        assert!(!streaming(true));
+    }
+
+    #[test]
+    fn bluetooth_samples_are_band_limited_signed_bytes_every_sixteenth_frame() {
+        let mut band = super::super::band::Band::new();
+        let quiet = [[0.0f32; 2]; BT_BLOCK];
+        assert_eq!(bluetooth_samples(&mut band, &quiet, 4.0), [0; super::super::playstation::HAPTICS_SAMPLES]);
+        let loud = [[1.0f32, -1.0]; BT_BLOCK];
+        let mut last = [0i8; super::super::playstation::HAPTICS_SAMPLES];
+        for _ in 0..4 {
+            last = bluetooth_samples(&mut band, &loud, 1.0);
         }
+        assert!(last.chunks_exact(2).all(|pair| pair[0] >= 126 && pair[1] <= -126));
+        assert_eq!(BT_BLOCK, 512);
+    }
 
-        let apply = |strength: u32| {
-            let mut block = [0u8; larp_game::settings::BLOCK_SIZE];
-            block[0x230..0x234].copy_from_slice(&strength.to_le_bytes());
-            // SAFETY: complete private settings block, no title initialized.
-            unsafe { crate::settings::applying(block.as_mut_ptr()) };
-        };
-        apply(10);
-        let original = Feedback::current();
-        let motors = original.motors(10, 20);
-        assert_eq!(motors.speeds(), (10, 20));
-        let mut ring = Ring::new(8);
-        ring.push(&[1.0], &[1.0]);
-        *lock() = Some(ring);
-        playstation::set_live_trigger_intensity("strong");
-        playstation::set_levels(original, 1.0, 1.0);
-        let active = playstation::triggers();
-        assert_ne!(active, playstation::Triggers::default());
+    #[test]
+    fn with_the_ps5_gain_in_the_title_ours_defaults_to_unity() {
+        assert_eq!(default_gain_db(true), 0.0);
+        assert_eq!(default_gain_db(false), DEFAULT_GAIN_DB);
+        assert_eq!(decibels_to_gain(None, default_gain_db(true)), 1.0);
+        assert!((decibels_to_gain(Some("6"), default_gain_db(true)) - 10f32.powf(0.3)).abs() < 1e-6);
+    }
 
-        apply(0);
-        assert_eq!(motors.speeds(), (0, 0));
-        assert_eq!(lock().as_ref().unwrap().len, 0);
-        assert_eq!(playstation::triggers(), playstation::Triggers::default());
-        playstation::set_levels(Feedback::current(), 1.0, 1.0);
-        apply(1);
-        // A late event from before the mute must also stay silent.
-        playstation::set_levels(original, 1.0, 1.0);
-        assert_eq!(playstation::triggers(), playstation::Triggers::default());
-        assert_eq!(motors.speeds(), (0, 0));
-        let resumed = Feedback::current();
-        assert_eq!(resumed.motors(10, 20).speeds(), (10, 20));
-        playstation::set_levels(resumed, 1.0, 1.0);
-        assert_eq!(playstation::triggers(), active);
+    #[cfg(windows)]
+    #[test]
+    fn haptics_yield_to_the_mod_once_it_is_planned() {
+        assert!(!yields_to_mod());
+        defer_to_mod();
+        assert!(yields_to_mod());
+    }
+
+    #[test]
+    fn the_mod_is_known_by_both_of_its_file_names() {
+        assert!(DUALSENSE_MOD.contains(&"dualsense-ps5.dll"));
+        assert!(DUALSENSE_MOD.contains(&"dualsense_ps5.dll"));
+    }
+
+    #[test]
+    fn the_saved_haptics_gain_reaches_the_pad_in_decibels() {
+        assert_eq!(GAIN_DB_RANGE, -24.0..=24.0);
+        assert_eq!(gain_from_text(Some("-6")), 10f32.powf(-6.0 / 20.0));
+        assert_eq!(gain_from_text(Some("12")), 10f32.powf(12.0 / 20.0));
+        assert_eq!(gain_from_text(Some("-30")), 10f32.powf(-24.0 / 20.0));
+        assert_eq!(gain_from_text(Some("30")), 10f32.powf(24.0 / 20.0));
+        assert_eq!(gain_from_text(None), 10f32.powf(DEFAULT_GAIN_DB / 20.0));
     }
 
     #[test]
@@ -1011,11 +2200,11 @@ mod tests {
     #[test]
     fn interleaves_on_channels_3_and_4() {
         let mut out = [9.0f32; 8];
-        interleave(&[[0.1, -0.2], [0.5, 0.9]], 2.0, 4, &mut out);
+        interleave(&[[0.1, -0.2], [0.5, 0.9]], &[], 2.0, 1.0, 4, &mut out);
         assert_eq!(out, [0.0, 0.0, 0.2, -0.4, 0.0, 0.0, 1.0, 1.0]);
         // Fewer than 4 channels: nothing is played.
         let mut out = [9.0f32; 4];
-        interleave(&[[0.1, 0.2], [0.3, 0.4]], 1.0, 2, &mut out);
+        interleave(&[[0.1, 0.2], [0.3, 0.4]], &[], 1.0, 1.0, 2, &mut out);
         assert_eq!(out, [0.0; 4]);
     }
 
@@ -1081,33 +2270,24 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn mixer_hook_respects_haptics_and_dualsense_modes() {
-        use super::super::playstation::Mode;
-
-        for mode in [Mode::Off, Mode::Auto, Mode::Both, Mode::Native] {
-            let blocker = |raw| hook_disabled_by(parse_haptics_setting(raw), || mode);
-            assert_eq!(blocker(Some("0")), Some(HookDisabledBy::Haptics));
-            assert_eq!(blocker(Some("1")), None);
-            for raw in [None, Some("auto")] {
-                assert_eq!(
-                    blocker(raw),
-                    (mode == Mode::Off).then_some(HookDisabledBy::DualSense)
-                );
-            }
+    fn disabling_and_reenabling_haptics_updates_mixer_capture() {
+        let old = ENABLED.load(Ordering::Acquire);
+        for on in [false, true] {
+            set_haptics(on);
+            assert_eq!(ENABLED.load(Ordering::Acquire), on);
         }
+        set_haptics(old);
     }
 
     #[cfg(windows)]
     #[test]
-    fn explicit_haptics_skips_dualsense_mode_lookup() {
-        let mode = || -> super::super::playstation::Mode {
-            panic!("only Auto should consult LARP_DUALSENSE")
-        };
-        assert_eq!(
-            hook_disabled_by(HapticsSetting::Off, mode),
-            Some(HookDisabledBy::Haptics)
-        );
-        assert_eq!(hook_disabled_by(HapticsSetting::ForceOn, mode), None);
+    fn dualsense_off_disables_even_explicit_ps5_feel() {
+        use super::super::playstation::Mode;
+
+        assert!(!super::ps5_feel_enabled(Mode::Off, Some("1"), || panic!("no pad probe while disabled")));
+        assert!(super::ps5_feel_enabled(Mode::Auto, Some("1"), || false));
+        assert!(super::ps5_feel_enabled(Mode::Auto, None, || true));
+        assert!(!super::ps5_feel_enabled(Mode::Auto, None, || false));
     }
 
     #[test]
@@ -1126,32 +2306,732 @@ mod tests {
     }
 
     #[test]
-    fn live_gain_updates_linear_scale_and_clamps() {
-        set_gain_db(0.0);
-        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - 1.0).abs() < 1e-5);
-        set_gain_db(6.0);
-        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - 1.995_262).abs() < 1e-4);
-        set_gain_db(100.0);
-        let max_scale = 10f32.powf(24.0 / 20.0);
-        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - max_scale).abs() < 1e-4);
-        set_gain_db(-100.0);
-        let min_scale = 10f32.powf(-24.0 / 20.0);
-        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
-        set_gain_db(f32::NAN);
-        set_gain_db(f32::INFINITY);
-        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
-    }
-
-    #[test]
-    fn the_start_gain_is_clamped_like_the_live_one() {
-        let db = |db: f32| 10f32.powf(db / 20.0);
+    fn gain_from_text_clamps_to_safe_range_and_falls_back_on_invalid_input() {
+        let db = |v: f32| 10f32.powf(v / 20.0);
         let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
         assert!(close(gain_from_text(Some("40")), db(24.0)));
         assert!(close(gain_from_text(Some("-100")), db(-24.0)));
         assert!(close(gain_from_text(Some(" 8 ")), db(8.0)));
+        assert!(close(gain_from_text(Some("20")), db(20.0)));
         assert!(close(gain_from_text(Some("0")), 1.0));
         for junk in [None, Some(""), Some("x"), Some("NaN"), Some("inf")] {
             assert!(close(gain_from_text(junk), db(DEFAULT_GAIN_DB)), "{junk:?}");
         }
+    }
+
+    #[test]
+    fn title_slider_mutes_all_feedback_and_discards_pending_data() {
+        use super::super::{Feedback, playstation};
+
+        // Run in an isolated child process so global feedback generation, ring,
+        // and trigger state never race parallel tests (#17).
+        const CHILD: &str = "LARP_TEST_CONTROLLER_FEEDBACK";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .env("LARP_DS_TRIGGERS", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let apply = |strength: u32| {
+            let mut block = [0u8; larp_game::settings::BLOCK_SIZE];
+            block[0x230..0x234].copy_from_slice(&strength.to_le_bytes());
+            // SAFETY: private complete settings block, no title initialized.
+            unsafe { crate::settings::applying(block.as_mut_ptr()) };
+        };
+        apply(10);
+        let original = Feedback::current();
+        let motors = original.motors(10, 20);
+        assert_eq!(motors.speeds(), (10, 20));
+        let mut ring = Ring::new(8);
+        ring.push(&[1.0], &[1.0]);
+        *lock() = Some(ring);
+        playstation::set_levels(original, 1.0, 1.0);
+        let active = playstation::triggers();
+        assert_ne!(active, playstation::Triggers::default());
+
+        // Dragging the in-game slider to 0 mutes motors, triggers, and flushes ring.
+        apply(0);
+        assert_eq!(motors.speeds(), (0, 0));
+        assert_eq!(lock().as_ref().unwrap().len, 0);
+        assert_eq!(playstation::triggers(), playstation::Triggers::default());
+        playstation::set_levels(Feedback::current(), 1.0, 1.0);
+        assert_eq!(playstation::triggers(), playstation::Triggers::default());
+
+        // Moving back to 1 unmutes new requests while still rejecting stale pre-mute ones.
+        apply(1);
+        playstation::set_levels(original, 1.0, 1.0);
+        assert_eq!(playstation::triggers(), playstation::Triggers::default());
+        assert_eq!(motors.speeds(), (0, 0));
+        let resumed = Feedback::current();
+        assert_eq!(resumed.motors(10, 20).speeds(), (10, 20));
+        playstation::set_levels(resumed, 1.0, 1.0);
+        assert_eq!(playstation::triggers(), active);
+    }
+
+    #[test]
+    fn speaker_plays_on_channels_1_and_2_beside_the_haptics() {
+        let mut out = [9.0f32; 12];
+        interleave(
+            &[[0.1, -0.2]],
+            &[[0.25, 0.25], [-0.5, -0.5], [0.8, 0.8]],
+            2.0,
+            2.0,
+            4,
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            [0.5, 0.5, 0.2, -0.4, -1.0, -1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]
+        );
+        let mut out = [9.0f32; 4];
+        interleave(&[], &[[0.3, 0.3], [0.4, 0.4]], 1.0, 1.0, 2, &mut out);
+        assert_eq!(out, [0.0; 4]);
+    }
+
+    #[test]
+    fn speaker_gain_defaults_to_unity_and_clamps() {
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        assert!(close(speaker_gain_from_text(None), 1.0));
+        assert!(close(speaker_gain_from_text(Some("junk")), 1.0));
+        assert!(close(speaker_gain_from_text(Some(" -6 ")), 10f32.powf(-6.0 / 20.0)));
+        assert!(close(speaker_gain_from_text(Some("90")), 10f32.powf(24.0 / 20.0)));
+    }
+
+    #[repr(C, align(16))]
+    struct FakeGroup([u8; GROUP_SIZE]);
+
+    fn mono_from(channels: usize) -> Vec<[f32; 2]> {
+        let buffers: Vec<Vec<f32>> = (0..channels)
+            .map(|c| {
+                (0..FRAME)
+                    .map(|i| {
+                        let base = if c == 2 { 0.9 } else { 0.01 * (c as f32 + 1.0) };
+                        base - i as f32 * 1e-4
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut group = Box::new(FakeGroup([0; GROUP_SIZE]));
+        for (c, buffer) in buffers.iter().enumerate() {
+            let at = GROUP_BUFFERS + c * 8;
+            group.0[at..at + 8].copy_from_slice(&(buffer.as_ptr() as u64).to_le_bytes());
+        }
+        group.0[GROUP_CHANNELS..GROUP_CHANNELS + 4]
+            .copy_from_slice(&(channels as u32).to_le_bytes());
+        let mut ring = Ring::new(RING);
+        unsafe { take_mono(group.0.as_ptr() as usize, &mut ring) };
+        let mut out = vec![[0f32; 2]; RING];
+        let got = ring.pop_into(&mut out);
+        out.truncate(got);
+        out
+    }
+
+    #[test]
+    fn pad_take_sends_channel_zero_to_both_sides_whatever_the_width() {
+        for channels in [2, 6, 8] {
+            let frames = mono_from(channels);
+            assert_eq!(frames.len(), FRAME, "{channels} channels");
+            for (i, frame) in frames.iter().enumerate() {
+                let first = 0.01 - i as f32 * 1e-4;
+                assert_eq!(*frame, [first, first], "{channels} channels, frame {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn pad_take_skips_an_empty_group() {
+        assert!(mono_from(0).is_empty());
+        let mut group = Box::new(FakeGroup([0; GROUP_SIZE]));
+        group.0[GROUP_CHANNELS..GROUP_CHANNELS + 4].copy_from_slice(&2u32.to_le_bytes());
+        let mut ring = Ring::new(RING);
+        unsafe { take_mono(group.0.as_ptr() as usize, &mut ring) };
+        assert_eq!(ring.len, 0);
+    }
+
+    const ROUTE_AT: usize = 0x7ff6_1234_5670;
+    const SEND_AT: usize = 0x1_44de_7800;
+    const CASE_AT: usize = 0x1_44de_6fbc;
+
+    #[test]
+    fn selector_six_is_the_exact_send_sequence() {
+        let c = selector_six(ROUTE_AT, SEND_AT, CASE_AT);
+        let expected: Vec<u8> = [
+            &[0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51][..],
+            &[0x48, 0x83, 0xec, 0x48],
+            &[0xc5, 0xf8, 0x11, 0x44, 0x24, 0x20],
+            &[0xc5, 0xf8, 0x11, 0x4c, 0x24, 0x30],
+            &[0x48, 0xb8],
+            &(ROUTE_AT as u64).to_le_bytes(),
+            &[0x8b, 0x08],
+            &[0xc5, 0xca, 0x58, 0xce],
+            &[0x49, 0x89, 0xf8],
+            &[0x45, 0x31, 0xc9],
+            &[0x48, 0xb8],
+            &(SEND_AT as u64).to_le_bytes(),
+            &[0xff, 0xd0],
+            &[0xc5, 0xf8, 0x10, 0x44, 0x24, 0x20],
+            &[0xc5, 0xf8, 0x10, 0x4c, 0x24, 0x30],
+            &[0x48, 0x83, 0xc4, 0x48],
+            &[0x41, 0x59, 0x41, 0x58, 0x5a, 0x59, 0x58],
+            &[0xff, 0x25, 0, 0, 0, 0],
+            &(CASE_AT as u64).to_le_bytes(),
+        ]
+        .concat();
+        assert_eq!(c.len(), SELECTOR_SIX_LEN);
+        assert_eq!(c[..], expected[..]);
+    }
+
+    #[test]
+    fn selector_six_keeps_the_stack_and_registers_whole() {
+        let c = selector_six(ROUTE_AT, SEND_AT, CASE_AT);
+        let pushes = [&c[0..1], &c[1..2], &c[2..3], &c[3..5], &c[5..7]];
+        let pops = [&c[73..75], &c[75..77], &c[77..78], &c[78..79], &c[79..80]];
+        let reg = |code: &[u8], op: u8| match code {
+            [r] => (false, r - op),
+            [0x41, r] => (true, r - op),
+            other => panic!("not a push or pop: {other:02x?}"),
+        };
+        let pushed: Vec<_> = pushes.iter().map(|code| reg(code, 0x50)).collect();
+        let mut popped: Vec<_> = pops.iter().map(|code| reg(code, 0x58)).collect();
+        popped.reverse();
+        assert_eq!(pushed, popped);
+        assert_eq!(
+            pushed,
+            [(false, 0), (false, 1), (false, 2), (true, 0), (true, 1)]
+        );
+        let frame = usize::from(c[10]);
+        assert_eq!(c[7..10], [0x48, 0x83, 0xec]);
+        assert_eq!(c[69..72], [0x48, 0x83, 0xc4]);
+        assert_eq!(usize::from(c[72]), frame);
+        assert_eq!((pushed.len() * 8 + frame) % 16, 0);
+        for (save, load) in [(11, 57), (17, 63)] {
+            assert_eq!(c[save + 2], 0x11);
+            assert_eq!(c[load + 2], 0x10);
+            assert_eq!(c[save + 3..save + 6], c[load + 3..load + 6]);
+            let disp = usize::from(c[save + 5]);
+            assert!(disp >= 0x20, "a save inside the callee's shadow space");
+            assert!(disp + 16 <= frame, "a save outside the frame");
+        }
+        assert!(c[22].abs_diff(c[16]) >= 16);
+        assert_eq!(i32::from_le_bytes(c[82..86].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn route_six_branch_reaches_only_within_rel32() {
+        let at = 0x1_44de_6bc0usize;
+        assert_eq!(
+            branch_to(at, 0x1_44de_6fbc),
+            Some([0x0f, 0x84, 0xf6, 0x03, 0x00, 0x00])
+        );
+        assert_eq!(&ROUTE6_BRANCH_BYTES, &branch_to(0x4de_6bc0, ROUTE6_CASE).unwrap());
+        let below = at - 0x4000_0000;
+        let je = branch_to(at, below).unwrap();
+        assert_eq!(je[..2], [0x0f, 0x84]);
+        let rel = i32::from_le_bytes(je[2..].try_into().unwrap());
+        assert_eq!(at as i64 + 6 + i64::from(rel), below as i64);
+        assert!(branch_to(at, at + 6 + i32::MAX as usize + 1).is_none());
+        assert!(branch_to(at, at + 6 - i32::MAX as usize - 2).is_none());
+    }
+
+    #[test]
+    fn radio_stub_is_laid_out_as_written() {
+        let (at, flag, back) = (0x1_0000_0060usize, 0x1_0000_0048usize, 0x1_40b9_a3c6usize);
+        let c = radio_stub(at, flag, back, 6).unwrap();
+        assert_eq!(c[..9], RADIO_GROUP_STORE_BYTES);
+        let disp = i32::from_le_bytes(c[11..15].try_into().unwrap()) as i64;
+        assert_eq!(at as i64 + 19 + disp, flag as i64);
+        assert_eq!((c[19], 21 + c[20] as usize), (0x74, 30));
+        assert_eq!(c[21..30], RADIO_ROUTE_STORE);
+        assert_eq!(c[30..36], [0xff, 0x25, 0, 0, 0, 0]);
+        assert_eq!(
+            u64::from_le_bytes(c[36..44].try_into().unwrap()),
+            back as u64
+        );
+        assert_eq!(RADIO_GROUP_STORE_NEXT, RADIO_GROUP_STORE + RADIO_GROUP_STORE_BYTES.len());
+        assert!(radio_stub(0x1_0000_0000, 0x4_0000_0000, back, 6).is_none());
+        let alone = radio_stub(at, flag, back, RADIO_ALONE).unwrap();
+        assert_eq!((alone[..29] == c[..29], alone[29], alone[30..] == c[30..]), (true, 0x7e, true));
+    }
+
+    #[test]
+    fn each_emitter_restarts_once_per_change() {
+        let mut seen = Vec::new();
+        assert!(!radio_needs_restart(&mut seen, 0x10, 0));
+        assert!(radio_needs_restart(&mut seen, 0x10, 1));
+        assert!(!radio_needs_restart(&mut seen, 0x10, 1));
+        assert!(radio_needs_restart(&mut seen, 0x20, 1));
+        assert!(radio_needs_restart(&mut seen, 0x10, 2));
+        assert!(!radio_needs_restart(&mut seen, 0x10, 2));
+        for e in 0..100 {
+            radio_needs_restart(&mut seen, 0x1000 + e, 2);
+        }
+        assert_eq!(seen.len(), RADIO_SEEN_MAX);
+    }
+
+    #[test]
+    fn route_rewrite_and_jump_table_are_the_build_s() {
+        assert_eq!(ROUTE_REWRITE_BYTES[0], 0xbf);
+        assert_eq!(u32::from_le_bytes(ROUTE_REWRITE_BYTES[1..5].try_into().unwrap()), 2);
+        let rel = i32::from_le_bytes(ROUTE_REWRITE_BYTES[6..].try_into().unwrap());
+        assert_eq!(ROUTE_REWRITE as i64 + 10 + i64::from(rel), ROUTE_REWRITE_NEXT as i64);
+        let rel = i32::from_le_bytes(PAD_HAPTICS_TAIL_BYTES[1..].try_into().unwrap());
+        assert_eq!(PAD_HAPTICS_TAIL as i64 + 5 + i64::from(rel), REGISTER_GROUP as i64);
+        assert_eq!((ROUTE_SPEAKER, ROUTE_HAPTICS), (6, 7));
+    }
+
+    static FAKE_CREATED: AtomicU32 = AtomicU32::new(0);
+    static FAKE_REGISTERED: AtomicUsize = AtomicUsize::new(0);
+    static FAKE_GROUPS: AtomicUsize = AtomicUsize::new(0);
+
+    const FAKE_PAD_ID: u32 = 23;
+
+    unsafe extern "system" fn fake_create(
+        _manager: usize,
+        name: *const u8,
+        channels: u32,
+        _a: u8,
+        _b: u8,
+        _c: i32,
+    ) -> usize {
+        let name = unsafe { std::ffi::CStr::from_ptr(name.cast()) };
+        assert_eq!(name, c"Pad");
+        assert_eq!(channels, 2);
+        FAKE_CREATED.fetch_add(1, Ordering::SeqCst);
+        FAKE_GROUPS.load(Ordering::SeqCst) + FAKE_PAD_ID as usize * GROUP_SIZE
+    }
+
+    unsafe extern "system" fn fake_register(_manager: usize, group: usize) -> usize {
+        FAKE_REGISTERED.store(group, Ordering::SeqCst);
+        0
+    }
+
+    fn fake_manager(count: u32, capacity: u32, groups: usize) -> Vec<u64> {
+        let mut manager = vec![0u64; REGISTERED_COUNT / 8 + 1];
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(manager.as_mut_ptr().cast::<u8>(), manager.len() * 8)
+        };
+        bytes[GROUP_CAPACITY..GROUP_CAPACITY + 4].copy_from_slice(&capacity.to_le_bytes());
+        bytes[GROUP_COUNT..GROUP_COUNT + 4].copy_from_slice(&count.to_le_bytes());
+        bytes[GROUPS..GROUPS + 8].copy_from_slice(&(groups as u64).to_le_bytes());
+        manager
+    }
+
+    #[test]
+    fn pad_route_starts_unset_and_follows_the_pad_group() {
+        const CHILD: &str = "LARP_TEST_PAD_ROUTE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        assert_eq!(PAD_ROUTE.load(Ordering::SeqCst), u32::MAX);
+        assert_eq!(PAD_CHANNELS, 2);
+        let route_slot = AtomicU32::new(2);
+        let radio_slot = AtomicU32::new(0);
+        ROUTE_SLOT.store(std::ptr::from_ref(&route_slot) as usize, Ordering::SeqCst);
+        RADIO_SLOT.store(std::ptr::from_ref(&radio_slot) as usize, Ordering::SeqCst);
+        ACTIVE.store(true, Ordering::SeqCst);
+        SPEAKER.store(true, Ordering::SeqCst);
+        RADIO.store(true, Ordering::SeqCst);
+        set_playing(true);
+        assert_eq!(speaker_route(0, 6, 0), 0);
+        assert_eq!(route_slot.load(Ordering::SeqCst), 2);
+        assert_eq!(radio_slot.load(Ordering::SeqCst), 0);
+
+        let groups = vec![0u8; (FAKE_PAD_ID as usize + 1) * GROUP_SIZE];
+        let groups = groups.as_ptr() as usize;
+        FAKE_GROUPS.store(groups, Ordering::SeqCst);
+        let full = fake_manager(4, 4, groups);
+        unsafe { make_pad_group(full.as_ptr() as usize, fake_create, fake_register) };
+        assert_eq!(FAKE_CREATED.load(Ordering::SeqCst), 0);
+        assert_eq!(PAD_ROUTE.load(Ordering::SeqCst), u32::MAX);
+
+        let manager = fake_manager(4, 64, groups);
+        unsafe { make_pad_group(manager.as_ptr() as usize, fake_create, fake_register) };
+        let group = groups + FAKE_PAD_ID as usize * GROUP_SIZE;
+        assert_eq!(FAKE_CREATED.load(Ordering::SeqCst), 1);
+        assert_eq!(FAKE_REGISTERED.load(Ordering::SeqCst), group);
+        assert_eq!(PAD_ROUTE.load(Ordering::SeqCst), FAKE_PAD_ID);
+        assert_eq!(PAD_GROUP.load(Ordering::SeqCst), group);
+        assert_eq!(speaker_route(0, 6, 0), FAKE_PAD_ID as i32);
+        assert_eq!(route_slot.load(Ordering::SeqCst), 6);
+        assert_eq!(radio_slot.load(Ordering::SeqCst), 1);
+
+        unsafe { make_pad_group(manager.as_ptr() as usize, fake_create, fake_register) };
+        assert_eq!(FAKE_CREATED.load(Ordering::SeqCst), 1);
+
+        let generation = RADIO_GEN.load(Ordering::SeqCst);
+        set_playing(false);
+        assert_eq!(speaker_route(0, 6, 0), 0);
+        assert_eq!(route_slot.load(Ordering::SeqCst), 2);
+        assert_eq!(radio_slot.load(Ordering::SeqCst), 0);
+        assert_ne!(RADIO_GEN.load(Ordering::SeqCst), generation);
+        assert_eq!(PAD_ROUTE.load(Ordering::SeqCst), FAKE_PAD_ID);
+
+        // BT speaker live enables route 6 and police radio independently of USB PLAYING.
+        assert!(!speaker_live_for(false));
+        assert!(!speaker_live_for(true));
+        set_bt_speaker_live(true);
+        assert!(!speaker_live_for(false));
+        assert!(speaker_live_for(true));
+        assert!(speaker_live());
+        assert_eq!(route_six(), 6);
+        assert!(radio_on());
+        assert_eq!(route_slot.load(Ordering::SeqCst), 6);
+        assert_eq!(radio_slot.load(Ordering::SeqCst), 1);
+        set_bt_speaker_live(false);
+        assert!(!speaker_live_for(true));
+        assert!(!speaker_live());
+        assert_eq!(route_six(), 2);
+        assert!(!radio_on());
+        assert_eq!(route_slot.load(Ordering::SeqCst), 2);
+        assert_eq!(radio_slot.load(Ordering::SeqCst), 0);
+
+        set_playing(true);
+        SPEAKER.store(false, Ordering::SeqCst);
+        assert_eq!(speaker_route(0, 6, 0), 0);
+        assert_eq!(route_six(), 2);
+        SPEAKER.store(true, Ordering::SeqCst);
+        RADIO.store(false, Ordering::SeqCst);
+        assert_eq!(route_six(), 6);
+        assert!(!radio_on());
+        RADIO.store(true, Ordering::SeqCst);
+        // The police radio alone: it goes to the pad, the phone and the menus stay.
+        ONLY_RADIO.store(true, Ordering::SeqCst);
+        refresh_route_six();
+        assert!(radio_on() && speaker_live_for(false));
+        assert_eq!((route_slot.load(Ordering::SeqCst), radio_slot.load(Ordering::SeqCst)), (2, 1));
+        ONLY_RADIO.store(false, Ordering::SeqCst);
+        ACTIVE.store(false, Ordering::SeqCst);
+        assert_eq!(speaker_route(0, 6, 0), 0);
+        assert_eq!(route_six(), 2);
+        ROUTE_SLOT.store(0, Ordering::SeqCst);
+        RADIO_SLOT.store(0, Ordering::SeqCst);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    mod selector_six_runs {
+        use super::super::selector_six;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        #[repr(C)]
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct Probe {
+            stub: u64,
+            sends: u64,
+            gain: f32,
+            pad0: u32,
+            regs_in: [u64; 5],
+            xmm_in: [u64; 2],
+            regs_out: [u64; 5],
+            xmm_out: [u64; 2],
+            rsp_out: u64,
+            rdi_out: u64,
+            xmm6_out: u32,
+            pad1: u32,
+            send_group: u32,
+            send_gain: f32,
+            send_channel: u64,
+            send_sends: u64,
+            send_rsp: u64,
+            send_calls: u64,
+            rsp_in: u64,
+        }
+
+        const _: () = {
+            assert!(std::mem::offset_of!(Probe, regs_in) == 0x18);
+            assert!(std::mem::offset_of!(Probe, xmm_in) == 0x40);
+            assert!(std::mem::offset_of!(Probe, regs_out) == 0x50);
+            assert!(std::mem::offset_of!(Probe, xmm_out) == 0x78);
+            assert!(std::mem::offset_of!(Probe, rsp_out) == 0x88);
+            assert!(std::mem::offset_of!(Probe, xmm6_out) == 0x98);
+            assert!(std::mem::offset_of!(Probe, send_group) == 0xa0);
+            assert!(std::mem::offset_of!(Probe, send_calls) == 0xc0);
+            assert!(std::mem::offset_of!(Probe, rsp_in) == 0xc8);
+        };
+
+        #[unsafe(naked)]
+        unsafe extern "C" fn enter(_probe: *mut Probe) {
+            core::arch::naked_asm!(
+                "push rbx",
+                "push rbp",
+                "push rdi",
+                "push rsi",
+                "push r12",
+                "push r13",
+                "push r14",
+                "push r15",
+                "sub rsp, 0x18",
+                "vmovups xmmword ptr [rsp], xmm6",
+                "mov r12, rcx",
+                "mov rdi, qword ptr [r12 + 0x08]",
+                "vmovd xmm6, dword ptr [r12 + 0x10]",
+                "vmovq xmm0, qword ptr [r12 + 0x40]",
+                "vmovq xmm1, qword ptr [r12 + 0x48]",
+                "mov rax, qword ptr [r12 + 0x18]",
+                "mov rcx, qword ptr [r12 + 0x20]",
+                "mov rdx, qword ptr [r12 + 0x28]",
+                "mov r8, qword ptr [r12 + 0x30]",
+                "mov r9, qword ptr [r12 + 0x38]",
+                "mov qword ptr [r12 + 0xc8], rsp",
+                "jmp qword ptr [r12]",
+            )
+        }
+
+        #[unsafe(naked)]
+        unsafe extern "C" fn fake_send() {
+            core::arch::naked_asm!(
+                "mov dword ptr [r12 + 0xa0], ecx",
+                "vmovd dword ptr [r12 + 0xa4], xmm1",
+                "mov qword ptr [r12 + 0xa8], r9",
+                "mov qword ptr [r12 + 0xb0], r8",
+                "mov qword ptr [r12 + 0xb8], rsp",
+                "inc qword ptr [r12 + 0xc0]",
+                "mov qword ptr [rsp + 0x08], -1",
+                "mov qword ptr [rsp + 0x10], -1",
+                "mov qword ptr [rsp + 0x18], -1",
+                "mov qword ptr [rsp + 0x20], -1",
+                "mov rax, -1",
+                "mov rcx, -1",
+                "mov rdx, -1",
+                "mov r8, -1",
+                "mov r9, -1",
+                "vpcmpeqd xmm0, xmm0, xmm0",
+                "vpcmpeqd xmm1, xmm1, xmm1",
+                "ret",
+            )
+        }
+
+        #[unsafe(naked)]
+        unsafe extern "C" fn fake_case() {
+            core::arch::naked_asm!(
+                "mov qword ptr [r12 + 0x50], rax",
+                "mov qword ptr [r12 + 0x58], rcx",
+                "mov qword ptr [r12 + 0x60], rdx",
+                "mov qword ptr [r12 + 0x68], r8",
+                "mov qword ptr [r12 + 0x70], r9",
+                "vmovq qword ptr [r12 + 0x78], xmm0",
+                "vmovq qword ptr [r12 + 0x80], xmm1",
+                "mov qword ptr [r12 + 0x88], rsp",
+                "mov qword ptr [r12 + 0x90], rdi",
+                "vmovd dword ptr [r12 + 0x98], xmm6",
+                "vmovups xmm6, xmmword ptr [rsp]",
+                "add rsp, 0x18",
+                "pop r15",
+                "pop r14",
+                "pop r13",
+                "pop r12",
+                "pop rsi",
+                "pop rdi",
+                "pop rbp",
+                "pop rbx",
+                "ret",
+            )
+        }
+
+        fn run(stub: usize, gain: f32) -> Probe {
+            let mut probe = Probe {
+                stub: stub as u64,
+                sends: 0x5e4d_5e4d_0000_0010,
+                gain,
+                regs_in: [
+                    0x1111_0000_0000_00aa,
+                    0x2222_0000_0000_00cc,
+                    0x3333_0000_0000_00dd,
+                    0x4444_0000_0000_0088,
+                    0x5555_0000_0000_0099,
+                ],
+                xmm_in: [0x3f80_0000_4000_0000, 0x4040_0000_4080_0000],
+                ..Probe::default()
+            };
+            unsafe { enter(&mut probe) };
+            probe
+        }
+
+        #[test]
+        fn selector_six_sends_twice_the_gain_on_channel_zero_and_resumes_the_case() {
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
+                VirtualFree,
+            };
+            let route = AtomicU32::new(u32::MAX);
+            let code = selector_six(
+                std::ptr::from_ref(&route) as usize,
+                fake_send as unsafe extern "C" fn() as usize,
+                fake_case as unsafe extern "C" fn() as usize,
+            );
+            let page = unsafe {
+                VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+            };
+            assert!(!page.is_null());
+            unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page.cast::<u8>(), code.len()) };
+            for (group, gain) in [(u32::MAX, 0.75f32), (17, 0.3)] {
+                route.store(group, Ordering::SeqCst);
+                let p = run(page as usize, gain);
+                assert_eq!(p.send_calls, 1);
+                assert_eq!(p.send_group, group);
+                assert_eq!(p.send_gain, gain + gain);
+                assert_eq!(p.send_channel, 0);
+                assert_eq!(p.send_sends, p.sends);
+                assert_eq!(p.regs_out, p.regs_in);
+                assert_eq!(p.xmm_out, p.xmm_in);
+                assert_eq!(p.rdi_out, p.sends);
+                assert_eq!(p.xmm6_out, gain.to_bits());
+                assert_eq!(p.rsp_in % 16, 0);
+                assert_eq!(p.rsp_out, p.rsp_in);
+                assert_eq!((p.send_rsp + 8) % 16, 0);
+                assert_eq!(p.send_rsp + 8, p.rsp_in - 5 * 8 - 0x48);
+            }
+            unsafe { VirtualFree(page, 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn the_police_radio_alone_is_a_choice_of_its_own() {
+        for on in [Some("police"), Some(" Police ")] {
+            assert!(only_police_radio(on) && !speaker_enabled(on), "{on:?}");
+        }
+        for not in [None, Some(""), Some("0"), Some("1"), Some("on")] {
+            assert!(!only_police_radio(not), "{not:?}");
+        }
+    }
+
+    /// Runs what is put in the place of the title's two comparisons.
+    #[test]
+    fn the_radio_s_own_way_leads_to_the_pad_and_every_other_where_it_led() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const RETURNS: [u8; 6] = [0xb8, 0, 0, 0, 0, 0xc3];
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as usize;
+        assert_ne!(page, 0);
+        let put = |at: usize, code: &[u8]| unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), (page + at) as *mut u8, code.len()) };
+        let (flag, selector, on, case) = (page + 0x800, page + 0x900, page + 0x910, page + 0x920);
+        for (at, says) in [(0x900, 1), (0x910, 2), (0x920, 3)] {
+            let mut code = RETURNS;
+            code[1] = says;
+            put(at, &code);
+        }
+        put(0, &route_chooser(page, flag, selector, on, case).unwrap());
+        // Both save rbp, which the title's code has its way or its frame in: `push rbp; mov rbp, rcx; call; pop rbp; ret`.
+        let enter = |at: usize, to: i32| {
+            let mut code = [0x55, 0x48, 0x89, 0xcd, 0xe8, 0, 0, 0, 0, 0x5d, 0xc3];
+            code[5..9].copy_from_slice(&(to - (at as i32 + 9)).to_le_bytes());
+            put(at, &code);
+            unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> u32>(page + at) }
+        };
+        let way = enter(0x100, 0);
+        let radio = usize::from(RADIO_ALONE);
+        for (playing, route, expected) in
+            [(1, 6, 3), (1, radio, 1), (0, radio, 2), (0, 6, 3), (1, 2, 2), (1, 7, 2), (1, 0x77, 2), (1, usize::MAX, 2)]
+        {
+            unsafe { (*(flag as *const AtomicU32)).store(playing, Ordering::SeqCst) };
+            assert_eq!(way(route), expected, "way {route:#x}, the pad plays: {playing}");
+        }
+        assert!(route_chooser(page, flag + 0x1_0000_0000, selector, on, case).is_none());
+
+        // `sete al; movzx eax, al; ret` where the title goes on.
+        put(0x930, &[0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3]);
+        put(0x40, &dry_chooser(page + 0x930));
+        let dry = enter(0x120, 0x40);
+        let mut frame = [0u8; 0x900];
+        for (route, expected) in [(6, 1), (RADIO_ALONE, 1), (2, 0), (7, 0), (0, 0)] {
+            frame[0x8fe] = route;
+            assert_eq!(dry(frame.as_ptr() as usize), expected, "way {route:#x}");
+        }
+        unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn pad_speaker_is_opt_in() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("auto")] {
+            assert!(!speaker_enabled(off), "{off:?}");
+        }
+        for on in [Some("1"), Some("on"), Some("true"), Some("yes")] {
+            assert!(speaker_enabled(on), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn speaker_off_skips_pad_speaker_hook_and_mutes_radio_and_supports_plus_12db() {
+        assert!(!should_hook_pad_speaker(false));
+        assert!(should_hook_pad_speaker(true));
+        // +12 dB speaker gain (#141): 10^(12/20) ~= 3.98107
+        let gain_12 = speaker_gain_from_text(Some("12"));
+        assert!((gain_12 - 10f32.powf(12.0 / 20.0)).abs() < 1e-4, "got {gain_12}");
+        let gain_plus12 = speaker_gain_from_text(Some("+12.0"));
+        assert!((gain_plus12 - gain_12).abs() < 1e-4);
+        // When SPEAKER is off, interleave writes silence to channels 1 & 2 even if buffer has samples.
+        let mut out = [99.0f32; 8];
+        interleave(&[[0.25, -0.25], [0.5, -0.5]], &[[0.8, 0.8], [-0.8, -0.8]], 1.0, 0.0, 4, &mut out);
+        assert_eq!(out[0], 0.0);
+        assert_eq!(out[1], 0.0);
+        assert_eq!(out[4], 0.0);
+        assert_eq!(out[5], 0.0);
+        assert_eq!(out[2], 0.25);
+        assert_eq!(out[3], -0.25);
+    }
+
+    #[test]
+    fn speaker_resampler_preserves_pitch_and_boundary_continuity() {
+        const FREQ: f32 = 440.0;
+        let mut resampler = SpeakerResampler::default();
+        let mut input = [0.0f32; BT_BLOCK];
+        let mut output = [0.0f32; BT_SPEAKER_FRAMES];
+        let mut all = Vec::with_capacity(10 * BT_SPEAKER_FRAMES);
+        let mut sample_idx = 0usize;
+        for _ in 0..10 {
+            for s in &mut input {
+                *s = 0.5 * (std::f32::consts::TAU * FREQ * sample_idx as f32 / RATE as f32).sin();
+                sample_idx += 1;
+            }
+            resampler.process(&input, &mut output);
+            all.extend_from_slice(&output);
+        }
+        // Skip first block while Catmull-Rom history warms up from zero.
+        let mut max_err = 0.0f32;
+        for (n, &got) in all.iter().enumerate().skip(BT_SPEAKER_FRAMES) {
+            let src_pos = n as f32 * (16.0 / 15.0) - 1.0;
+            let expected = 0.5 * (std::f32::consts::TAU * FREQ * src_pos / RATE as f32).sin();
+            max_err = max_err.max((got - expected).abs());
+        }
+        assert!(max_err < 0.002, "max_err={max_err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn audio_transport_selection_prevents_usb_bt_split_brain() {
+        use super::player::{AudioTransport, select_audio_transport};
+        // BT pad active + USB charging cable exposing a 4-ch endpoint -> stay on BT.
+        assert_eq!(select_audio_transport(Some(true), true, true), AudioTransport::Bluetooth);
+        assert_eq!(select_audio_transport(Some(true), true, false), AudioTransport::None);
+        // Wired USB pad active -> use USB (never steal another BT pad while wired).
+        assert_eq!(select_audio_transport(Some(false), true, true), AudioTransport::Usb);
+        assert_eq!(select_audio_transport(Some(false), false, true), AudioTransport::None);
+        // SDL/no native HID DualSense -> prefer USB endpoint, else BT.
+        assert_eq!(select_audio_transport(None, true, true), AudioTransport::Usb);
+        assert_eq!(select_audio_transport(None, false, true), AudioTransport::Bluetooth);
+        assert_eq!(select_audio_transport(None, false, false), AudioTransport::None);
     }
 }

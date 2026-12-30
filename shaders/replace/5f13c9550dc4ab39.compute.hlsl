@@ -72,23 +72,19 @@ ByteAddressBuffer heap_ByteAddressBuffer(uint i) { ByteAddressBuffer r = Resourc
 RWBuffer<float4> heap_RWBuffer_float4(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 
 static uint3 gl_WorkGroupID;
-static uint gl_LocalInvocationIndex;
 struct SPIRV_Cross_Input
 {
     uint3 gl_WorkGroupID : SV_GroupID;
-    uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-groupshared uint _41[512];
 static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _531;
 
 void comp_main()
 {
-    uint _59 = WaveReadLaneFirst(gl_LocalInvocationIndex);
     uint4 _70 = asuint(_37_m0[1u]);
     uint _71 = _70.y;
     uint _72 = _70.z;
-    uint _94 = ((gl_WorkGroupID.x + asuint(_37_m0[3u]).x) << 5u) + (((_59 & 4294967264u) + WaveGetLaneIndex()) % 32u);
+    uint _94 = ((gl_WorkGroupID.x + asuint(_37_m0[3u]).x) << 5u) + WaveGetLaneIndex();
     if (asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_71 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(min(_72, 134217727u)).x) > _94)
     {
         uint _226;
@@ -108,7 +104,7 @@ void comp_main()
             uint _169 = asuint(asfloat(uint2(_160, heap_ByteAddressBuffer(_154).Load<uint>(((min(((_149 ? (_146 << 4u) : 0u) + 16u), 2147483584u) >> 2u) + 1u) * 4 + 0))).y);
             float _172 = 1.0f / float(_169);
             float _174 = 4294966784.0f * _172;
-            uint _180 = WaveReadLaneFirst(uint((_172 == 0.0f) ? 0.0f : _174));
+            uint _180 = WaveReadLaneFirst(uint(_174));
             uint _194 = uint((uint64_t(_136) * uint64_t(_180 + uint((uint64_t(_180) * uint64_t((-_169) * _180)) >> 32ull))) >> 32ull);
             uint _197 = _136 - (_194 * _169);
             bool _198 = _169 <= _197;
@@ -125,7 +121,7 @@ void comp_main()
         uint _245 = _229 + _244;
         uint _248 = min(_235, 999999u);
         uint _251 = min(((_245 < _244) ? _229 : _245), 2147483584u) >> 2u;
-        float4 _264 = asfloat(uint4(heap_ByteAddressBuffer(_248).Load<uint>(_251 * 4 + 0), heap_ByteAddressBuffer(_248).Load<uint>((_251 + 1u) * 4 + 0), heap_ByteAddressBuffer(_248).Load<uint>((_251 + 2u) * 4 + 0), heap_ByteAddressBuffer(_248).Load<uint>((_251 + 3u) * 4 + 0)));
+        float4 _264 = asfloat(heap_ByteAddressBuffer(_248).Load4(_251 * 4u));
         float _268 = _264.w;
         uint _269 = 1520u + _228;
         uint _271 = _269 + _244;
@@ -140,21 +136,20 @@ void comp_main()
         uint _323 = 276u + _313;
         uint _332 = 280u + _313;
         uint _343 = _298 * _288;
+        // A uint reciprocal cannot round to zero, and uint + 0.5 is positive.
         float _346 = 1.0f / float(_298);
         float _349 = 1.0f / float(_288);
         float _350 = 1.0f / float(_343);
         float _351 = 0.0f - asfloat(heap_ByteAddressBuffer(_304).Load<uint>((min(((_332 < _313) ? 280u : _332), 2147483584u) >> 2u) * 4 + 0));
         float _352 = 0.0f - asfloat(heap_ByteAddressBuffer(_304).Load<uint>((min(((_314 < _313) ? 272u : _314), 2147483584u) >> 2u) * 4 + 0));
         float _353 = 4294966784.0f * _346;
-        bool _354 = _346 == 0.0f;
         float _356 = 4294966784.0f * _349;
-        bool _357 = _349 == 0.0f;
         float _359 = 4294966784.0f * _350;
-        uint _365 = WaveReadLaneFirst(uint(_354 ? 0.0f : _353));
-        uint _373 = WaveReadLaneFirst(uint(_357 ? 0.0f : _356));
+        uint _365 = WaveReadLaneFirst(uint(_353));
+        uint _373 = WaveReadLaneFirst(uint(_356));
         uint64_t _374 = uint64_t(_226);
         uint _378 = uint((_374 * uint64_t(_365 + uint((uint64_t(_365) * uint64_t((-_298) * _365)) >> 32ull))) >> 32ull);
-        uint _379 = WaveReadLaneFirst(uint((_350 == 0.0f) ? 0.0f : _359));
+        uint _379 = WaveReadLaneFirst(uint(_359));
         uint _396 = _226 - (_378 * _298);
         bool _397 = _298 <= _396;
         uint _399 = _397 ? (1u + _378) : _378;
@@ -177,13 +172,12 @@ void comp_main()
         float _472 = 0.5f + float((_288 <= _423) ? (_423 - _288) : _423);
         float _473 = 0.5f + float((_343 <= (_418 ? (_415 - _343) : _415)) ? (1u + _421) : _421);
         float _474 = _469 * _346;
-        _41[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
         float _481 = _472 * _349;
         float _485 = _473 * _349;
         float _492 = 0.0f - asfloat(heap_ByteAddressBuffer(_304).Load<uint>((min(((_323 < _313) ? 276u : _323), 2147483584u) >> 2u) * 4 + 0));
-        float _495 = mad(_268, mad(((_472 == 0.0f) || _357) ? 0.0f : _481, 2.0f, -1.0f), _264.y);
-        float _496 = mad(asfloat(heap_ByteAddressBuffer(_248).Load<uint>((min(((_271 < _244) ? _269 : _271), 2147483584u) >> 2u) * 4 + 0)), mad(((_469 == 0.0f) || _354) ? 0.0f : _474, 2.0f, -1.0f), _264.z);
-        float _497 = mad(_268, mad(((_473 == 0.0f) || _357) ? 0.0f : _485, 2.0f, -1.0f), _264.x);
+        float _495 = mad(_268, mad(_481, 2.0f, -1.0f), _264.y);
+        float _496 = mad(asfloat(heap_ByteAddressBuffer(_248).Load<uint>((min(((_271 < _244) ? _269 : _271), 2147483584u) >> 2u) * 4 + 0)), mad(_474, 2.0f, -1.0f), _264.z);
+        float _497 = mad(_268, mad(_485, 2.0f, -1.0f), _264.x);
         bool _538;
         if (((((((0.0f <= _455) && (!(isnan(_497) || isnan(_497)))) && (!(isnan(_495) || isnan(_495)))) && (!(isnan(_496) || isnan(_496)))) && (!(isnan(_352) || isnan(_352)))) && (!(isnan(_492) || isnan(_492)))) && (!(isnan(_351) || isnan(_351))))
         {
@@ -214,6 +208,5 @@ void comp_main()
 void main(SPIRV_Cross_Input stage_input)
 {
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
-    gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();
 }

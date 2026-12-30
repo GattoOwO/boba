@@ -108,21 +108,24 @@ mod partial_wave_tests;
 mod buffer_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{classifier_uint, code_key, rules_for};
-// rr-raw:begin
 pub use by_hash::{RR_RAW, RrRaw, rr_raw};
-// rr-raw:end
+pub use by_hash::{
+    RT_OPAQUE_SPATIAL_FILTER, RT_OPAQUE_SPATIAL_FILTER_STD, RT_OPAQUE_TEMPORAL_RESOLVE, latch_rr_shader_gate,
+    parse_rr_rt_blend, rr_rt_blend_excluded_hashes, rr_rt_blend_excluded_hashes_for, rr_rt_blend_for,
+    rr_shader_gate,
+};
 pub mod sites;
+pub(crate) mod const_fold;
 mod container;
 mod counted;
 mod f16native;
+#[allow(dead_code)]
+pub mod hdr_join;
+mod join;
+pub use hdr_join::set_ui_blit as set_reno4_ui;
 #[cfg(feature = "host")]
 pub mod host;
 mod interphigh;
-pub mod key;
-pub use key::{
-    EffectiveSettings, TranslatorFacts, effective_settings, set_translator_facts,
-    settings_generation, settings_hash, signature_of,
-};
 mod lower;
 mod made;
 mod meshexact;
@@ -131,6 +134,9 @@ mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod rect;
 mod sampler;
+#[allow(dead_code)]
+pub mod store_provenance;
+pub(crate) mod tile_balance;
 mod shader;
 mod threading;
 pub mod validator;
@@ -147,6 +153,9 @@ pub use lower::{
 };
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
 pub use lower::{host_is_rdna2, set_host_rdna2};
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later (RDNA#164).
+pub use lower::{host_on_wine, set_host_wine};
+pub use bitcode::join_edges_enabled;
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES,
@@ -238,12 +247,342 @@ fn rx_9000_device(vendor: u32, device: u32) -> bool {
 pub fn set_host_rx_9000(vendor: u32, device: u32) -> bool {
     let selected = rx_9000_device(vendor, device);
     RX_9000.store(selected, std::sync::atomic::Ordering::Relaxed);
-    key::settings_changed();
     selected
 }
 
+/// Whether [`set_host_rx_9000`] selected an RX 9070 / 9060 family adapter.
 pub fn host_rx_9000() -> bool {
     RX_9000.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub use key::{EffectiveSettings, TranslatorFacts, effective_settings, settings_hash, translator_facts};
+
+/// Process-wide translation inputs: everything outside a program's container, its rules by
+/// hash and its screen-effect strips that can change its translation, as one snapshot the
+/// shader cache keys every kept translation on (`larp-gpu` `shader_cache`, together with the
+/// translator's sources). Per-call scopes (forced wave32, unpromoted bindings, lane pairs,
+/// postfx strips) never enter it: the cache keys those per variant and per program.
+///
+/// Adapted from VODKA v0.8.1 `crates/larp-shader/src/emit/key.rs` (skuza-oss/vodka `fca2777`,
+/// `EffectiveSettings` / `TranslatorFacts`; manifest framework by ka1qux / Clancy),
+/// GPL-3.0-or-later.
+pub mod key {
+    use std::ffi::OsString;
+
+    /// Switches a translation reads that [`crate::SWITCHES`] does not list. Their raw values
+    /// enter [`EffectiveSettings`] only when set, so a default run's key does not depend on
+    /// this list; their effective values are keyed as well where they have one
+    /// ([`EffectiveSettings::float_bits`], [`EffectiveSettings::shader_opt`],
+    /// [`EffectiveSettings::kills`]).
+    pub const LATER_SWITCHES: &[&str] = &[
+        "LARP_AMD_FAST_FP",
+        "LARP_CUBE_ARRAYS",
+        "LARP_HAIR_SHADOWS",
+        "LARP_HOST_FLOAT",
+        "LARP_KILLS_GO_ON",
+        "LARP_LOAD_VEC_STALE",
+        "LARP_LOCAL_WAVE_BODY",
+        "LARP_OPT_BISECT",
+        "LARP_RENODX",
+        "LARP_SHADER_PROFILES",
+        "LARP_SITES_LOCAL_ONLY",
+        "LARP_TILED_SHADOWS",
+        "LARP_TILED_SHADOWS_OPEN",
+        "LARP_WATER_TAPS",
+    ];
+
+    /// What the host told the translator through the `set_host_*` and `set_view_*` setters.
+    /// Cheap to read (atomics only): the cache compares it on every lookup and takes a new
+    /// [`EffectiveSettings`] snapshot when it moved, so no setter has to announce itself.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct TranslatorFacts {
+        pub max_wave: u32,
+        pub amd: bool,
+        pub wine: bool,
+        pub rdna2: bool,
+        pub rx9000: bool,
+        pub nvidia: bool,
+        pub blackwell: bool,
+        pub native_16bit: bool,
+        pub view_heap: u32,
+        pub view_title: u32,
+    }
+
+    impl TranslatorFacts {
+        /// Whether the host runs waves of 32 (its widest wave), whatever scope asks.
+        pub fn wave32(&self) -> bool {
+            self.max_wave == 32
+        }
+    }
+
+    /// The host facts as the setters left them.
+    pub fn translator_facts() -> TranslatorFacts {
+        TranslatorFacts {
+            max_wave: super::lower::host_max_wave(),
+            amd: super::lower::host_is_amd(),
+            wine: super::lower::host_on_wine(),
+            rdna2: super::lower::host_is_rdna2(),
+            rx9000: super::host_rx_9000(),
+            nvidia: super::lower::host_nvidia(),
+            blackwell: super::host_blackwell(),
+            native_16bit: super::host_native_16bit(),
+            view_heap: super::shader::view_heap_limit(),
+            view_title: super::shader::view_title_limit(),
+        }
+    }
+
+    /// The process-wide settings a translation runs with: the host facts, the effective
+    /// values derived from them and the environment, and the raw switches.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct EffectiveSettings {
+        pub facts: TranslatorFacts,
+        pub float_bits: u32,
+        pub loop_limit: u32,
+        pub loop_report: bool,
+        pub shader_opt: u32,
+        pub plain_ints: bool,
+        pub classifier_uint: bool,
+        pub coherent_views: bool,
+        pub bvh_fences: bool,
+        pub heap_first_lane: bool,
+        pub root_budget_guard: bool,
+        pub no_live_quads: bool,
+        pub join_edges: bool,
+        pub kills: Option<String>,
+        pub switches: Vec<(&'static str, Option<OsString>)>,
+        pub later: Vec<(&'static str, OsString)>,
+        /// Digest of the `LARP_SHADER_PROFILES=@file` contents (and whether it was readable).
+        pub profile_file: Option<[u8; 32]>,
+    }
+
+    /// A consistent snapshot: retaken when a setter moved the facts while it was read.
+    pub fn effective_settings() -> EffectiveSettings {
+        loop {
+            let facts = translator_facts();
+            let s = EffectiveSettings {
+                facts,
+                float_bits: super::lower::host_float_bits(),
+                loop_limit: super::loop_limit(),
+                loop_report: super::loop_report(),
+                shader_opt: super::shader_opt(),
+                plain_ints: super::lower::plain_ints_enabled(),
+                classifier_uint: super::by_hash::classifier_uint(),
+                coherent_views: super::lower::coherent_views_enabled(),
+                bvh_fences: super::lower::bvh_fences_enabled(),
+                heap_first_lane: super::lower::heap_first_lane_enabled(),
+                root_budget_guard: super::lower::root_budget_guard(),
+                no_live_quads: super::no_live_quads(),
+                join_edges: super::bitcode::join_edges_enabled(),
+                kills: super::kills_go_on_key(),
+                switches: crate::SWITCHES.iter().map(|&name| (name, std::env::var_os(name))).collect(),
+                later: LATER_SWITCHES
+                    .iter()
+                    .filter_map(|&name| std::env::var_os(name).map(|v| (name, v)))
+                    .collect(),
+                profile_file: profile_file_digest(),
+            };
+            if translator_facts() == facts {
+                return s;
+            }
+        }
+    }
+
+    /// `LARP_SHADER_PROFILES=@path` names a file whose rules `by_hash` reads: its contents,
+    /// not only its name, select the profiles, so they are keyed (a failed read included).
+    fn profile_file_digest() -> Option<[u8; 32]> {
+        let value = std::env::var("LARP_SHADER_PROFILES").ok()?;
+        let path = value.trim().strip_prefix('@')?;
+        let read = std::fs::read_to_string(path);
+        let mut hash = blake3::Hasher::new();
+        hash.update(&[u8::from(read.is_ok())]);
+        hash.update(read.unwrap_or_default().as_bytes());
+        Some(*hash.finalize().as_bytes())
+    }
+
+    fn bytes(out: &mut Vec<u8>, v: &[u8]) {
+        out.extend((v.len() as u64).to_le_bytes());
+        out.extend(v);
+    }
+
+    impl EffectiveSettings {
+        /// Whether any translator switch is set: such a run keys its translations apart.
+        pub fn custom(&self) -> bool {
+            self.switches.iter().any(|(_, v)| v.is_some()) || !self.later.is_empty() || self.profile_file.is_some()
+        }
+
+        /// A versioned, length-prefixed encoding of every field: destructured so that a field
+        /// added to the struct cannot be left out of the key.
+        pub fn encode(&self) -> Vec<u8> {
+            let Self {
+                facts,
+                float_bits,
+                loop_limit,
+                loop_report,
+                shader_opt,
+                plain_ints,
+                classifier_uint,
+                coherent_views,
+                bvh_fences,
+                heap_first_lane,
+                root_budget_guard,
+                no_live_quads,
+                join_edges,
+                kills,
+                switches,
+                later,
+                profile_file,
+            } = self;
+            let TranslatorFacts {
+                max_wave,
+                amd,
+                wine,
+                rdna2,
+                rx9000,
+                nvidia,
+                blackwell,
+                native_16bit,
+                view_heap,
+                view_title,
+            } = facts;
+            let mut out = 1u32.to_le_bytes().to_vec();
+            out.extend(max_wave.to_le_bytes());
+            out.extend([amd, wine, rdna2, rx9000, nvidia, blackwell, native_16bit].map(|v| u8::from(*v)));
+            for n in [view_heap, view_title, float_bits, loop_limit] {
+                out.extend(n.to_le_bytes());
+            }
+            out.push(u8::from(*loop_report));
+            out.extend(shader_opt.to_le_bytes());
+            out.extend(
+                [
+                    plain_ints,
+                    classifier_uint,
+                    coherent_views,
+                    bvh_fences,
+                    heap_first_lane,
+                    root_budget_guard,
+                    no_live_quads,
+                    join_edges,
+                ]
+                .map(|v| u8::from(*v)),
+            );
+            out.push(u8::from(kills.is_some()));
+            if let Some(v) = kills {
+                bytes(&mut out, v.as_bytes());
+            }
+            out.extend((switches.len() as u64).to_le_bytes());
+            for (name, value) in switches {
+                bytes(&mut out, name.as_bytes());
+                out.push(u8::from(value.is_some()));
+                if let Some(v) = value {
+                    bytes(&mut out, v.as_encoded_bytes());
+                }
+            }
+            out.extend((later.len() as u64).to_le_bytes());
+            for (name, v) in later {
+                bytes(&mut out, name.as_bytes());
+                bytes(&mut out, v.as_encoded_bytes());
+            }
+            out.push(u8::from(profile_file.is_some()));
+            if let Some(hash) = profile_file {
+                out.extend(hash);
+            }
+            out
+        }
+    }
+
+    /// The BLAKE3 of [`EffectiveSettings::encode`], domain-separated.
+    pub fn settings_hash(s: &EffectiveSettings) -> [u8; 32] {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"larp translation settings\0");
+        hash.update(&s.encode());
+        *hash.finalize().as_bytes()
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::key::*;
+
+    #[test]
+    fn forced_wave_and_lean_scopes_never_enter_the_snapshot() {
+        let before = effective_settings();
+        super::lower::with_forced_wave32(|| {
+            assert!(super::host_uses_wave32());
+            assert_eq!(effective_settings(), before);
+            assert_eq!(super::with_promote_cbvs_disabled(effective_settings), before);
+        });
+        assert_eq!(effective_settings(), before);
+    }
+
+    #[test]
+    fn every_fact_and_switch_moves_the_settings_hash() {
+        let base = effective_settings();
+        let h = settings_hash(&base);
+        let facts = base.facts;
+        let mut moved = vec![
+            TranslatorFacts { max_wave: facts.max_wave ^ 96, ..facts },
+            TranslatorFacts { amd: !facts.amd, ..facts },
+            TranslatorFacts { wine: !facts.wine, ..facts },
+            TranslatorFacts { rdna2: !facts.rdna2, ..facts },
+            TranslatorFacts { rx9000: !facts.rx9000, ..facts },
+            TranslatorFacts { nvidia: !facts.nvidia, ..facts },
+            TranslatorFacts { blackwell: !facts.blackwell, ..facts },
+            TranslatorFacts { native_16bit: !facts.native_16bit, ..facts },
+            TranslatorFacts { view_heap: facts.view_heap + 1, ..facts },
+            TranslatorFacts { view_title: facts.view_title + 1, ..facts },
+        ]
+        .into_iter()
+        .map(|facts| EffectiveSettings { facts, ..base.clone() })
+        .collect::<Vec<_>>();
+        moved.push(EffectiveSettings { shader_opt: base.shader_opt ^ 1, ..base.clone() });
+        moved.push(EffectiveSettings { join_edges: !base.join_edges, ..base.clone() });
+        moved.push(EffectiveSettings { kills: Some("all".into()), ..base.clone() });
+        moved.push(EffectiveSettings { profile_file: Some([1; 32]), ..base.clone() });
+        let mut later = base.clone();
+        later.later.push(("LARP_CUBE_ARRAYS", "0".into()));
+        moved.push(later);
+        let mut switched = base.clone();
+        switched.switches[0].1 = Some(match &switched.switches[0].1 {
+            Some(v) if v == "1" => "0".into(),
+            _ => "1".into(),
+        });
+        moved.push(switched);
+        let hashes: Vec<_> = moved.iter().map(settings_hash).collect();
+        for (n, moved_hash) in hashes.iter().enumerate() {
+            assert_ne!(*moved_hash, h, "{:?}", moved[n]);
+            assert!(hashes[n + 1..].iter().all(|other| other != moved_hash), "{n}");
+        }
+        assert_eq!(settings_hash(&base.clone()), h);
+    }
+
+    #[test]
+    fn a_set_switch_is_custom_and_cannot_alias_its_neighbour() {
+        let mut s = effective_settings();
+        s.switches.iter_mut().for_each(|(_, v)| *v = None);
+        s.later.clear();
+        s.profile_file = None;
+        assert!(!s.custom());
+        let mut a = s.clone();
+        a.switches[0].1 = Some("1".into());
+        assert!(a.custom());
+        let mut b = s.clone();
+        b.switches[1].1 = Some("1".into());
+        assert_ne!(a.encode(), b.encode());
+        // Length-prefixed: an empty value is not an unset one.
+        let mut empty = s.clone();
+        empty.switches[0].1 = Some("".into());
+        assert_ne!(empty.encode(), s.encode());
+        let mut later = s.clone();
+        later.later.push(("LARP_WATER_TAPS", "1".into()));
+        assert!(later.custom());
+    }
+
+    #[test]
+    fn later_switches_are_disjoint_from_the_listed_ones() {
+        for name in LATER_SWITCHES {
+            assert!(!crate::SWITCHES.contains(name), "{name}");
+        }
+    }
 }
 
 /// The lowering and clean-up passes that run before DXIL is written.
@@ -500,7 +839,7 @@ pub struct HostShader {
     /// promoted to 1-DWORD native root descriptor tables (`t<t_reg>` in
     /// [`PROMOTED_TABLE_SRV_SPACE`]):
     /// `(t_reg, table_root_slot, table_entry_index, dxil_shape)` where `dxil_shape` is
-    /// `1,2,4,5,6,7,9,10,11` with bit `0x80` set for unsigned-integer typed views.
+    /// `1,2,4,5,6,7,10,11` with bit `0x80` set for unsigned-integer typed views.
     pub promoted_table_srvs: Vec<(u8, u8, u32, u8)>,
     /// How many of [`Self::promoted_table_srvs`], counted from its end, share
     /// one root descriptor table (a *bundle*, `LARP_BUNDLE_TABLE_SRVS`).
@@ -625,6 +964,19 @@ pub struct UserData {
     pub dword: u32,
 }
 
+/// Translates `container` as its raw reflection sibling (Beer, for DLSS Ray Reconstruction): the
+/// programs in [`RR_RAW`] hand the denoiser the raw reflection signal instead of the title's own
+/// filtered one. Any other program translates exactly as [`translate`] does. Adapted from
+/// larp-more-better v0.8.1 (Beer, GPL-3.0-or-later).
+pub fn translate_rr_raw(container: &[u8], raw: RrRaw) -> Result<HostShader, ShaderError> {
+    by_hash::with_rr_raw(raw, || translate(container))
+}
+
+/// The [`rules_for`] key of `container`'s raw reflection sibling (see [`translate_rr_raw`]).
+pub fn rules_for_rr_raw(container: &[u8], raw: RrRaw) -> [u8; 32] {
+    by_hash::with_rr_raw(raw, || rules_for(container))
+}
+
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -639,17 +991,6 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
     first
 }
-// rr-raw:begin
-
-/// `f`, with the five raw reflection programs translated as their raw siblings.
-pub fn with_raw_reflections<R>(raw: RrRaw, f: impl FnOnce() -> R) -> R {
-    by_hash::with_rr_raw(raw, f)
-}
-
-pub fn translate_rr_raw(container: &[u8], raw: RrRaw) -> Result<HostShader, ShaderError> {
-    with_raw_reflections(raw, || translate(container))
-}
-// rr-raw:end
 
 /// [`translate`] with the forms of the host's wave size (or those [`lower::with_forced_wave32`]
 /// asks for).
@@ -661,6 +1002,7 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     // reads it: every form and retry below starts from this program (as Darner's
     // `translate_plain`).
     postfx::apply(&mut native);
+    tile_balance::apply(container, &mut native);
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
@@ -739,8 +1081,9 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     s.inputs = vec![position];
     let b = s.entry;
     let h = s.user_data_handle();
-    // The row plus the host's zero, as `lower::Lower::user_at` does (`USER_ZERO`).
-    let zeroed = lower::user_zero_wanted(HwStage::Ps);
+    // The row plus the host's zero, as every user-data read ([`USER_ZERO`]). Adapted from
+    // VODKA v0.9.0 (1b022a53a, #3920), GPL-3.0-or-later.
+    let zeroed = lower::user_zero_wanted(HwStage::Ps) && lower::promoted_row_zero();
     s.user_data = 1 + u32::from(zeroed);
     let row = s.m.i32(0);
     let mut r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
@@ -780,11 +1123,6 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         packed_shifts: false,
         lds_meetings: [0; 2],
     })
-}
-
-/// The stage selected by the normal translator, before lowering or substitution.
-pub fn translation_stage(container: &[u8]) -> Result<HwStage, ShaderError> {
-    Ok(translated_program(&Container::parse(container)?)?.stage)
 }
 
 /// The program of `c` that [`translate`] translates: its vertex, pixel, compute or mesh
@@ -835,7 +1173,7 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         {
             // Every lane goes on past the kills; a program that does not translate so leaves
             // at them, as one that does not translate in the first form does.
-            return match with_discard_helpers(by_hash::hash(c), || translate_structured(c, native, p)) {
+            return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
                 Err(e) => {
                     FELL_BACK.with(|f| f.set(Some(e)));
                     structure::without_live_quads(|| translate_structured(c, native, p))
@@ -869,7 +1207,7 @@ pub fn no_live_quads() -> bool {
 /// translated with every lane going on past the kill, the killed ones until the export
 /// ([`lower::with_kills_going_on`]), instead of with the killed lanes leaving at the kill.
 /// `0`, `all`, `rdna-exclusions` or a list of program hashes ([`read_kills_go_on`]). Unset, it takes every such
-/// program except host exclusions on AMD beyond RDNA 2 ([`kills_go_on_default`]); on another card it
+/// program on an AMD card but an RX 6000 one ([`kills_go_on_default`]); on another card it
 /// takes none, whatever it says ([`kills_go_on_takes`]). `0` gives the translations from
 /// before this form: the switch to set where the form removes the device.
 ///
@@ -881,7 +1219,7 @@ pub fn no_live_quads() -> bool {
 /// does where AMD's Windows driver removed the device (larp #353).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum KillsGoOn {
-    /// Not set, or not readable: host default minus its program exclusions.
+    /// Not set, or not readable: every such program where [`kills_go_on_default`] holds.
     ByHost,
     /// Keep the host policy except on five reported AMD driver hangs.
     RdnaExclusions,
@@ -891,39 +1229,6 @@ enum KillsGoOn {
     All,
     /// A list of program hashes (16 hex digits each, `0x` before them allowed, by commas), in order.
     Named(Vec<u64>),
-}
-
-/// `LARP_HELPER_AT_ENTRY`: of the programs translated with every lane going on past the kill,
-/// those that ask `isHelperLane` once at their entry ([`lower::with_helper_at_entry`]).
-/// Unset: only [`RDNA_DISCARD_PROGRAMS`] on native RDNA 3 (#1832).
-/// `0`/`off`: none. `all`: every one. Otherwise a list of program hashes.
-fn with_discard_helpers<R>(hash: u64, run: impl FnOnce() -> R) -> R {
-    let setting = std::env::var("LARP_HELPER_AT_ENTRY").ok();
-    lower::with_kills_going_on(|| {
-        if helper_at_entry_reads(setting.as_deref(), hash) {
-            lower::with_helper_at_entry(run)
-        } else {
-            run()
-        }
-    })
-}
-
-fn helper_at_entry_reads(value: Option<&str>, hash: u64) -> bool {
-    let Some(value) = value.map(str::trim) else {
-        let facts = translator_facts();
-        return facts.rdna3 && !facts.wine && RDNA_DISCARD_PROGRAMS.contains(&hash);
-    };
-    let value = value.to_ascii_lowercase();
-    if KILLS_GO_ON_NONE.contains(&value.as_str()) {
-        return false;
-    }
-    if KILLS_GO_ON_ALL.contains(&value.as_str()) {
-        return true;
-    }
-    value.split(',').any(|h| {
-        let h = h.trim();
-        u64::from_str_radix(h.strip_prefix("0x").unwrap_or(h), 16).is_ok_and(|v| v == hash)
-    })
 }
 
 /// The words for every program and for none, as `LARP_KILLS_GO_ON` takes them (case aside).
@@ -985,38 +1290,12 @@ fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
     (asked, unread)
 }
 
-// Keep tests of the codegen switches local to the lowering thread.
-#[cfg(test)]
-thread_local! {
-    static TEST_FACTS: std::cell::Cell<Option<TranslatorFacts>> = const { std::cell::Cell::new(None) };
-}
-
-fn translator_facts() -> TranslatorFacts {
-    #[cfg(test)]
-    if let Some(facts) = TEST_FACTS.get() {
-        return facts;
-    }
-    key::translator_facts()
-}
-
-#[cfg(test)]
-fn with_facts<T>(facts: TranslatorFacts, run: impl FnOnce() -> T) -> T {
-    struct Restore(Option<TranslatorFacts>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            TEST_FACTS.set(self.0);
-        }
-    }
-    let _restore = Restore(TEST_FACTS.replace(Some(facts)));
-    run()
-}
-
 impl KillsGoOn {
     /// Whether the pixel program `hash` has every lane go on past its kills, where `default`
     /// is what unset says ([`kills_go_on_default`]).
     fn takes(&self, default: bool, hash: u64) -> bool {
         match self {
-            KillsGoOn::ByHost => default && !translator_facts().kill_exclusions.contains(&hash),
+            KillsGoOn::ByHost => default,
             KillsGoOn::RdnaExclusions => default && !RDNA_DISCARD_PROGRAMS.contains(&hash),
             KillsGoOn::None => false,
             KillsGoOn::All => true,
@@ -1027,16 +1306,7 @@ impl KillsGoOn {
     /// What the translation cache keys: nothing when no program is taken.
     fn key(&self, default: bool) -> Option<String> {
         match self {
-            KillsGoOn::ByHost => default.then(|| {
-                let mut excluded = translator_facts().kill_exclusions.to_vec();
-                if excluded.is_empty() {
-                    return "all".to_owned();
-                }
-                excluded.sort_unstable();
-                excluded.dedup();
-                let list = excluded.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",");
-                format!("all-but:{list}")
-            }),
+            KillsGoOn::ByHost => default.then(|| "all".to_owned()),
             KillsGoOn::RdnaExclusions => default.then(|| "rdna-exclusions".to_owned()),
             KillsGoOn::None => None,
             KillsGoOn::All => Some("all".to_owned()),
@@ -1095,7 +1365,7 @@ pub fn kills_go_on_unread() -> &'static [String] {
 }
 
 /// `LARP_KILLS_GO_ON` as it comes out on this host, for the translation cache's key and the
-/// log: `all`, `all-but:<hashes>`, `rdna-exclusions`, a list of hashes, or nothing where it changes
+/// log: `all` (an AMD card's default included), a list of hashes, or nothing where it changes
 /// no translation ([`kills_go_on_key_of`]), so the keys of the hosts and runs it changes
 /// nothing for stay as they were.
 pub fn kills_go_on_key() -> Option<String> {
@@ -1124,32 +1394,6 @@ thread_local! {
     /// Why the last [`translate_built`] on this thread left its killed lanes leaving at the
     /// kill, if it did ([`live_quads_fell_back`]).
     static FELL_BACK: std::cell::Cell<Option<ShaderError>> = const { std::cell::Cell::new(None) };
-    static PLACEMENT_SKIP: std::cell::Cell<Option<(u64, PlacementSkip)>> = const { std::cell::Cell::new(None) };
-    static PLACEMENT_AUDIT: std::cell::RefCell<Option<Vec<Result<(), String>>>> = const { std::cell::RefCell::new(None) };
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlacementSkip {
-    LoopLimit,
-    Pressure { before: usize, after: usize },
-}
-
-/// Check all placements retained during this offline translation, including retries.
-/// An empty list means no placement was kept. Preserve the enclosing scope on panic.
-pub fn audit_placement<R>(run: impl FnOnce() -> R) -> (R, Vec<Result<(), String>>) {
-    struct Restore(Option<Vec<Result<(), String>>>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            PLACEMENT_AUDIT.replace(self.0.take());
-        }
-    }
-    let _restore = Restore(PLACEMENT_AUDIT.replace(Some(Vec::new())));
-    (run(), PLACEMENT_AUDIT.take().unwrap())
-}
-
-/// Take the most recent skip for the offline translator's report.
-pub fn take_placement_skip() -> Option<(u64, PlacementSkip)> {
-    PLACEMENT_SKIP.take()
 }
 
 /// Whether the last translation on this thread fell back to killed lanes leaving at the kill,
@@ -1163,6 +1407,18 @@ pub fn live_quads_fell_back() -> Option<ShaderError> {
 /// those where every lane goes on (the kill sits where a quad's lanes may be apart).
 pub fn live_quads_lowered() -> [u32; 2] {
     lower::take_live_quads()
+}
+
+/// The host thread group of the last emission on this thread, where it ran a compute program
+/// of one-wave groups as groups of two (`LARP_WIDEN_32_GROUPS`); `None` where it did not.
+pub fn widened_group() -> Option<[u32; 3]> {
+    bitcode::opt::widened_group()
+}
+
+/// The reads of another lane's value the last emission on this thread found the same as a
+/// dominating one's and left out (`LARP_DEDUP_QUAD_LANES`).
+pub fn lane_reads_deduped() -> u32 {
+    bitcode::opt::lane_reads_deduped()
 }
 
 /// The kills of `container`'s pixel program whose killed lanes go on with their quad
@@ -2023,7 +2279,14 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    // By hash (larp-more-better v0.6.3, GPL-3.0-or-later): the programs whose idle lanes keep
+    // their LDS reads and raw buffer loads inside the views, and whose waterfall lane reads are
+    // served from LDS snapshots. Every other program is lowered as before.
+    let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
+        lower::with_idle_raw_loads(by_hash::idle_raw_loads(c), || {
+            lower::with_snapshot_lane_reads(by_hash::snapshot_lane_reads(c), || lower::lower(&parts))
+        })
+    })?;
     f16native::attempt(&l.dxil, std::mem::take(&mut l.f16_sites));
     let wave_size = l.wave_size;
     let shader = HostShader {
@@ -2214,37 +2477,704 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Wave 4 switches and hooks, ported from larp-more-better v0.6.3 (GPL-3.0-or-later): native
+// 16-bit floats, the NVIDIA uniform datapath (ULDC), the bitcode passes' switches, constant
+// folded twins and store provenance.
+//
+// Every switch is read once from its `LARP_...` variable (each one in [`crate::SWITCHES`], so a
+// kept translation is keyed by it) and can be overridden for the current thread with its
+// `with_...` form (tests, and the host's retries). Values: `0`, `off`, `false`, `no` turn a
+// switch off and `1`, `on`, `true`, `yes` turn it on; anything else (or unset) keeps its default.
+// ---------------------------------------------------------------------------------------------
+
+/// A switch value: `Some(false)` for `0`/`off`/`false`/`no`, `Some(true)` for
+/// `1`/`on`/`true`/`yes` (any case, trimmed), `None` for anything else or unset.
+fn wave4_switch_value(raw: Option<&str>) -> Option<bool> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(false),
+        "1" | "on" | "true" | "yes" => Some(true),
+        _ => None,
+    }
+}
+
+/// [`wave4_switch_value`] of `raw`, `default` where it says neither.
+fn wave4_switch_or(raw: Option<&str>, default: bool) -> bool {
+    wave4_switch_value(raw).unwrap_or(default)
+}
+
+/// Defines a read-once switch `$get` (with a thread override `$with`) over `$key`.
+macro_rules! wave4_switch {
+    ($(#[$doc:meta])* $get:ident, $with:ident, $ovr:ident, $key:literal, $default:expr) => {
+        thread_local! {
+            static $ovr: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        }
+        $(#[$doc])*
+        pub fn $get() -> bool {
+            if let Some(v) = $ovr.get() {
+                return v;
+            }
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| wave4_switch_or(std::env::var($key).ok().as_deref(), $default))
+        }
+        #[doc = concat!("Runs `f` with [`", stringify!($get), "`] taken as `on` on this thread.")]
+        pub fn $with<R>(on: bool, f: impl FnOnce() -> R) -> R {
+            crate::with_translation_setting(&$ovr, Some(on), f)
+        }
+    };
+}
+
+// --- Native 16-bit floats (`LARP_NATIVE_F16`, `LARP_E3_NATIVE_F16_EXT`, `LARP_F16_SSA`) --------
+
+/// Whether the host device supports SM 6.2 native 16-bit shader operations
+/// (`D3D12_FEATURE_DATA_D3D12_OPTIONS4::Native16BitShaderOpsSupported`):
+/// 0 unknown (an offline translator: taken as no), 1 yes, 2 no.
+static HOST_NATIVE_16BIT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Records whether the host device supports native 16-bit shader operations. The host calls
+/// this once, before the first translation (a kept translation is keyed by the device).
+pub fn set_host_native_16bit(on: bool) {
+    HOST_NATIVE_16BIT.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host device reported native 16-bit shader operations ([`set_host_native_16bit`]).
+pub fn host_native_16bit() -> bool {
+    HOST_NATIVE_16BIT.load(std::sync::atomic::Ordering::Relaxed) == 1
+}
+
+wave4_switch!(
+    /// `LARP_NATIVE_F16` (default on; `0`/`off` disables) as set, before the host's capability:
+    /// see [`native_f16`].
+    native_f16_requested, with_native_f16, NATIVE_F16_OVR, "LARP_NATIVE_F16", true
+);
+
+wave4_switch!(
+    /// `LARP_E3_NATIVE_F16_EXT` (default on): with [`native_f16`], the expanded native `half`
+    /// forms (FMA, min/max, min3/max3, rounding, `rcp`/`sqrt`/`rsq`) besides the basic add, sub
+    /// and mul.
+    e3_native_f16_ext_enabled, with_e3_native_f16_ext, E3_NATIVE_F16_EXT_OVR, "LARP_E3_NATIVE_F16_EXT", true
+);
+
+wave4_switch!(
+    /// `LARP_F16_SSA` (default off; opt-in): packed 16-bit registers carried through loops and
+    /// selects as two `half` values in the bitcode clean-up.
+    f16_ssa_enabled, with_f16_ssa, F16_SSA_OVR, "LARP_F16_SSA", false
+);
+
+/// Whether exact native SM 6.2 `half` arithmetic may stand for the console's 16-bit float
+/// operations: `LARP_NATIVE_F16` on and a host with native 16-bit operations. Strictly gated on
+/// the host's capability: without it (or switched off) every 16-bit float operation keeps the
+/// exact f32 lowering with its narrowing (`f16native`). The programs whose float semantics are
+/// pinned (`SOUND_LEGACY_MULS`, `FINITE_BLOOM`, `DECAL_FINITE_MATH`) never change through it: it
+/// concerns 16-bit operations only, never a legacy multiply or a finite-math guard.
+pub fn native_f16() -> bool {
+    if !host_native_16bit() {
+        return false;
+    }
+    if let Some(mode) = by_hash::current_tune().and_then(|tv| tv.native_f16) {
+        return match mode {
+            by_hash::tune_table::NativeF16Mode::Off => false,
+            by_hash::tune_table::NativeF16Mode::Basic6 | by_hash::tune_table::NativeF16Mode::ExpandedFma => {
+                native_f16_requested()
+            }
+        };
+    }
+    native_f16_requested()
+}
+
+/// Whether the expanded native `half` forms are asked for (`LARP_E3_NATIVE_F16_EXT`).
+pub fn native_f16_ext_on() -> bool {
+    if let Some(mode) = by_hash::current_tune().and_then(|tv| tv.native_f16) {
+        return match mode {
+            by_hash::tune_table::NativeF16Mode::ExpandedFma => e3_native_f16_ext_enabled(),
+            by_hash::tune_table::NativeF16Mode::Off | by_hash::tune_table::NativeF16Mode::Basic6 => false,
+        };
+    }
+    e3_native_f16_ext_enabled()
+}
+
+/// [`native_f16`] with its expanded forms ([`native_f16_ext_on`]).
+pub fn native_f16_expanded_fma() -> bool {
+    native_f16() && native_f16_ext_on()
+}
+
+// --- Bitcode passes (read by `bitcode/opt.rs`) ----------------------------------------------
+
+wave4_switch!(
+    /// `LARP_SHADER_SINK_LCA` (default on): sinking of values (and constant-row CBV loads) to
+    /// the least common ancestor of their uses.
+    sink_lca, with_sink_lca, SINK_LCA_OVR, "LARP_SHADER_SINK_LCA", true
+);
+
+/// [`sink_lca`] by its switch's name.
+pub fn shader_sink_lca() -> bool {
+    sink_lca()
+}
+
+wave4_switch!(
+    /// `LARP_E3_DEMAND_SINK` (default off): loads only the loop exits use sunk out of the loop.
+    e3_demand_sink_enabled, with_e3_demand_sink, E3_DEMAND_SINK_OVR, "LARP_E3_DEMAND_SINK", false
+);
+
+/// [`e3_demand_sink_enabled`] by its switch's name.
+pub fn e3_demand_sink() -> bool {
+    e3_demand_sink_enabled()
+}
+
+/// Whether loads only loop exits use are sunk there ([`e3_demand_sink_enabled`]).
+pub fn demand_sink_exit_loads_on() -> bool {
+    e3_demand_sink_enabled()
+}
+
+wave4_switch!(
+    /// `LARP_W32_PRESSURE_HOIST` (default on): wave32 register-pressure aware hoisting.
+    w32_pressure_hoist_enabled, with_w32_pressure_hoist, W32_PRESSURE_HOIST_OVR, "LARP_W32_PRESSURE_HOIST", true
+);
+
+/// [`w32_pressure_hoist_enabled`] by its switch's name.
+pub fn w32_pressure_hoist() -> bool {
+    w32_pressure_hoist_enabled()
+}
+
+wave4_switch!(
+    /// `LARP_W32_PRESSURE_V2` (default on): the second register-pressure model.
+    w32_pressure_v2_enabled, with_w32_pressure_v2, W32_PRESSURE_V2_OVR, "LARP_W32_PRESSURE_V2", true
+);
+
+/// [`w32_pressure_v2_enabled`] by its switch's name.
+pub fn w32_pressure_v2() -> bool {
+    w32_pressure_v2_enabled()
+}
+
+wave4_switch!(
+    /// `LARP_E3_FMAD_CONTRACT` (default on): `FMad` contraction proven by the exponent-interval
+    /// lattice. It never applies to a program whose legacy multiplies are kept sound.
+    e3_fmad_contract_enabled, with_e3_fmad_contract, E3_FMAD_CONTRACT_OVR, "LARP_E3_FMAD_CONTRACT", true
+);
+
+/// [`e3_fmad_contract_enabled`] by its switch's name.
+pub fn e3_fmad_contract() -> bool {
+    e3_fmad_contract_enabled()
+}
+
+wave4_switch!(
+    /// `LARP_E3_MESH_FOLD_DYN` (default on): the mesh fold with dynamic trip counts.
+    e3_mesh_fold_dyn_enabled, with_e3_mesh_fold_dyn, E3_MESH_FOLD_DYN_OVR, "LARP_E3_MESH_FOLD_DYN", true
+);
+
+/// [`e3_mesh_fold_dyn_enabled`] by its switch's name.
+pub fn e3_mesh_fold_dyn() -> bool {
+    e3_mesh_fold_dyn_enabled()
+}
+
+/// Whether the mesh fold takes dynamic trip counts ([`e3_mesh_fold_dyn_enabled`]).
+pub fn mesh_fold_dyn() -> bool {
+    e3_mesh_fold_dyn_enabled()
+}
+
+wave4_switch!(
+    /// `LARP_BITCODE_PASSES` (default on): the Wave 4 bitcode pass pipeline as a whole.
+    bitcode_passes_requested, with_bitcode_passes, BITCODE_PASSES_OVR, "LARP_BITCODE_PASSES", true
+);
+
+/// Whether the Wave 4 bitcode passes run (`LARP_BITCODE_PASSES`).
+pub fn bitcode_passes_enabled() -> bool {
+    bitcode_passes_requested()
+}
+
+/// `LARP_LICM_CBUF`: the level of loop-invariant motion of constant-buffer loads (0 off,
+/// default 1; a number).
+pub fn licm_cbuf_level() -> u32 {
+    static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| licm_cbuf_from(std::env::var("LARP_LICM_CBUF").ok().as_deref()))
+}
+
+/// [`licm_cbuf_level`] of a raw value: a number, `0`/`off` for none, else 1.
+fn licm_cbuf_from(raw: Option<&str>) -> u32 {
+    match raw.map(str::trim) {
+        None => 1,
+        Some(v) => v.parse().ok().unwrap_or_else(|| u32::from(wave4_switch_or(Some(v), true))),
+    }
+}
+
+/// Whether constant-buffer loads move out of loops ([`licm_cbuf_level`] above 0).
+pub fn licm_cbuf() -> bool {
+    licm_cbuf_level() > 0
+}
+
+/// An NVIDIA wave32 experiment (opt-in `1`/`on`/`true`), only where it applies: native NVIDIA
+/// wave32 translations. The host checks stay outside the read-once value, since a process can
+/// translate for both widths.
+fn w4_requested(cell: &'static std::sync::OnceLock<bool>, key: &str) -> bool {
+    host_nvidia()
+        && host_uses_wave32()
+        && *cell.get_or_init(|| wave4_switch_value(std::env::var(key).ok().as_deref()) == Some(true))
+}
+
+/// `LARP_MESH_GUARD_MERGE` (opt-in, NVIDIA wave32 only): merges the mesh output guards.
+pub fn mesh_guard_merge() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    w4_requested(&ON, "LARP_MESH_GUARD_MERGE")
+}
+
+static HOST_BLACKWELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether the host is an NVIDIA Blackwell; an unknown adapter must not opt into
+/// architecture-specific scheduling.
+pub fn set_host_blackwell(available: bool) {
+    HOST_BLACKWELL.store(available, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host is an NVIDIA Blackwell ([`set_host_blackwell`]).
+pub fn host_blackwell() -> bool {
+    HOST_BLACKWELL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `LARP_W4_CLIFF` (opt-in): the Blackwell scheduling cliff avoidance, only on a Blackwell
+/// running native NVIDIA wave32, and not with the wave32 CBV rematerialisation
+/// (`LARP_W32_CBV_REMAT`, on unless off here) or the demand sink explicitly off.
+pub fn w4_cliff() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    w4_requested(&ON, "LARP_W4_CLIFF")
+        && host_blackwell()
+        && !lower::env_switch_on("LARP_W32_CBV_REMAT")
+        && wave4_switch_value(std::env::var("LARP_E3_DEMAND_SINK").ok().as_deref()) != Some(false)
+}
+
+// --- Wave 5: the NVIDIA wave32 W4 experiments and the E3 load/view-id levers ----------------
+//
+// larp-more-better v0.6.3 (GPL-3.0-or-later) `w4_switch!` and its E3 switches. The W4 ones only
+// apply to native NVIDIA wave32 translations (Ada as well as Blackwell): opt-in `1`/`on`/
+// `true`, and a tune table entry's `byte_loop`/`early_counts` decides for its programs
+// (`by_hash::tune_table`, "absent fields inherit the W4 switches"), on such a host only.
+
+/// A W4 experiment as the tune table's field `pick` says for the current program, else as its
+/// switch `key` does ([`w4_requested`]); never off NVIDIA wave32.
+fn w4_tuned(
+    cell: &'static std::sync::OnceLock<bool>,
+    key: &str,
+    pick: fn(&by_hash::tune_table::ShaderTuneVec) -> Option<bool>,
+) -> bool {
+    w4_tuned_for(host_nvidia() && host_uses_wave32(), || by_hash::current_tune().and_then(|tv| pick(&tv)), || {
+        w4_requested(cell, key)
+    })
+}
+
+/// [`w4_tuned`] on a host that is (`nvidia_wave32`) or is not native NVIDIA wave32, with the
+/// tune table's field (`tune`) and the switch (`asked`).
+fn w4_tuned_for(nvidia_wave32: bool, tune: impl FnOnce() -> Option<bool>, asked: impl FnOnce() -> bool) -> bool {
+    nvidia_wave32 && tune().unwrap_or_else(asked)
+}
+
+/// `LARP_W4_BYTE_LOOP` (opt-in, NVIDIA wave32 only; the tune table's `byte_loop` for its
+/// programs): the byte loop's bounded latch in the bitcode loop passes. Its pass reads it once
+/// it is wired into this translator's pipeline (`bitcode/opt/bounded_loops.rs`).
+#[allow(dead_code)] // the bitcode pass is outside the emit/ files this switch is set in
+pub(crate) fn w4_byte_loop() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    w4_tuned(&ON, "LARP_W4_BYTE_LOOP", |tv| tv.byte_loop)
+}
+
+/// `LARP_W4_EARLY_COUNTS` (opt-in, NVIDIA wave32 only; the tune table's `early_counts` for its
+/// programs): mesh output counts set before the vertex and primitive loops.
+#[allow(dead_code)] // the bitcode pass is outside the emit/ files this switch is set in
+pub(crate) fn w4_early_counts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    w4_tuned(&ON, "LARP_W4_EARLY_COUNTS", |tv| tv.early_counts)
+}
+
+/// `LARP_W4_TABLE_SPAN` (opt-in, NVIDIA wave32 only): consecutive dwords of a descriptor
+/// table's slot lists read as one vector load (`bitcode::load_vec`'s `join_table_words`), in
+/// `Shader::finish` before the clean-up, unless the tune table's `load_vec_span` is 0.
+pub(crate) fn w4_table_span() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    w4_requested(&ON, "LARP_W4_TABLE_SPAN")
+}
+
+wave4_switch!(
+    /// `LARP_E3_LOAD_VEC_WIDE` (default off; opt-in): wide raw-load vectorisation (shifted and
+    /// clamped offsets, splits up to 4095 bytes).
+    e3_load_vec_wide_enabled, with_e3_load_vec_wide, E3_LOAD_VEC_WIDE_OVR, "LARP_E3_LOAD_VEC_WIDE", false
+);
+
+/// [`e3_load_vec_wide_enabled`] for this crate's passes. `bitcode::load_vec` holds v0.6.3's
+/// wide rules already, under its own register budget; this is the switch's reading for the
+/// pass that grows past them.
+#[allow(dead_code)] // no pass in the emit/ files this switch is set in reads it yet
+pub(crate) fn e3_load_vec_wide() -> bool {
+    e3_load_vec_wide_enabled()
+}
+
+wave4_switch!(
+    /// `LARP_E3_UNIFORM_VIEWID` (default off; opt-in): the uniform-register (`UR`) expansion of
+    /// host table loads and an exact `dx.viewIdState`.
+    e3_uniform_viewid_enabled, with_e3_uniform_viewid, E3_UNIFORM_VIEWID_OVR, "LARP_E3_UNIFORM_VIEWID", false
+);
+
+/// [`e3_uniform_viewid_enabled`] for this crate's passes. The exact view-id dependence table
+/// needs the bitcode dependence pass (`Module::exact_view_id_state` in v0.6.3), which this
+/// translator has not got: `Shader::finish` keeps declaring every output dependent on every
+/// input, which is always right.
+#[allow(dead_code)] // the dependence pass is not ported (`bitcode/`)
+pub(crate) fn e3_uniform_viewid() -> bool {
+    e3_uniform_viewid_enabled()
+}
+
+// --- NVIDIA uniform datapath (ULDC) -----------------------------------------------------------
+
+wave4_switch!(
+    /// `LARP_PROMO_CBV_ULDC` (default on): a table constant buffer the program reads at fixed
+    /// places of its table becomes a root CBV (`PROMOTED_CBV_BASE` up in [`ROOT_CBV_SPACE`]),
+    /// whose uniform loads NVIDIA serves from its uniform datapath (`ULDC` into `UR` registers,
+    /// the L0 constant cache) instead of L1TEX. Under the root-signature budget
+    /// ([`stage_root_cap`], [`root_budget_guard`]); off: no table CBV is promoted.
+    promo_cbv_uldc_enabled, with_promo_cbv_uldc, PROMO_CBV_ULDC_OVR, "LARP_PROMO_CBV_ULDC", true
+);
+
+wave4_switch!(
+    /// `LARP_GFX_ULDC_S3` (default on): the graphics stages (pixel, vertex, mesh) take part in
+    /// the ULDC promotions ([`promo_cbv_uldc_enabled`]); off, only compute programs do.
+    e3_gfx_uldc_s3_enabled, with_e3_gfx_uldc_s3, GFX_ULDC_S3_OVR, "LARP_GFX_ULDC_S3", true
+);
+
+wave4_switch!(
+    /// `LARP_FLAT_TABLE_ULDC` (default on): descriptor tables read as flat constant memory
+    /// through ULDC. This translator's host binds no flat-table root CBV (`larp-gpu` declares
+    /// none), so it only narrows: off, it leaves the ULDC promotions to compute programs
+    /// exactly as [`e3_gfx_uldc_s3_enabled`] off does.
+    flat_table_uldc_enabled, with_flat_table_uldc, FLAT_TABLE_ULDC_OVR, "LARP_FLAT_TABLE_ULDC", true
+);
+
+wave4_switch!(
+    /// `LARP_GFX_STATIC_SAMPLER_ROOT` (default on): larp-more-better's dense title-sampler
+    /// register ABI for graphics programs. Here every sampler whose words a program fixes is a
+    /// static sampler of the root signature already (no root DWORD, [`HostShader::static_samplers`]),
+    /// and a title sampler read from its table needs a register ABI `larp-gpu` does not declare;
+    /// so this reports the setting for the host and changes no translation.
+    gfx_static_sampler_root_enabled, with_gfx_static_sampler_root, GFX_STATIC_SAMPLER_ROOT_OVR,
+    "LARP_GFX_STATIC_SAMPLER_ROOT", true
+);
+
+wave4_switch!(
+    /// `LARP_NV_UNIFORM_SIZE_VIEW` (default off; opt-in): on NVIDIA, a buffer's size query
+    /// shares the uniform handle of its loads (one descriptor fetch, kept uniform for ULDC)
+    /// instead of taking a dedicated non-uniform handle (which only AMD's compiler needs).
+    nv_uniform_size_view_enabled, with_nv_uniform_size_view, NV_UNIFORM_SIZE_VIEW_OVR,
+    "LARP_NV_UNIFORM_SIZE_VIEW", false
+);
+
+// Adapted from larp-more-better v0.7.0 (862f596), GPL-3.0-or-later.
+wave4_switch!(
+    /// `LARP_F1_FAST_SCAN` (default on; `0`/`off` restores the 0.6.3 LDS-scratch scan): in the
+    /// ray-tile sorts and their siblings (`lower::FAST_SCAN_BARRIER_HASHES` only, every other
+    /// program translates as before), a wave reduction behind a loop each lane leaves on its
+    /// own stays the host's wave operation, behind a group barrier in its own block that
+    /// brings every lane of the wave together again (`Lower::scan_meets`), instead of going
+    /// through one LDS dword per thread between two barriers (`Lower::lds_reduction`). Past a
+    /// loop a lane may abort early, it goes through LDS still
+    /// (`Lower::scan_through_lds_past_aborting_loops`). Fixes the black/grey squares under
+    /// native DLSS and around the sun and horizon.
+    f1_fast_scan_enabled, with_f1_fast_scan, F1_FAST_SCAN_OVR, "LARP_F1_FAST_SCAN", true
+);
+
+/// Whether a stage takes part in the ULDC promotions ([`promo_cbv_uldc_enabled`],
+/// [`e3_gfx_uldc_s3_enabled`], [`flat_table_uldc_enabled`]).
+pub fn uldc_stage_allowed(stage: HwStage) -> bool {
+    match stage {
+        HwStage::Cs => true,
+        HwStage::Ps | HwStage::Vs | HwStage::Ms => e3_gfx_uldc_s3_enabled() && flat_table_uldc_enabled(),
+        _ => false,
+    }
+}
+
+/// Whether `stage` promotes table constant buffers to root CBVs for ULDC.
+pub fn uldc_promo_for(stage: HwStage) -> bool {
+    promo_cbv_uldc_enabled() && uldc_stage_allowed(stage)
+}
+
+/// Whether every stage of a pipeline with these stages fits the D3D12 root signature: each
+/// stage within its [`stage_root_cap`] (whose caps sum to [`ROOT_SIGNATURE_DWORDS`] over a
+/// vertex or mesh stage with a pixel stage) and the whole within 64 DWORDs (`over64 = 0`).
+pub fn root_budget_fits(stages: &[&HostShader]) -> bool {
+    let each = stages.iter().all(|s| !s.has_promotions() || s.root_dwords() <= stage_root_cap(s.stage));
+    let total: u32 = stages.iter().map(|s| s.root_dwords()).sum();
+    each && total <= ROOT_SIGNATURE_DWORDS
+}
+
+// --- Constant folded twins (`LARP_UBER_CONSTS_SPEC`) -----------------------------------------
+
+pub use const_fold::{ConstAssumption, ConstAssumptions, ConstKind, translate_with_const_assumptions};
+
+/// [`translate`] with the root constants and statically addressed table-CBV dwords of
+/// `assumptions` taken as constants (`const_fold`): the specialised twin `larp-gpu`'s guarded
+/// uber specialisation runs where its guard holds, and the number of reads the assumptions
+/// replaced. The caller must guard every assumption when it runs the twin; a twin with no
+/// replaced read is no twin ([`ConstAssumptions::specialize`] refuses it).
+pub fn translate_with_consts(
+    container: &[u8],
+    assumptions: &ConstAssumptions,
+) -> (Result<HostShader, ShaderError>, u32) {
+    translate_with_const_assumptions(container, assumptions)
+}
+
+/// Whether a constant folded translation is in progress on this thread.
+pub fn const_folding() -> bool {
+    const_fold::active()
+}
+
+// --- Store provenance (`LARP_STORE_PROVENANCE`) ---------------------------------------------
+
+pub use store_provenance::{StoreKind, StoreProvenance};
+
+/// What a translated program can write, as one domain ([`HostShader::store_domain`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StoreDomain {
+    /// No UAV write and no atomic.
+    None,
+    /// Buffers only.
+    Buffers,
+    /// Images (textures) only.
+    Images,
+    /// Both, or a write the scan cannot place (raw memory, the fault ring).
+    Mixed,
+}
+
+impl StoreProvenance {
+    /// The domain of the writes this provenance allows ([`StoreDomain`]).
+    pub fn domain(&self) -> StoreDomain {
+        type S = StoreProvenance;
+        const BUF: u16 = S::STORES_ROOT_UAV
+            | S::STORES_FIXED_TABLE_BUF
+            | S::STORES_ROOT_INDEXED_BUF
+            | S::STORES_DYNAMIC_HEAP_BUF;
+        const IMG: u16 = S::STORES_FIXED_TABLE_IMG | S::STORES_ROOT_INDEXED_IMG | S::STORES_DYNAMIC_HEAP_IMG;
+        let f = self.store_flags;
+        if f == 0 {
+            return StoreDomain::None;
+        }
+        if f & (S::STORES_RAW_MEMORY_ADDR | S::STORES_FAULT_RING) != 0 {
+            return StoreDomain::Mixed;
+        }
+        match (f & BUF != 0, f & IMG != 0) {
+            (true, false) => StoreDomain::Buffers,
+            (false, true) => StoreDomain::Images,
+            // (atomics alone: no domain the scan could place)
+            _ => StoreDomain::Mixed,
+        }
+    }
+}
+
+/// The store provenance of the DXIL container `dxil` ([`StoreProvenance::scan_dxil`]), kept by
+/// the container's bytes so that every pipeline sharing a translation scans it once. An empty
+/// container (its bytes moved out) is [`StoreProvenance::unknown`].
+pub fn store_provenance_of(dxil: &[u8]) -> StoreProvenance {
+    use std::sync::{Mutex, OnceLock};
+    type Kept = Mutex<std::collections::HashMap<[u8; 32], StoreProvenance>>;
+    static KEPT: OnceLock<Kept> = OnceLock::new();
+    if dxil.is_empty() {
+        return StoreProvenance::unknown();
+    }
+    let key = *blake3::hash(dxil).as_bytes();
+    let kept = KEPT.get_or_init(Default::default);
+    if let Some(p) = kept.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return p.clone();
+    }
+    let p = StoreProvenance::scan_dxil(dxil);
+    let mut map = kept.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 1 << 16 {
+        map.clear();
+    }
+    map.insert(key, p.clone());
+    p
+}
+
+impl HostShader {
+    /// What this translation can write ([`store_provenance_of`] its container): whether it only
+    /// writes buffers, only images, both, or nothing, and how each store is bound. Cached by the
+    /// container's bytes; no field of [`HostShader`] changes for it.
+    pub fn store_provenance(&self) -> StoreProvenance {
+        store_provenance_of(&self.dxil)
+    }
+
+    /// The domain of [`Self::store_provenance`].
+    pub fn store_domain(&self) -> StoreDomain {
+        self.store_provenance().domain()
+    }
+}
+
+#[cfg(test)]
+mod wave4_tests {
+    use super::*;
+
+    #[test]
+    fn switch_values_read_as_the_switches_say() {
+        for off in ["0", "off", " OFF ", "false", "No"] {
+            assert_eq!(wave4_switch_value(Some(off)), Some(false), "{off:?}");
+            assert!(!wave4_switch_or(Some(off), true));
+        }
+        for on in ["1", "on", "TRUE", " yes "] {
+            assert_eq!(wave4_switch_value(Some(on)), Some(true), "{on:?}");
+            assert!(wave4_switch_or(Some(on), false));
+        }
+        for other in [None, Some(""), Some("maybe")] {
+            assert_eq!(wave4_switch_value(other), None);
+            assert!(wave4_switch_or(other, true));
+            assert!(!wave4_switch_or(other, false));
+        }
+    }
+
+    #[test]
+    fn native_f16_needs_the_hosts_16bit_ops() {
+        // (a fresh thread for the thread overrides; the host's capability is process wide)
+        std::thread::spawn(|| {
+            with_native_f16(true, || {
+                let host = host_native_16bit();
+                assert_eq!(native_f16(), host);
+                with_e3_native_f16_ext(false, || assert!(!native_f16_expanded_fma()));
+                with_e3_native_f16_ext(true, || assert_eq!(native_f16_expanded_fma(), host));
+            });
+            with_native_f16(false, || {
+                assert!(!native_f16());
+                assert!(!native_f16_expanded_fma());
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn overrides_restore_and_stay_on_their_thread() {
+        std::thread::spawn(|| {
+            let before = [f16_ssa_enabled(), sink_lca(), promo_cbv_uldc_enabled(), nv_uniform_size_view_enabled()];
+            with_f16_ssa(!before[0], || {
+                assert_eq!(f16_ssa_enabled(), !before[0]);
+                with_sink_lca(!before[1], || assert_eq!(shader_sink_lca(), !before[1]));
+                with_promo_cbv_uldc(false, || assert!(!uldc_promo_for(HwStage::Cs)));
+                with_nv_uniform_size_view(true, || assert!(nv_uniform_size_view_enabled()));
+            });
+            let after = [f16_ssa_enabled(), sink_lca(), promo_cbv_uldc_enabled(), nv_uniform_size_view_enabled()];
+            assert_eq!(before, after);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn graphics_uldc_follows_its_switches_and_compute_always_may() {
+        std::thread::spawn(|| {
+            with_promo_cbv_uldc(true, || {
+                with_e3_gfx_uldc_s3(true, || {
+                    with_flat_table_uldc(true, || {
+                        for stage in [HwStage::Cs, HwStage::Ps, HwStage::Vs, HwStage::Ms] {
+                            assert!(uldc_promo_for(stage), "{stage:?}");
+                        }
+                    });
+                    with_flat_table_uldc(false, || {
+                        assert!(uldc_promo_for(HwStage::Cs));
+                        assert!(!uldc_promo_for(HwStage::Ps));
+                    });
+                });
+                with_e3_gfx_uldc_s3(false, || {
+                    assert!(uldc_promo_for(HwStage::Cs));
+                    for stage in [HwStage::Ps, HwStage::Vs, HwStage::Ms] {
+                        assert!(!uldc_promo_for(stage), "{stage:?}");
+                    }
+                });
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn w4_experiments_apply_on_nvidia_wave32_alone_and_the_tune_table_decides_for_its_programs() {
+        let never = || -> bool { panic!("the switch is not asked off NVIDIA wave32 or with a tune entry") };
+        for (tune, asked) in [(None, false), (None, true), (Some(false), true), (Some(true), false)] {
+            assert!(!w4_tuned_for(false, || tune, || asked), "{tune:?} {asked}");
+        }
+        assert!(w4_tuned_for(true, || None, || true));
+        assert!(!w4_tuned_for(true, || None, || false));
+        assert!(w4_tuned_for(true, || Some(true), never));
+        assert!(!w4_tuned_for(true, || Some(false), never));
+        if !(host_nvidia() && host_uses_wave32()) {
+            assert!(!w4_byte_loop() && !w4_early_counts() && !w4_table_span());
+        }
+    }
+
+    #[test]
+    fn e3_load_vec_wide_and_uniform_viewid_are_opt_in_and_override_per_thread() {
+        std::thread::spawn(|| {
+            let before = [e3_load_vec_wide(), e3_uniform_viewid()];
+            with_e3_load_vec_wide(true, || {
+                assert!(e3_load_vec_wide());
+                with_e3_uniform_viewid(true, || assert!(e3_uniform_viewid()));
+                with_e3_uniform_viewid(false, || assert!(!e3_uniform_viewid()));
+            });
+            with_e3_load_vec_wide(false, || assert!(!e3_load_vec_wide()));
+            assert_eq!(before, [e3_load_vec_wide(), e3_uniform_viewid()]);
+            if std::env::var_os("LARP_E3_LOAD_VEC_WIDE").is_none() {
+                assert!(!before[0], "default off");
+            }
+            if std::env::var_os("LARP_E3_UNIFORM_VIEWID").is_none() {
+                assert!(!before[1], "default off");
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn rr_rt_blend_is_exported_for_the_host() {
+        assert_eq!(parse_rr_rt_blend(Some("raw")), Some(0.0));
+        assert_eq!(rr_rt_blend_for(Some(0.5), false), None);
+        assert!(rr_rt_blend_excluded_hashes_for(None).is_empty());
+        assert_eq!(RT_OPAQUE_TEMPORAL_RESOLVE, 0x7188_3e40_620a_567a);
+        // unlatched here: no translation takes the blend
+        assert!(!rr_shader_gate() || rr_rt_blend_excluded_hashes().len() <= 1);
+        let _ = (RT_OPAQUE_SPATIAL_FILTER, RT_OPAQUE_SPATIAL_FILTER_STD, latch_rr_shader_gate as fn(bool) -> bool);
+    }
+
+    #[test]
+    fn licm_levels() {
+        assert_eq!(licm_cbuf_from(None), 1);
+        assert_eq!(licm_cbuf_from(Some("0")), 0);
+        assert_eq!(licm_cbuf_from(Some("off")), 0);
+        assert_eq!(licm_cbuf_from(Some("2")), 2);
+        assert_eq!(licm_cbuf_from(Some("on")), 1);
+    }
+
+    #[test]
+    fn the_stage_caps_keep_every_pipeline_within_64_dwords() {
+        assert_eq!(stage_root_cap(HwStage::Ps) + stage_root_cap(HwStage::Vs), ROOT_SIGNATURE_DWORDS);
+        assert_eq!(stage_root_cap(HwStage::Ps) + stage_root_cap(HwStage::Ms), ROOT_SIGNATURE_DWORDS);
+        assert!(stage_root_cap(HwStage::Cs) <= ROOT_SIGNATURE_DWORDS);
+    }
+
+    #[test]
+    fn store_domains() {
+        type S = StoreProvenance;
+        let with = |flags: u16| S { store_flags: flags, ..S::no_stores() };
+        assert_eq!(S::no_stores().domain(), StoreDomain::None);
+        assert_eq!(with(S::STORES_DYNAMIC_HEAP_BUF | S::STORES_ROOT_UAV).domain(), StoreDomain::Buffers);
+        assert_eq!(with(S::STORES_FIXED_TABLE_IMG).domain(), StoreDomain::Images);
+        assert_eq!(with(S::STORES_FIXED_TABLE_IMG | S::STORES_FIXED_TABLE_BUF).domain(), StoreDomain::Mixed);
+        assert_eq!(with(S::STORES_DYNAMIC_HEAP_BUF | S::STORES_RAW_MEMORY_ADDR).domain(), StoreDomain::Mixed);
+        assert_eq!(S::unknown().domain(), StoreDomain::Mixed);
+        assert_eq!(with(S::HAS_ATOMICS).domain(), StoreDomain::Mixed);
+        // (an empty container: unknown, and nothing kept)
+        assert_eq!(store_provenance_of(&[]), S::unknown());
+        // (bytes that are no container: unknown, kept for the next look)
+        assert_eq!(store_provenance_of(b"not a container"), S::unknown());
+        assert_eq!(store_provenance_of(b"not a container"), S::unknown());
+    }
+}
+
 #[cfg(test)]
 mod kills_go_on_tests {
     use super::{KillsGoOn, kills_go_on_default_for, kills_go_on_key_of, kills_go_on_takes, rdna2_device, read_kills_go_on};
 
     const A: u64 = 0xc10e_7d95_d826_6d2a;
     const B: u64 = 0x43fc_2af1_f709_20f1;
-
-    #[test]
-    fn by_host_exclusions_match_the_key_and_leave_explicit_choices_alone() {
-        const GLASS: u64 = 0xc5d4_ff74_b695_d1f2;
-        super::with_facts(super::TranslatorFacts {
-            kill_exclusions: &[GLASS, 7, GLASS],
-            ..Default::default()
-        }, || {
-            for value in [None, Some("bad")] {
-                let (asked, unread) = read_kills_go_on(value);
-                assert_eq!(unread.is_empty(), value.is_none());
-                assert!(!kills_go_on_takes(&asked, true, true, GLASS));
-                assert!(kills_go_on_takes(&asked, true, true, A));
-                assert_eq!(asked.key(true).as_deref(), Some("all-but:0000000000000007,c5d4ff74b695d1f2"));
-                assert_eq!(kills_go_on_key_of(false, &asked, true, true), None);
-                assert_eq!(kills_go_on_key_of(true, &asked, true, false), None);
-            }
-            for value in ["all", "c5d4ff74b695d1f2", "rdna-exclusions"] {
-                let asked = read_kills_go_on(Some(value)).0;
-                assert!(kills_go_on_takes(&asked, true, true, GLASS));
-                assert_eq!(asked.key(true).as_deref(), Some(value));
-            }
-            assert!(!KillsGoOn::None.takes(true, GLASS));
-        });
-    }
 
     #[test]
     fn rdna_exclusions_only_change_the_five_programs_on_an_enabled_amd_host() {
@@ -2346,25 +3276,6 @@ mod kills_go_on_tests {
             assert_eq!(key(value).is_some(), takes, "{value:?}");
         }
         assert!(!kills_go_on_takes(&read(Some("c10e7d95d8266d2a")), true, default, B));
-    }
-
-    #[test]
-    fn helper_at_entry_reads_unset_as_the_rdna_programs() {
-        let listed = super::RDNA_DISCARD_PROGRAMS[2];
-        for rdna3 in [false, true] {
-            for wine in [false, true] {
-                let facts = super::TranslatorFacts { rdna3, wine, ..Default::default() };
-                super::with_facts(facts, || {
-                    for hash in super::RDNA_DISCARD_PROGRAMS {
-                        assert_eq!(super::helper_at_entry_reads(None, hash), rdna3 && !wine);
-                    }
-                    assert!(!super::helper_at_entry_reads(None, 0x1234));
-                    assert!(!super::helper_at_entry_reads(Some("0"), listed));
-                });
-            }
-        }
-        assert!(super::helper_at_entry_reads(Some("all"), 0x1234));
-        assert!(super::helper_at_entry_reads(Some("0x0000000000001234, 59b1ba494f18c894"), 0x1234));
     }
 
     /// `LARP_KILLS_GO_ON` is for an AMD card: on another host it takes no program, unset and

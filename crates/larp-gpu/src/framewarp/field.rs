@@ -233,7 +233,7 @@ impl Field {
                 )
                 .map_err(|e| format!("field texture {size:?}: {e}"))?;
             let texture = texture.ok_or("missing field texture")?;
-            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &props, &texture);
+            // DLSS-G charges the published field once to Pool::FrameGen via tag_new.
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -242,6 +242,7 @@ impl Field {
                     NodeMask: 0,
                 })
                 .map_err(|e| format!("field descriptor heap: {e}"))?;
+            crate::hostmem::descriptor_heap(device, &heap);
             let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: FORMAT,
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,

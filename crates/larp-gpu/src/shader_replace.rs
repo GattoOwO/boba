@@ -1,6 +1,16 @@
 //! Our own compiled shaders in place of the translator's output, chosen by
 //! the title program's hash (the binding contract: `shaders/replace/README.md`).
 //!
+//! `LARP_SHADER_REPLACE=0` (or `off`) turns every replacement off ([`open`]
+//! then reads no folder) unless a folder of that name exists.
+//!
+//! `LARP_SHADER_REPLACE_SKIP=<hex>,<hex>,...` skips individual replacement
+//! shader hashes at runtime (leaving their translation in place).
+//! `LARP_STEADY_SHADOW_EDGES=0` skips those that steady the edge of the sun's shadow.
+//!
+//! Ordered, consecutive `.tsrvs` registers starting at t0 can share one root
+//! table when opted in via `LARP_REPLACE_TSRV_BUNDLE=1` (default off).
+//!
 //! The folder ([`folder`]) is `LARP_SHADER_REPLACE=<folder>` when that is
 //! set, else the first that exists of `shader-replace` in the executable's
 //! folder (a distribution's layout) and `..\..\shader-replace` from it (the
@@ -51,6 +61,8 @@ use larp_shader::emit::{
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
+use crate::raw_shadows::Group;
+
 /// The stages a replacement can be for, as the layer names them.
 const STAGES: [(&str, ShaderKind); 4] = [
     ("vertex", ShaderKind::Vertex),
@@ -93,10 +105,11 @@ impl Binding {
 
     /// The low seven bits of a sidecar shape use DXIL ResourceKind values.
     /// PSV0 does not encode the unsigned-view flag. Older records without a
-    /// dimension can only establish the raw/typed distinction.
+    /// dimension can only establish the raw/typed distinction: a raw SRV (PSV
+    /// type 4) or raw UAV (7, `RWByteAddressBuffer`) is shape 11 and only it.
     fn matches_shape(&self, shape: u8) -> bool {
         let dimension = shape & 0x7f;
-        (self.kind == 4) == (dimension == 11)
+        matches!(self.kind, 4 | 7) == (dimension == 11)
             && self.resource_kind.is_none_or(|k| k == u32::from(dimension))
     }
 }
@@ -182,11 +195,35 @@ macro_rules! promotion_contract {
 }
 
 const PROMOTIONS: &[(&str, [&str; 4])] = &[
+    promotion_contract!("117143a278e9a631.compute"),
     promotion_contract!("2dc364df5d3278b8.compute"),
     promotion_contract!("34fb51b8a0312e82.compute"),
+    promotion_contract!("488b12f581b37bfc.compute"),
+    promotion_contract!("731a39171b568298.compute"),
+    promotion_contract!("8cb27ccf2d50c606.compute"),
+    promotion_contract!("922e1d0ee1e19a85.compute"),
     promotion_contract!("940c2635dc1312f4.compute"),
+    promotion_contract!("982f3cccd5c04294.compute"),
+    promotion_contract!("ab5455fc6abb804f.compute"),
+    promotion_contract!("be6ce5d849d51127.compute"),
+    promotion_contract!("d9978c76c746d809.compute"),
     promotion_contract!("f0c91b4d2578f5bf.compute"),
 ];
+
+/// The two halves of the fog and cloud reconstruction, which run on tiles side by side and write
+/// the same textures (`ReconstructRaymarchClassifiedFull` and `..NoAlpha`). Up to v0.7.1 the first
+/// one's `.tuavs` had six of its nine outputs exchanged: stair-stepped blocks in the sky (#91). A
+/// `shader-replace` folder left from then beside a newer executable brought them back unnoticed,
+/// as the register shapes are right. `LARP_FOG_TARGETS=0` takes such a folder as it is.
+const FOG_PAIR: [&str; 2] = ["982f3cccd5c04294.compute", "d9978c76c746d809.compute"];
+
+fn fog_contract_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_FOG_TARGETS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
 
 /// A usable file of the folder.
 struct File {
@@ -212,10 +249,13 @@ struct File {
     tsrvs: Vec<(u8, u8, u32, u8)>,
     /// Optional `shift <dword>` declared by `.tsrvs` when `.srvs` is absent.
     tsrv_shift_dword: Option<u32>,
-    /// 1-DWORD descriptor-table texture UAVs declared by
+    /// 1-DWORD descriptor-table texture, typed-buffer and raw-buffer UAVs declared by
     /// `<hash>.<stage>.tuavs`: `(u_reg, table_slot, entry, encoded_shape)` in
     /// `PROMOTED_TABLE_SRV_SPACE` (`HostShader::promoted_table_uavs`).
     tuavs: Vec<(u8, u8, u32, u8)>,
+    /// Optional `shift <dword>` declared by `.tuavs` (for its raw UAVs) when neither `.srvs`
+    /// nor `.tsrvs` declares one.
+    tuav_shift_dword: Option<u32>,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
 }
@@ -246,10 +286,11 @@ impl File {
                         self.tsrvs.iter().any(|&(t, _, _, shape)| t == r && b.matches_shape(shape))
                     })
                 }
-                (PROMOTED_TABLE_SRV_SPACE, 6) => !covered(b.lower, b.upper, |r| {
+                // Typed (6) and raw (7) table UAVs.
+                (PROMOTED_TABLE_SRV_SPACE, 6 | 7) => !covered(b.lower, b.upper, |r| {
                     self.tuavs.iter().any(|&(u, _, _, shape)| u == r && b.matches_shape(shape))
                 }),
-                (PROMOTED_TABLE_SRV_SPACE, 5 | 7..=9) => true,
+                (PROMOTED_TABLE_SRV_SPACE, 5 | 8 | 9) => true,
                 _ => false,
             }
         })
@@ -264,6 +305,29 @@ impl File {
             && root != table
         {
             return Err(format!(".srvs and .tsrvs disagree on shift dword ({root} vs {table})"));
+        }
+        if let (Some(other), Some(uavs)) = (self.srv_shift_dword.or(self.tsrv_shift_dword), self.tuav_shift_dword)
+            && other != uavs
+        {
+            return Err(format!(".srvs/.tsrvs and .tuavs disagree on shift dword ({other} vs {uavs})"));
+        }
+        // A raw table UAV's bias is field `15 - base - u_reg` of the same dword
+        // (`HostShader::raw_uav_shift_base`, as `pipeline::host` and `draw` bind it), below
+        // every raw table SRV's field `15 - t_reg`.
+        let base = self.raw_uav_shift_base();
+        for &(u, _, _, shape) in &self.tuavs {
+            if shape & 0x7f != 11 {
+                continue;
+            }
+            if self.shift_dword().is_none() {
+                return Err("raw table UAV without a shift dword".to_owned());
+            }
+            let Some(field) = 15u8.checked_sub(base).and_then(|f| f.checked_sub(u)) else {
+                return Err(format!("raw u{u} space2 has no shift field (u_reg + {base} raw table SRV fields > 15)"));
+            };
+            if self.srvs.iter().any(|s| s.0.checked_sub(PROMOTED_SRV_BASE) == Some(field)) {
+                return Err(format!("t{} space1 and raw u{u} space2 use the same shift bits", PROMOTED_SRV_BASE + field));
+            }
         }
         for &(t, _, _, shape) in &self.tsrvs {
             if shape != 11 {
@@ -280,15 +344,57 @@ impl File {
         Ok(())
     }
 
+    /// The user-data dword of the raw views' biases (`USER_PROMOTED_SRV_SHIFTS`), from
+    /// whichever sidecar declares it.
+    fn shift_dword(&self) -> Option<u32> {
+        self.srv_shift_dword.or(self.tsrv_shift_dword).or(self.tuav_shift_dword)
+    }
+
+    /// The raw table SRV fields ahead of the raw table UAVs' (`HostShader::raw_uav_shift_base`):
+    /// one past the highest raw table SRV register, 0 without one. A raw UAV `u<n>`'s bias is
+    /// field `15 - base - n`.
+    fn raw_uav_shift_base(&self) -> u8 {
+        self.tsrvs.iter().filter(|t| t.3 == 11).map(|t| t.0 + 1).max().unwrap_or(0)
+    }
+
+    fn has_raw_tuavs(&self) -> bool {
+        self.tuavs.iter().any(|u| u.3 & 0x7f == 11)
+    }
+
+    /// HostShader counts bundled entries from the end and derives the range
+    /// from its endpoints. Only take a whole, ordered t0..tN sidecar. Keep
+    /// the registers intact for PSV0 checks and register-indexed raw biases.
+    fn tsrv_bundle(&self, enabled: bool) -> u8 {
+        if enabled && self.tsrvs.len() >= 2
+            && self.tsrvs.iter().enumerate().all(|(i, t)| usize::from(t.0) == i)
+        {
+            u8::try_from(self.tsrvs.len()).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    fn install_tables(&self, host: &mut HostShader, bundle: bool) {
+        host.promoted_table_srvs.clone_from(&self.tsrvs);
+        host.promoted_bundle = self.tsrv_bundle(bundle);
+        // Both host root builders already group all table UAVs into one range.
+        host.promoted_table_uavs.clone_from(&self.tuavs);
+    }
+
     fn validate_contract(&self) -> Result<(), String> {
         let stem = self.path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
         let Some((_, [cbvs, srvs, tsrvs, tuavs])) = PROMOTIONS.iter().find(|(name, _)| *name == stem) else {
             return Ok(());
         };
+        if FOG_PAIR.contains(&stem) && !fog_contract_on() {
+            return Ok(());
+        }
         let (shift, roots) = srvs_of(srvs)?;
         let (table_shift, tables) = tsrvs_of(tsrvs)?;
+        let (uav_shift, uavs) = tuavs_of(tuavs)?;
         if self.cbvs != cbvs_of(cbvs)? || self.srvs != roots || self.srv_shift_dword != Some(shift)
-            || self.tsrvs != tables || self.tsrv_shift_dword != table_shift || self.tuavs != tuavs_of(tuavs)?
+            || self.tsrvs != tables || self.tsrv_shift_dword != table_shift
+            || self.tuavs != uavs || self.tuav_shift_dword != uav_shift
         {
             return Err("promotion declarations differ from the bundled shader".to_owned());
         }
@@ -316,7 +422,7 @@ impl File {
         if self.cbvs.iter().any(|b| !bound(ROOT_CBV_SPACE, 2, b.0))
             || self.srvs.iter().any(|t| !bound(ROOT_CBV_SPACE, 4, t.0))
             || self.tsrvs.iter().any(|t| !bound(PROMOTED_TABLE_SRV_SPACE, if t.3 == 11 { 4 } else { 3 }, t.0))
-            || self.tuavs.iter().any(|u| !bound(PROMOTED_TABLE_SRV_SPACE, 6, u.0))
+            || self.tuavs.iter().any(|u| !bound(PROMOTED_TABLE_SRV_SPACE, if u.3 & 0x7f == 11 { 7 } else { 6 }, u.0))
         {
             return Err("binding sidecar declares a register absent from the DXIL".to_owned());
         }
@@ -344,6 +450,18 @@ impl File {
 // system memory on Blackwell with the 616-620 Windows drivers (#552, #576).
 const SHADOW: ReplacementKey = (ReplacementHash(0x191e_caed_66ee_a3b1), "compute");
 
+// The other three that draw the edge of the sun's shadow by tiles, as long
+// programs. Their translations run on the hosts above. The drivers' compiler
+// does not get through 922e1d0ee1e19a85 and be6ce5d849d51127: it was still at
+// both after 17 minutes, until the memory was gone, so the shaders were never
+// prepared (RTX 5060 Laptop with 616.92, RTX 5070 Ti with 616.56).
+// ab5455fc6abb804f, for tiles with coloured casters, is held back with them.
+const SHADOW_TRANSLATED: [ReplacementHash; 3] = [
+    ReplacementHash(0xab54_55fc_6abb_804f),
+    ReplacementHash(0x922e_1d0e_e1e1_9a85),
+    ReplacementHash(0xbe6c_e5d8_49d5_1127),
+];
+
 // iws322112 via lucasreis1 (vodka-rdna #51) and m0rsec (VODKA #1192,
 // RX 7900 GRE on RADV). The portable CS_FormulaOperation uses the
 // null slot and shared constant-buffer view from view_heap_layout.hlsli.
@@ -353,89 +471,313 @@ fn face_rig_supported(amd: bool, wine: bool, wave: u32, null: u32, heap_view: u3
     amd && wine && wave == 64 && null == 999_999 && heap_view == 606_783
 }
 
-/// The bundled pixel programs that read a road's normal maps without the
-/// title's upscaler bias (#4431, #5267), by the digest in their container.
-/// They hold the portable view heap's slots as constants (like most of the
-/// folder, see `view_heap_layout.hlsli`) and are right only where the material
-/// samplers carry that bias whole. A file of the player's own has another
-/// digest and is always used. `shipped_replacements` in
-/// `tests/v072_cache_compat.rs` fails when a built file has another digest than
-/// the one here.
-const ROADS: &[(ReplacementKey, [u8; 16])] = &[
-    ((ReplacementHash(0xd4f7_cbbb_f181_e452), "pixel"), [
-        0x36, 0xd5, 0xfa, 0x16, 0x4c, 0x68, 0xb0, 0x8f, 0x98, 0x6c, 0x51, 0xf0, 0x30, 0xb8, 0x62, 0x65,
-    ]),
+// Tequila 0.4.0 multi-GPU safety (audits/audit-gpu-vram-shaders.md). The Wave 7
+// compute replacement was written and measured for NVIDIA only. Its translation
+// is the portable path everywhere else.
+const WAVE7_NVIDIA: u64 = 0x5772_4872_8544_d74b;
+
+// These replacements declare `[WaveSize(32)]`. A host whose largest wave is
+// narrower (some Intel Arc drivers report 8-16) cannot create the pipeline, so
+// these programs keep their translation there. RDNA (32-64) and NVIDIA (32) pass.
+const WAVE32_ONLY: [u64; 85] = [
+    0x002e_93a6_cc2a_a355,
+    0x0273_7aba_304c_298a,
+    0x07c9_3bfb_77fe_cebb,
+    0x0873_f80d_d84a_3c5c,
+    0x08e5_0a38_1bf0_a55d,
+    0x0908_c3a8_5098_c08c,
+    0x0e64_f14f_ae06_0d04,
+    0x0f93_82de_7390_1605,
+    0x0fa0_a1fc_b90a_8d21,
+    0x1171_43a2_78e9_a631,
+    0x11bb_ed94_ee7a_3243,
+    0x1250_dc06_56b3_c091,
+    0x1782_9ac7_1aab_4e8d,
+    0x2219_25bf_9ed4_e06e,
+    0x22f3_f0f7_4693_bff9,
+    0x2561_af95_77c4_7289,
+    0x2dc3_64df_5d32_78b8,
+    0x306e_8053_bb5c_7b83,
+    0x32ed_072b_9f84_5048,
+    0x34fb_51b8_a031_2e82,
+    0x3592_426e_3e91_42d8,
+    0x36f0_4a4e_d0ad_1d9b,
+    0x381e_f164_94cc_782d,
+    0x3adb_6fc8_6da1_1a5b,
+    0x3d12_1c93_c7f9_a057,
+    0x41d9_4341_5588_0e8a,
+    0x43ce_3255_529b_200a,
+    0x47c4_6db3_87f3_0d7e,
+    0x488b_12f5_81b3_7bfc,
+    0x4e81_6e1e_f600_ddcf,
+    0x51ad_a146_938b_49a2,
+    0x534b_3645_dd34_4ab2,
+    0x559d_9f01_84e1_5fe3,
+    0x5772_4872_8544_d74b,
+    0x5e19_7ce9_5da2_d6ad,
+    0x5f13_c955_0dc4_ab39,
+    0x645f_9200_02a6_a43f,
+    0x693d_1d78_7d4a_22eb,
+    0x6d7f_e774_5ab9_c6d8,
+    0x731a_3917_1b56_8298,
+    0x776d_835d_a5ff_a646,
+    0x7ec1_22fc_9eed_f367,
+    0x8137_8347_8ebb_80e6,
+    0x8816_46f6_29ed_5b13,
+    0x8cb2_7ccf_2d50_c606,
+    0x8e5d_070d_8d47_93ea,
+    0x922e_1d0e_e1e1_9a85,
+    0x940c_2635_dc13_12f4,
+    0x96cc_b14e_f981_fd85,
+    0x9701_445d_b7a7_e2f9,
+    0x9ac4_b1d1_24bf_5473,
+    0x9ad3_5778_22ed_8af2,
+    0xa1b2_0bc4_7e3c_9597,
+    0xa25e_d0e3_d4d5_21ba,
+    0xa41f_0b55_3a07_e79d,
+    0xa74a_0746_279f_960d,
+    0xa96b_b7e1_9625_fc8d,
+    0xaeb9_3e08_8825_0bd3,
+    0xafee_a48b_bb99_13ad,
+    0xb0f7_1128_0e29_8008,
+    0xb1e1_f8b5_8b12_a8bb,
+    0xb1eb_5db3_61c1_0621,
+    0xb58e_b3ca_6ee4_6427,
+    0xb8f3_f797_9d6b_bc50,
+    0xbe1e_7049_f0bd_75d0,
+    0xbe59_cd59_3738_e557,
+    0xbe6c_e5d8_49d5_1127,
+    0xc078_2359_1d4c_66c0,
+    0xc2d3_fdef_fa83_9418,
+    0xc446_97c4_f620_d86e,
+    0xca91_c139_2fd0_98a4,
+    0xcaf9_6a32_2914_5fa6,
+    0xd50c_03da_6d93_5d87,
+    0xd5f6_125b_5272_3fc9,
+    0xdbdb_f362_9872_7135,
+    0xdf11_dcd0_12cd_7382,
+    0xe8c9_6235_8d86_2e3f,
+    0xe9c3_9e7e_fe3c_508d,
+    0xeae3_498e_6553_afa8,
+    0xf22a_76fc_b967_ee59,
+    0xf607_780a_a8e5_02d0,
+    0xf656_e96a_62bb_116b,
+    0xf76a_be01_1ea6_78b3,
+    0xfb51_5ca9_5d69_4c18,
+    0xffd9_788b_a9fe_c033,
 ];
 
-fn packaged_road(key: ReplacementKey, bytes: &[u8]) -> bool {
-    ROADS.iter().any(|(road, digest)| *road == key && bytes.get(4..20) == Some(digest))
+/// Whether the host can run replacement `hash`: [`WAVE7_NVIDIA`] needs NVIDIA,
+/// and the [`WAVE32_ONLY`] programs need a largest wave of at least 32 lanes.
+fn host_allows(hash: u64, nvidia: bool, max_wave: u32) -> bool {
+    if hash == WAVE7_NVIDIA && !nvidia {
+        return false;
+    }
+    !(WAVE32_ONLY.contains(&hash) && max_wave < 32)
 }
 
-/// The slots are 0 and 1 in an offline translation told no layout: it keeps the
-/// translation. A lookup never asks the card (`larp translate` has none open).
-/// The game settles the slots before its first (`Shader::translated_slow`).
-fn road_supported(null: u32, heap_view: u32, whole_bias: bool) -> bool {
-    null == 999_999 && heap_view == 606_783 && whole_bias
+/// Replacements whose host group does the work of several console groups, and
+/// of how many along x, y and z ([`merged_groups`]). Only for programs that are
+/// dispatched directly and take their place from `SV_DispatchThreadID` alone.
+const MERGED: [(u64, [u32; 3]); 1] = [(0x34fb_51b8_a031_2e82, [1, 2, 1])];
+
+/// How many console groups along x, y and z one host group of compute program
+/// `hash` runs, for the host to dispatch that many times fewer: with the
+/// console's count the card also starts the groups past them, which only leave
+/// at the program's bounds test. `threads` is the console's group and `dxil`
+/// the code in use. 1 each for a program not in [`MERGED`], and where that code
+/// has another group than the list says (its translation, another pack's file).
+///
+/// `LARP_MERGED_GROUPS` (default on; `0`, `off`, `false` or `no` turns it off).
+pub(crate) fn merged_groups(hash: &str, threads: Option<[u32; 3]>, dxil: &[u8]) -> [u32; 3] {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| crate::renderopt::enabled_by_default("LARP_MERGED_GROUPS"));
+    let host = || group_size(&Container::parse(dxil).ok()?);
+    on.then(|| merged_as_listed(hash, threads?, host)).flatten().unwrap_or([1; 3])
+}
+
+/// What [`MERGED`] says of `hash`, if a `host` group is that many of the
+/// console's `threads`.
+fn merged_as_listed(hash: &str, threads: [u32; 3], host: impl FnOnce() -> Option<[u32; 3]>) -> Option<[u32; 3]> {
+    let hash = ReplacementHash::parse(hash)?.0;
+    let &(_, times) = MERGED.iter().find(|(listed, _)| *listed == hash)?;
+    let host = host()?;
+    (0..3).all(|d| threads[d].checked_mul(times[d]) == Some(host[d])).then_some(times)
+}
+
+/// The `numthreads` of a compute container: in `PSV0`'s runtime info from its
+/// version 2 (48 bytes, after the word with that size) on.
+fn group_size(c: &Container) -> Option<[u32; 3]> {
+    let psv = c.part(FourCC::PSV0)?.data;
+    let word = |at: usize| Some(u32::from_le_bytes(psv.get(at..at + 4)?.try_into().ok()?));
+    (word(0)? >= 48).then_some([word(40)?, word(44)?, word(48)?])
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: the `(nvidia, max_wave)` host [`host`] reports.
+    /// Unset means an NVIDIA wave32 host, so tests of other gates see every replacement.
+    static TEST_HOST: std::cell::Cell<Option<(bool, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The host as [`host_allows`] reads it: whether it is NVIDIA, and its largest wave.
+fn host() -> (bool, u32) {
+    #[cfg(test)]
+    return TEST_HOST.get().unwrap_or((true, 32));
+    #[cfg(not(test))]
+    (larp_shader::emit::host_nvidia(), larp_shader::emit::host_max_wave())
+}
+
+/// Replacements that take a group base and whose host group can do two of the
+/// console's one-wave groups, 2g and 2g + 1, each in a wave of its own: when the
+/// base has the bit `crate::indirect::PAIRED_BASE`. Without it a host group is
+/// one of the console's, and its second wave leaves at once.
+const PAIRED: [u64; 1] = [0x2dc3_64df_5d32_78b8];
+
+/// Whether compute program `hash` runs its indirect dispatches in parts as such
+/// pairs, half as many groups (`crate::indirect::bound_split`): an Ada SM keeps
+/// at most 24 thread groups, so with one wave each half of its 48 warps stay
+/// empty. `threads` is the console's group and `dxil` the code in use; false for
+/// a program not in [`PAIRED`], and where that code has another group than the
+/// pair's (its translation, another pack's file).
+///
+/// `LARP_PAIRED_GROUPS` (default on; `0`, `off`, `false` or `no` turns it off).
+pub(crate) fn paired_groups(hash: &str, threads: Option<[u32; 3]>, dxil: &[u8]) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::renderopt::enabled_by_default("LARP_PAIRED_GROUPS"))
+        && paired_as_listed(hash, threads, || group_size(&Container::parse(dxil).ok()?))
+}
+
+/// Whether [`PAIRED`] has `hash`, and its `host` group is two of the console's
+/// one-wave groups.
+fn paired_as_listed(hash: &str, threads: Option<[u32; 3]>, host: impl FnOnce() -> Option<[u32; 3]>) -> bool {
+    ReplacementHash::parse(hash).is_some_and(|h| PAIRED.contains(&h.0))
+        && threads == Some([8, 4, 1])
+        && host() == Some([8, 8, 1])
+}
+
+/// Whether `LARP_SHADER_REPLACE` turns the replacements off: `0` or `off`
+/// (any case), unless a folder of that name exists. A real pack named `0`
+/// still wins, as `rt::opt` expects.
+fn kill_switch(value: Option<&std::ffi::OsStr>, is_dir: impl FnOnce(&Path) -> bool) -> bool {
+    let Some(value) = value else { return false };
+    let off = value == "0" || value.to_str().is_some_and(|v| v.eq_ignore_ascii_case("off"));
+    off && !is_dir(Path::new(value))
+}
+
+/// MATERIAL (`CS_GenerateMaterialMasks`): Beer RR needs its stock translation.
+const BEER_MATERIAL: u64 = 0xf0c9_1b4d_2578_f5bf;
+
+fn skip_for_beer(skipped: &mut Vec<u64>) {
+    skipped.push(BEER_MATERIAL);
+    skipped.sort_unstable();
+    skipped.dedup();
+}
+
+/// Parses `LARP_SHADER_REPLACE_SKIP=<comma-separated 16-hex-digit hashes>`.
+/// Accepts upper/lowercase hex and an optional `0x` prefix; trims whitespace;
+/// ignores empty items; warns on malformed items without dropping valid ones.
+fn parse_skip_list(value: Option<&std::ffi::OsStr>) -> Vec<u64> {
+    let Some(raw) = value else { return Vec::new() };
+    let Some(text) = raw.to_str() else {
+        tracing::warn!("LARP_SHADER_REPLACE_SKIP is not valid UTF-8; ignoring");
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for part in text.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let hex = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token)
+            .to_ascii_lowercase();
+        match ReplacementHash::parse(&hex) {
+            Some(hash) => out.push(hash.0),
+            None => tracing::warn!(entry = token, "LARP_SHADER_REPLACE_SKIP: ignoring invalid 16-hex-digit hash"),
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The replacements that average the sun shadow's edge over two or four angles in each frame
+/// (`edge_pair` in their sources). The title takes one angle a frame and leaves the rest to its
+/// temporal filter, so the edge flickers under a moving car. `LARP_STEADY_SHADOW_EDGES=0` runs
+/// the translations of these programs, the title's own edge, instead.
+const STEADY_SHADOW_EDGES: [u64; 4] = [
+    0x191e_caed_66ee_a3b1,
+    0x922e_1d0e_e1e1_9a85,
+    0xab54_55fc_6abb_804f,
+    0xbe6c_e5d8_49d5_1127,
+];
+
+/// Whether `LARP_STEADY_SHADOW_EDGES` asks for the title's own edge.
+fn title_shadow_edges(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
 }
 
 // #939 (ly05010419, LarpCity #5603): only bypass the Blackwell workaround
-// for the known structured -O3 build (DXC 1.8.2502.11, cs_6_6, -Qstrip_reflect,
-// updated for #3916 wide lighting tiles). load() validates the container and
-// recalculates this digest. Older packs, custom replacements and other compiler
-// outputs keep the guarded path.
+// for the known structured -O3 build (DXC 1.8.2502.11, cs_6_6, -Qstrip_reflect).
+// load() validates the container and recalculates this digest. Older packs,
+// custom replacements and other compiler outputs keep the guarded path.
 const STRUCTURED_SHADOW: [u8; 16] = [
-    0xaf, 0xb9, 0xf2, 0x64, 0x64, 0xb9, 0x07, 0xde, 0x1f, 0x59, 0x15, 0x91, 0xde, 0xbd, 0xa6, 0x0b,
+    0x81, 0xe6, 0xd9, 0xbc, 0xb4, 0xe0, 0x88, 0x58, 0x03, 0xea, 0x12, 0x92, 0xe8, 0x74, 0x84, 0xa3,
 ];
 
 fn structured_shadow(bytes: &[u8]) -> bool {
     bytes.len() == 40_636 && bytes[4..20] == STRUCTURED_SHADOW
 }
 
-// #4902: pre-v0.9.0 replacements share an 8-bit tile column with the old
-// translator. Refuse only known binaries, so custom wide-tile builds still
-// work. Size is a cheap filter, never evidence without the full BLAKE3 digest.
-// v0.8.1 writer, readers and both shadow variants, then two older writers.
-const LEGACY_TILE_DXIL: &[(usize, &str)] = &[
-    (300_020, "5fe06ae9c0a0377c5e9d692313bcf571d71ebe325af4b6150d550f23f230f17a"), // 1250dc0656b3c091
-    (40_456, "b25889e0dae4ea5b09da4c32b3a8eb015fda98d7c4005afdcf25750d08d9c86c"), // 17829ac71aab4e8d
-    (40_636, "03cea6971f8412b576b323b0c4b965f6e5ecf61cc73e3813fef27e65cd3347cb"), // 191ecaed66eea3b1
-    (289_836, "1c8aa6fe2cd28629dc37f747275d893654261acb493363c663e113e4abee5158"), // 221925bf9ed4e06e
-    (206_220, "0d4d4bde8430c2f8f64155a24fa78ed4834c77853af6610e9c63e4d4245cb4e5"), // 22f3f0f74693bff9
-    (200_448, "0ad8cf4981adeb2674a77f2f0956c93a53972cc02dec5276d2b7fda75f855528"), // 534b3645dd344ab2
-    (245_936, "90634740da783dd9c086d9894b7b5ed975f6578172e0dc5ee5c614bd60243a77"), // 693d1d787d4a22eb
-    (333_200, "e76243686274626c9c66bffeced1221ae5a1a80c4d8e3bbbb16120370f513144"), // 7ec122fc9eedf367
-    (219_156, "a41160ef01a098a5fdf4193136fae6da8cc9dbb6d5deb4193b6dd2ec2b52998b"), // 813783478ebb80e6
-    (30_476, "2d5934c1f54dc3d05342cbff557f9ec00a45808862f93ce0261cec921cd179fa"), // a1b20bc47e3c9597
-    (243_600, "0f3ee7c5a76226881e06a2c9b3eb5d86b2c3f08b6c66bade73cf3fa7c3ebf27a"), // a41f0b553a07e79d
-    (42_268, "b2324d3152a35aec70ce801bae34ffdb52feb93ebbac4b4113fe7d5946c22787"), // afeea48bbb9913ad
-    (12_556, "1aff90e87cb39848472d20bba7fd0a6dcb4b37c489a092626a3a2b4d4d9a614c"), // b8f3f7979d6bbc50
-    (31_552, "f9490cf2c43ba8e80336bd4de589f1d0d294c3cae8d115efe54c9b52817815b6"), // e8c962358d862e3f
-    (279_560, "d0b0f5d4e3003c24f989b831f47c7cf28bb7b8be35280ca871e4f6b3b1c343ab"), // fb515ca95d694c18
-    (327_640, "3ff0d9f8a2da491ad60b28ee50d1464c89e0e95e8d1817621178370996a4f918"), // ffd9788ba9fec033
-    (113_784, "c1c10edf3a19db0a4be9cf2f7dbe5873ebda73615196d6825b6da6119ecbef5d"), // nvidia-od/191ecaed66eea3b1
-    (12_584, "3a6e1934f002089ab1c246c7460138757cd4c3989649a34a595bba84046d8eed"), // b8f3f7979d6bbc50 (larp-60fps)
-    (12_540, "2327e32c3b4c18f732164daf305e0bdccce16985ef313505f31c81bcde8b61b5"), // heap-2097152/b8f3f7979d6bbc50 (LarpCity 1.3.1)
-];
-
-fn legacy_tile_dxil(bytes: &[u8]) -> bool {
-    LEGACY_TILE_DXIL.iter().any(|&(size, digest)| {
-        bytes.len() == size && blake3::hash(bytes).to_hex().as_str() == digest
+/// Called with the selected DXGI adapter, before preparation or gameplay workers start.
+pub(crate) fn needs_shadow_od(vendor: u32, wine: bool, name: &str, umd: impl FnOnce() -> Option<u64>) -> bool {
+    if vendor != 0x10de || wine {
+        return false;
+    }
+    let name = name.to_ascii_uppercase();
+    let mut words = name.split_ascii_whitespace();
+    let blackwell = words.clone().any(|word| word == "BLACKWELL")
+        || (!words.clone().any(|word| matches!(word, "ADA" | "QUADRO"))
+            && words.any(|word| word == "RTX")
+            && words.next().is_some_and(|model| {
+                let digits = model.strip_suffix("TI").or_else(|| model.strip_suffix('D')).unwrap_or(model);
+                matches!(digits.as_bytes(), [b'5', b'0', b'1'..=b'9', b'0'..=b'9'])
+            }));
+    if !blackwell {
+        return false;
+    }
+    // DXGI 32.0.16.1692 corresponds to NVIDIA 616.92.
+    umd().is_some_and(|version| {
+        let build = ((version >> 16) & 0xffff) as u32;
+        let revision = (version & 0xffff) as u32;
+        revision < 10_000 && (61600..62100).contains(&((build % 10) * 10_000 + revision))
     })
 }
 
-const SHADOW_OD_PATH: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
-
-/// `CS_GenerateMaterialMasks`, one of the five programs with a raw form (`crate::rrraw`).
-const RAW_MATERIAL: ReplacementKey = (ReplacementHash(0xf0c9_1b4d_2578_f5bf), "compute");
-
 struct Replacements {
     files: HashMap<ReplacementKey, File>,
-    // The folder opens before adapter selection. Only the affected host activates this file.
+    // The folder opens before adapter selection. Only the affected host reads this file.
     shadow_od: OnceLock<Option<File>>,
+    // Sorted unique hashes disabled via `LARP_SHADER_REPLACE_SKIP`.
+    skipped: Vec<u64>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
 static FOLDER: OnceLock<Result<Replacements, String>> = OnceLock::new();
+
+fn parse_bundle_tsrvs(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"))
+}
+
+fn bundle_tsrvs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_bundle_tsrvs(std::env::var("LARP_REPLACE_TSRV_BUNDLE").ok().as_deref()))
+}
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -477,8 +819,28 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
     FOLDER.get_or_init(|| {
+        if kill_switch(std::env::var_os("LARP_SHADER_REPLACE").as_deref(), Path::is_dir) {
+            tracing::info!("LARP_SHADER_REPLACE=0: shader replacements are off, every program uses its translation");
+            return Ok(Replacements { files: HashMap::new(), shadow_od: OnceLock::new(), skipped: Vec::new() });
+        }
+        let mut skipped = parse_skip_list(std::env::var_os("LARP_SHADER_REPLACE_SKIP").as_deref());
+        if crate::rrraw::state::requested() {
+            // Beer RR binds a raw sibling of the stock MATERIAL translation; it refuses a
+            // replaced program, so the replacement (a speed-up only) steps aside.
+            skip_for_beer(&mut skipped);
+            tracing::info!("Beer RR requested: MATERIAL f0c91b4d2578f5bf uses its translation");
+        }
+        if !skipped.is_empty() {
+            let names: Vec<String> = skipped.iter().map(|h| format!("{h:016x}")).collect();
+            tracing::info!(count = names.len(), hashes = %names.join(","), "LARP_SHADER_REPLACE_SKIP: skipping replacement shaders");
+        }
+        if title_shadow_edges(std::env::var_os("LARP_STEADY_SHADOW_EDGES").as_deref()) {
+            tracing::info!("LARP_STEADY_SHADOW_EDGES=0: the edge of the sun's shadow is sampled once a frame, as the title does");
+            skipped.extend(STEADY_SHADOW_EDGES);
+            skipped.sort_unstable();
+        }
         let dir = folder()?;
-        read(&dir, bundled_dir(&dir))
+        read_with_skip(&dir, bundled_dir(&dir), skipped)
     }).as_ref().map(|_| ()).map_err(Clone::clone)
 }
 
@@ -509,21 +871,24 @@ pub(crate) fn identity() -> [u8; 32] {
 
 impl Replacements {
     fn needs_sidecar(&self, key: ReplacementKey, guarded: bool) -> bool {
-        key == SHADOW && guarded && self.files.get(&key).is_some_and(|base| !structured_shadow(&base.bytes))
+        self.skipped.binary_search(&key.0.0).is_err()
+            && key == SHADOW
+            && guarded
+            && self.files.get(&key).is_some_and(|base| !structured_shadow(&base.bytes))
     }
 
     /// All lookups (including untranslated programs) and the warm manifest
     /// must agree. A missing or refused sidecar never falls back to -O3.
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
-        let base = self.files.get(&key)?;
-        // rr-raw:begin
-        // The raw reflections run their own form of this program, made from the title's. Asked
-        // here: the folder is read before the settings are.
-        if key == RAW_MATERIAL && crate::rrraw::requested() {
+        if self.skipped.binary_search(&key.0.0).is_ok() {
             return None;
         }
-        // rr-raw:end
+        let base = self.files.get(&key)?;
         if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
+            return None;
+        }
+        let (nvidia, max_wave) = host();
+        if !host_allows(key.0.0, nvidia, max_wave) {
             return None;
         }
         if key == FACE_RIG && !face_rig_supported(
@@ -535,11 +900,7 @@ impl Replacements {
         ) {
             return None;
         }
-        if packaged_road(key, &base.bytes) && !road_supported(
-            larp_shader::emit::view_heap_limit(),
-            larp_shader::emit::heap_view_slot(),
-            crate::sampler::upscaler_bias_is_whole(),
-        ) {
+        if use_od && key.1 == "compute" && SHADOW_TRANSLATED.contains(&key.0) {
             return None;
         }
         if !self.needs_sidecar(key, use_od) {
@@ -616,12 +977,21 @@ impl Replacements {
                 hash.update(&[t_reg, slot, shape]);
                 hash.update(&entry.to_le_bytes());
             }
+            // Only change the pipeline warm manifest when the root layout changes.
+            if file.tsrv_bundle(bundle_tsrvs()) != 0 {
+                hash.update(b"tsrv bundle");
+            }
             hash.update(&[u8::from(file.tsrv_shift_dword.is_some())]);
             hash.update(&file.tsrv_shift_dword.unwrap_or(0).to_le_bytes());
             hash.update(&(file.tuavs.len() as u64).to_le_bytes());
             for &(u_reg, slot, entry, shape) in &file.tuavs {
                 hash.update(&[u_reg, slot, shape]);
                 hash.update(&entry.to_le_bytes());
+            }
+            // Only where declared, so every file without one keeps its identity.
+            if let Some(dword) = file.tuav_shift_dword {
+                hash.update(b"tuav shift");
+                hash.update(&dword.to_le_bytes());
             }
             match &file.interface {
                 Some(iface) => {
@@ -674,7 +1044,14 @@ fn retired(name: &str) -> bool {
     RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
 }
 
+#[cfg(test)]
 fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
+    read_with_skip(dir, bundled, Vec::new())
+}
+
+fn read_with_skip(dir: &Path, bundled: bool, mut skipped: Vec<u64>) -> Result<Replacements, String> {
+    skipped.sort_unstable();
+    skipped.dedup();
     let mut files = HashMap::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
@@ -700,13 +1077,9 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "tuavs"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
-    let mut legacy = Vec::new();
     for path in paths {
         match load_file(&path, bundled) {
             Ok((key, file)) => {
-                if key.1 == "compute" && legacy_tile_dxil(&file.bytes) {
-                    legacy.push(format!("{}.compute.dxil", key.0));
-                }
                 files.insert(key, file);
             }
             Err(why) => {
@@ -714,23 +1087,6 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
                 tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
             }
         }
-    }
-    // The guarded variant is normally loaded only after adapter selection.
-    // Check it here too, before either preparation or gameplay can start.
-    let od = dir.join(SHADOW_OD_PATH);
-    if od.metadata().is_ok_and(|meta| {
-        meta.is_file() && LEGACY_TILE_DXIL.iter().any(|&(size, _)| meta.len() == size as u64)
-    }) && std::fs::read(od).is_ok_and(|bytes| legacy_tile_dxil(&bytes)) {
-        legacy.push(SHADOW_OD_PATH.to_owned());
-    }
-    if !legacy.is_empty() {
-        return Err(format!(
-            "Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. \
-             This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal \
-             shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together \
-             from the same complete VODKA release. Folder {}. Affected files: {}",
-            dir.display(), legacy.join(", ")
-        ));
     }
     for path in declarations {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
@@ -859,8 +1215,10 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
                     Err("table UAVs are for compute and pixel programs".to_owned())
                 };
                 match read {
-                    Ok(tuavs) => {
-                        files.get_mut(&key).expect("checked above").tuavs = tuavs;
+                    Ok((shift_dword, tuavs)) => {
+                        let f = files.get_mut(&key).expect("checked above");
+                        f.tuav_shift_dword = shift_dword;
+                        f.tuavs = tuavs;
                         Ok(())
                     }
                     Err(why) => {
@@ -902,7 +1260,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         tracing::warn!(
             file = %file.path.display(),
             "shader replacement refused: {why}. \
-             Using the translation. Reinstall with VODKA-Setup.exe or extract the full vodka-win64.zip."
+             Using the translation. Extract the full tequila-win64.zip again (shader-replace/ included)."
         );
         false
     });
@@ -915,7 +1273,145 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         refused,
         "shader replacements: folder read"
     );
-    Ok(Replacements { files, shadow_od: OnceLock::new() })
+    // Wave 12B: the raw versions of the sun's and the lamps' shadow programs
+    // (`crate::raw_shadows`, `raw/` beside the others). Read here, once, but only made into
+    // pipelines once DLSS Ray Reconstruction has upscaled a frame: without it nothing of them
+    // runs and no pipeline, root signature or warm-manifest digest changes.
+    let mode = crate::raw_shadows::mode();
+    let _ = RAW.set(raw_versions(dir, bundled, &files, |group| mode.covers(group)));
+    Ok(Replacements { files, shadow_od: OnceLock::new(), skipped })
+}
+
+/// A raw version of a shadow program (`crate::raw_shadows`) and whether a replacement in the
+/// folder above stands for the same program (else the translation does: Tequila replaces neither
+/// of the sun's two blurs, `c256ba4a5ae07ebe` and `58eaf4a171102e0a`).
+struct RawVersion {
+    file: File,
+    replaced: bool,
+}
+
+/// The groups whose raw versions are all there, and those versions (by the program they stand in
+/// for) where they are others than the replacement in use ([`raw_versions`]).
+struct RawVersions {
+    groups: Vec<Group>,
+    versions: HashMap<ReplacementKey, RawVersion>,
+}
+
+/// Read by [`read`] at the start, with the folder.
+static RAW: OnceLock<RawVersions> = OnceLock::new();
+
+/// The raw shadow programs built into the executable (`<16 hex>.compute.dxil`, bytes), set once
+/// by it before the folder is read ([`set_built_in_raw`]).
+static BUILT_IN_RAW: OnceLock<&'static [(&'static str, &'static [u8])]> = OnceLock::new();
+
+/// Hands the raw shadow programs built into the executable to [`raw_versions`], which uses them
+/// in place of `shader-replace/raw/`. Call before the replacement folder is read.
+pub fn set_built_in_raw(programs: &'static [(&'static str, &'static [u8])]) {
+    let _ = BUILT_IN_RAW.set(programs);
+}
+
+fn built_in_raw(name: &str) -> Option<&'static [u8]> {
+    BUILT_IN_RAW.get()?.iter().find(|(n, _)| *n == name).map(|(_, bytes)| *bytes)
+}
+
+/// The raw versions of the shadow programs (`crate::raw_shadows`) of the groups `wanted` asks for:
+/// for each program of a group, `raw/<hash>.compute.dxil` in `dir`, to run in place of the
+/// program with what is bound for it (its `.views` and `.interface` declare for both). All of a
+/// group's or none: a group with one of them missing or unusable stays as before, with a warning.
+/// A raw version the same as the replacement is left out, as that serves both ways.
+///
+/// Adapted from NEAT v0.2.0 (clemthohere/NEAT-Xbox-compatibility-layer), GPL-3.0-or-later. Tequila
+/// departure: a program with no replacement in `files` keeps its raw version (`replaced: false`);
+/// whether the translation's interface declares all it binds is checked when its pipeline is made
+/// ([`raw_code`]), and if not its group stays as before for the run.
+fn raw_versions(
+    dir: &Path,
+    bundled: bool,
+    files: &HashMap<ReplacementKey, File>,
+    wanted: impl Fn(Group) -> bool,
+) -> RawVersions {
+    let folder = dir.join("raw");
+    let mut groups = Vec::new();
+    let mut versions = HashMap::new();
+    for group in Group::ALL.into_iter().filter(|&group| wanted(group)) {
+        let loaded = group
+            .hashes()
+            .map(|hash| {
+                let name = format!("{hash}.compute.dxil");
+                let path = folder.join(&name);
+                // Built into tequila.exe first (0.5.1): a release ZIP without `raw/` stays
+                // installable by the 0.4.3 updater, which refuses that folder. A loose file is the
+                // fallback for builds made without the programs.
+                let loaded = match built_in_raw(&name) {
+                    Some(bytes) => load_bytes(&path, bytes.to_vec(), bundled),
+                    None => load_file(&path, bundled),
+                };
+                loaded.map_err(|e| format!("{}: {e}", path.display()))
+            })
+            .collect::<Result<Vec<(ReplacementKey, File)>, String>>();
+        match loaded {
+            Ok(loaded) => {
+                let programs = loaded.len();
+                versions.extend(loaded.into_iter().filter_map(|(key, file)| match files.get(&key) {
+                    Some(base) if base.bytes == file.bytes => None,
+                    base => Some((key, RawVersion { file, replaced: base.is_some() })),
+                }));
+                groups.push(group);
+                tracing::info!(
+                    programs,
+                    "{}: raw while Ray Reconstruction upscales, with the programs in {}",
+                    group.name(),
+                    folder.display()
+                );
+            }
+            Err(why) => {
+                tracing::warn!("{}: as before in this run, its raw versions are not all usable: {why}", group.name());
+            }
+        }
+    }
+    RawVersions { groups, versions }
+}
+
+/// Whether the raw versions of `group`'s programs are all there ([`raw_versions`]).
+pub(crate) fn raw_ready(group: Group) -> bool {
+    RAW.get().is_some_and(|raw| raw.groups.contains(&group))
+}
+
+/// The raw version of compute program `hash` (`crate::raw_shadows`), where that is another than the
+/// program in use (`Ok(None)`: the same serves both ways). It runs with what is bound for that one,
+/// whose interface is `host` (`replaced`: the replacement's): an error if it binds more, or if the
+/// translation runs in place of the replacement it was written beside.
+pub(crate) fn raw_code(hash: &str, host: &HostShader, replaced: bool) -> Result<Option<&'static [u8]>, String> {
+    let Some(raw) = RAW.get() else { return Ok(None) };
+    let Some(key) = ReplacementHash::parse(hash).map(|hash| (hash, "compute")) else { return Ok(None) };
+    raw_pick(raw.versions.get(&key), host, replaced)
+}
+
+fn raw_pick<'f>(version: Option<&'f RawVersion>, host: &HostShader, replaced: bool) -> Result<Option<&'f [u8]>, String> {
+    let Some(version) = version else { return Ok(None) };
+    if version.replaced != replaced {
+        return Err(if version.replaced {
+            "the translation runs in place of the replacement".to_owned()
+        } else {
+            "a replacement runs where the raw version was made for the translation".to_owned()
+        });
+    }
+    match undeclared(host, &version.file.bindings) {
+        Some(b) => Err(format!(
+            "{} binds {b}, which is not bound for it (the host declares: {})",
+            version.file.path.display(),
+            interface(host)
+        )),
+        None => Ok(Some(version.file.bytes.as_slice())),
+    }
+}
+
+/// The first of `bindings` that `host` does not declare, or that is unbounded.
+fn undeclared<'b>(host: &HostShader, bindings: &'b [Binding]) -> Option<&'b Binding> {
+    bindings.iter().find(|b| {
+        let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
+        unbounded || (b.lower..=b.upper).any(|r| !declared(host, b, r))
+    })
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -1152,21 +1648,35 @@ fn tsrvs_of(text: &str) -> Result<(Option<u32>, Vec<(u8, u8, u32, u8)>), String>
 
 const MOST_TABLE_UAVS: usize = 16;
 
-/// 1-DWORD descriptor-table texture UAVs a `.tuavs` sidecar declares (`space2`).
-fn read_tuavs(path: &Path) -> Result<Vec<(u8, u8, u32, u8)>, String> {
+/// 1-DWORD descriptor-table texture, typed-buffer and raw-buffer UAVs a `.tuavs`
+/// sidecar declares (`space2`), and its optional `shift <dword>`.
+fn read_tuavs(path: &Path) -> Result<(Option<u32>, Vec<(u8, u8, u32, u8)>), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
     tuavs_of(&text)
 }
 
-fn tuavs_of(text: &str) -> Result<Vec<(u8, u8, u32, u8)>, String> {
+fn tuavs_of(text: &str) -> Result<(Option<u32>, Vec<(u8, u8, u32, u8)>), String> {
+    let mut shift_dword: Option<u32> = None;
     let mut out: Vec<(u8, u8, u32, u8)> = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default().trim();
         if line.is_empty() {
             continue;
         }
-        let bad = |what: &str| format!("line {}: {what} (expected `<u_reg> <table_slot> <entry> <shape>`)", n + 1);
+        let bad = |what: &str| {
+            format!("line {}: {what} (expected `shift <dword>` or `<u_reg> <table_slot> <entry> <shape>`)", n + 1)
+        };
         let parts: Vec<&str> = line.split_whitespace().collect();
+        if let ["shift", dw] = parts.as_slice() {
+            let dw: u32 = dw.parse().map_err(|_| bad("shift dword not a decimal number"))?;
+            if dw >= 32 {
+                return Err(bad("shift dword out of range (< 32)"));
+            }
+            if shift_dword.replace(dw).is_some() {
+                return Err(bad("shift dword declared twice"));
+            }
+            continue;
+        }
         let &[u_s, slot_s, entry_s, shape_s] = parts.as_slice() else {
             return Err(bad("expected four tokens"));
         };
@@ -1174,6 +1684,10 @@ fn tuavs_of(text: &str) -> Result<Vec<(u8, u8, u32, u8)>, String> {
         let slot: u8 = slot_s.parse().map_err(|_| bad("root parameter slot out of range"))?;
         let entry: u32 = entry_s.parse().map_err(|_| bad("entry index out of range"))?;
         let shape: u8 = match shape_s {
+            "raw" => 11,
+            "rawu" => 11 | 0x80,
+            "buf" => 10,
+            "bufu" => 10 | 0x80,
             "tex1d" => 1,
             "tex1du" => 1 | 0x80,
             "tex2d" => 2,
@@ -1185,6 +1699,9 @@ fn tuavs_of(text: &str) -> Result<Vec<(u8, u8, u32, u8)>, String> {
             "tex2darrayu" => 7 | 0x80,
             _ => return Err(bad("unknown UAV shape")),
         };
+        if shape & 0x7f == 11 && u_reg >= 16 {
+            return Err(bad("raw table UAV u_reg must be < 16"));
+        }
         if out.iter().any(|&(r, _, _, _)| r == u_reg) {
             return Err(bad(&format!("table UAV u{u_reg} space2 declared twice")));
         }
@@ -1196,7 +1713,7 @@ fn tuavs_of(text: &str) -> Result<Vec<(u8, u8, u32, u8)>, String> {
     if out.len() > MOST_TABLE_UAVS {
         return Err(format!("it declares {} table UAVs, more than {MOST_TABLE_UAVS}", out.len()));
     }
-    Ok(out)
+    Ok((shift_dword, out))
 }
 
 /// What an `.interface` file declares ([`Interface`]).
@@ -1248,22 +1765,30 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
 fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
-    // The guarded variant may have changed since open().
-    let (key, file) = load_file(path, path.parent().and_then(Path::parent).is_some_and(bundled_dir))?;
-    if legacy_tile_dxil(&file.bytes) {
-        return Err("incompatible pre-v0.9.0 lighting-tile shader".to_owned());
-    }
-    Ok((key, file))
+    // The guarded variant is loaded lazily after adapter selection.
+    load_file(path, path.parent().and_then(Path::parent).is_some_and(bundled_dir))
 }
 
 fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), String> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if key(name, ".dxil").is_none() {
+        return Err(
+            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
+        );
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    load_bytes(path, bytes, bundled)
+}
+
+/// [`load_file`] on bytes already read (or built into the executable, [`set_built_in_raw`]):
+/// `path` names the program and its file.
+fn load_bytes(path: &Path, mut bytes: Vec<u8>, bundled: bool) -> Result<(ReplacementKey, File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
     };
-    let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
         return Err(format!("{} bytes, its container {}", bytes.len(), c.size));
@@ -1298,6 +1823,7 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
         tsrvs: Vec::new(),
         tsrv_shift_dword: None,
         tuavs: Vec::new(),
+        tuav_shift_dword: None,
         interface: None,
     };
     Ok(((hash, stage), file))
@@ -1363,7 +1889,8 @@ fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
         }
         // A typed UAV: a promoted table UAV (`.tuavs`), at its register.
         6 => table(&host.promoted_table_uavs),
-        7 => root(&host.root_uavs),
+        // A raw UAV: a root UAV (`u<slot> space1`) or a raw promoted table UAV.
+        7 => root(&host.root_uavs) || table(&host.promoted_table_uavs),
         1 => b.space == SAMPLER_SPACE && (register as usize) < host.static_samplers.len(),
         _ => false,
     }
@@ -1503,11 +2030,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             with.root_srvs.push(larp_shader::emit::SLOT_TABLES);
         }
         with.promoted_srvs.clear();
-        with.promoted_table_srvs.clear();
     }
-    with.promoted_bundle = 0;
     with.promoted_samplers.clear();
-    with.promoted_table_uavs.clear();
     if had_abi_opt {
         with.packed_shifts = false;
         if with.root_srvs.contains(&larp_shader::emit::SLOT_TABLES)
@@ -1538,9 +2062,14 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         }
         with.promoted_cbvs.push((b_reg, table_slot, entry));
     }
-    let needs_raw_shift = !file.srvs.is_empty() || file.tsrvs.iter().any(|&(_, _, _, sh)| sh == 11);
+    let needs_raw_shift =
+        !file.srvs.is_empty() || file.tsrvs.iter().any(|&(_, _, _, sh)| sh == 11) || file.has_raw_tuavs();
+    if file.has_raw_tuavs() {
+        with.user_data.retain(|u| u.root != RootType::Other(larp_shader::emit::USER_PROMOTED_SRV_SHIFTS));
+        with.raw_uav_shift_base = file.raw_uav_shift_base();
+    }
     if needs_raw_shift {
-        let Some(shift_dw) = file.srv_shift_dword.or(file.tsrv_shift_dword) else {
+        let Some(shift_dw) = file.shift_dword() else {
             REFUSED.fetch_add(1, Relaxed);
             return None;
         };
@@ -1551,7 +2080,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                 stage,
                 file = %file.path.display(),
                 shift_dw,
-                "shader replacement refused: .srvs/.tsrvs shift dword {shift_dw} collides with existing user_data; the translation is used"
+                "shader replacement refused: .srvs/.tsrvs/.tuavs shift dword {shift_dw} collides with existing user_data; the translation is used"
             );
             return None;
         }
@@ -1568,15 +2097,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         }
         with.promoted_srvs.push((t_reg, table_slot, entry, max_bytes));
     }
-    for &(t_reg, table_slot, entry, shape) in &file.tsrvs {
-        with.promoted_table_srvs.push((t_reg, table_slot, entry, shape));
-    }
-    with.promoted_table_uavs.extend_from_slice(&file.tuavs);
-    let undeclared = file.bindings.iter().find_map(|b| {
-        let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
-        (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
-    });
-    if let Some(b) = undeclared {
+    file.install_tables(&mut with, bundle_tsrvs());
+    if let Some(b) = undeclared(&with, &file.bindings) {
         REFUSED.fetch_add(1, Relaxed);
         tracing::warn!(
             hash,
@@ -1635,6 +2157,12 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
 /// Whether the folder has a usable replacement for program `hash` of `stage`.
 pub fn has(hash: &str, stage: &str) -> bool {
     file(hash, stage).is_some()
+}
+
+/// Whether that replacement brings an interface of its own ([`without_translation`]): the
+/// program is known not to translate.
+pub(crate) fn has_interface(hash: &str, stage: &str) -> bool {
+    file(hash, stage).is_some_and(|f| f.interface.is_some())
 }
 
 /// Program `hash` of `stage` does not translate: said if the folder has a
@@ -1805,8 +2333,387 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{File, ReplacementHash, Replacements, SHADOW, key, retired};
+    use super::{File, ReplacementHash, Replacements, SHADOW, key, needs_shadow_od, retired};
     use std::sync::OnceLock;
+
+    #[test]
+    fn wave7_compute_is_nvidia_only() {
+        use super::{WAVE7_NVIDIA, host_allows};
+        assert!(host_allows(WAVE7_NVIDIA, true, 32));
+        for wave in [0, 16, 32, 64] {
+            assert!(!host_allows(WAVE7_NVIDIA, false, wave));
+        }
+    }
+
+    #[test]
+    fn wave32_replacements_need_a_32_lane_host() {
+        use super::{WAVE32_ONLY, WAVE7_NVIDIA, host_allows};
+        for hash in WAVE32_ONLY {
+            for nvidia in [false, true] {
+                if hash == WAVE7_NVIDIA && !nvidia {
+                    continue;
+                }
+                assert!(host_allows(hash, nvidia, 32), "{hash:016x}");
+                assert!(host_allows(hash, nvidia, 64), "{hash:016x}");
+                assert!(!host_allows(hash, nvidia, 16), "{hash:016x}");
+                assert!(!host_allows(hash, nvidia, 8), "{hash:016x}");
+            }
+        }
+        // Every other replacement is unaffected, whatever the host.
+        assert!(host_allows(0x0aa7_9340_9479_4dbf, false, 16));
+        assert!(host_allows(0x191e_caed_66ee_a3b1, false, 0));
+    }
+
+    #[test]
+    fn wave32_list_matches_the_sources() {
+        use std::collections::HashSet;
+        fn has_wavesize32(
+            path: &std::path::Path,
+            dir: &std::path::Path,
+            seen: &mut HashSet<std::path::PathBuf>,
+        ) -> bool {
+            if !seen.insert(path.to_path_buf()) {
+                return false;
+            }
+            let Ok(text) = std::fs::read_to_string(path) else {
+                return false;
+            };
+            for line in text.lines() {
+                let code = line.split("//").next().unwrap_or_default();
+                if code.contains("[WaveSize(32)]") {
+                    return true;
+                }
+                let trimmed = code.trim();
+                if let Some(rest) = trimmed.strip_prefix("#include")
+                    && let Some(start) = rest.find('"')
+                    && let Some(end) = rest[start + 1..].find('"')
+                {
+                    let inc = &rest[start + 1..start + 1 + end];
+                    if has_wavesize32(&dir.join(inc), dir, seen) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        // Keep WAVE32_ONLY strictly sorted and duplicate-free.
+        for pair in super::WAVE32_ONLY.windows(2) {
+            assert!(pair[0] < pair[1], "WAVE32_ONLY not strictly sorted: {:016x} >= {:016x}", pair[0], pair[1]);
+        }
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let wave32_set: HashSet<u64> = super::WAVE32_ONLY.into_iter().collect();
+
+        // Forward: every hash in WAVE32_ONLY has a matching source with [WaveSize(32)].
+        for hash in super::WAVE32_ONLY {
+            let mut matched = false;
+            for (stage, _) in super::STAGES {
+                let path = dir.join(format!("{hash:016x}.{stage}.hlsl"));
+                if path.is_file() {
+                    matched = true;
+                    let mut seen = HashSet::new();
+                    assert!(has_wavesize32(&path, &dir, &mut seen), "{} has no [WaveSize(32)]", path.display());
+                }
+            }
+            assert!(matched, "WAVE32_ONLY entry {hash:016x} has no source in {}", dir.display());
+        }
+
+        // Reverse: every non-retired .hlsl declaring [WaveSize(32)] (directly or via #include) is gated.
+        let entries = std::fs::read_dir(&dir).expect("read shaders/replace");
+        for entry in entries {
+            let path = entry.expect("dir entry").path();
+            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("hlsl") {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if retired(name) {
+                continue;
+            }
+            let mut seen = HashSet::new();
+            if has_wavesize32(&path, &dir, &mut seen) {
+                let (hash, _, _) = key(name, ".hlsl").expect("valid replacement hlsl name");
+                assert!(wave32_set.contains(&hash.0), "{name} uses [WaveSize(32)] but is missing from WAVE32_ONLY");
+            }
+        }
+    }
+
+    #[test]
+    fn merged_groups_are_those_of_the_code_in_use() {
+        use super::{MERGED, group_size, merged_as_listed};
+        const GI: &str = "34fb51b8a0312e82";
+        let console = [8, 4, 1];
+        assert_eq!(merged_as_listed(GI, console, || Some([8, 8, 1])), Some([1, 2, 1]));
+        // Its translation, and code whose group has the size but not the shape.
+        assert_eq!(merged_as_listed(GI, console, || Some(console)), None);
+        assert_eq!(merged_as_listed(GI, console, || Some([16, 4, 1])), None);
+        assert_eq!(merged_as_listed(GI, console, || None), None);
+        // A program not listed is not even read.
+        assert_eq!(merged_as_listed("577248728544d74b", [64, 1, 1], || panic!("read")), None);
+
+        // The size as a container has it, and one of a version without it.
+        let container = |info: u32| {
+            let mut psv = info.to_le_bytes().to_vec();
+            psv.resize(4 + info as usize, 0);
+            if info >= 48 {
+                for (d, n) in [8u32, 8, 1].into_iter().enumerate() {
+                    psv[40 + 4 * d..44 + 4 * d].copy_from_slice(&n.to_le_bytes());
+                }
+            }
+            psv.extend(0u32.to_le_bytes());
+            let mut c = b"DXBC".to_vec();
+            c.extend([0; 16]);
+            for word in [1, 44 + psv.len() as u32, 1, 36] {
+                c.extend(u32::to_le_bytes(word));
+            }
+            c.extend(b"PSV0");
+            c.extend((psv.len() as u32).to_le_bytes());
+            c.extend(psv);
+            c
+        };
+        let size = |info| group_size(&larp_shader::Container::parse(&container(info)).expect("a container"));
+        assert_eq!(size(52), Some([8, 8, 1]));
+        assert_eq!(size(48), Some([8, 8, 1]));
+        assert_eq!(size(36), None);
+
+        // Each source declares a group the listed factors divide, and takes its place
+        // from the thread's number alone: neither from the group's nor from the host's group base.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        for (hash, times) in MERGED {
+            let path = dir.join(format!("{hash:016x}.compute.hlsl"));
+            let text = std::fs::read_to_string(&path).expect("the source of a listed program");
+            let code: String =
+                text.lines().map(|l| l.split("//").next().unwrap_or_default()).collect::<Vec<_>>().join("\n");
+            let threads = code.split("[numthreads(").nth(1).and_then(|r| r.split(')').next()).expect("numthreads");
+            let threads: Vec<u32> = threads.split(',').map(|n| n.trim().parse().expect("a number")).collect();
+            assert!((0..3).all(|d| threads[d] % times[d] == 0), "{hash:016x}: {threads:?} by {times:?}");
+            assert!(code.contains("SV_DispatchThreadID"), "{hash:016x}");
+            for other in ["SV_GroupID", "SV_GroupThreadID", "SV_GroupIndex", "groupshared"] {
+                assert!(!code.contains(other), "{hash:016x} reads {other}");
+            }
+        }
+    }
+
+    #[test]
+    fn active_drops_replacements_the_host_cannot_run() {
+        use super::{TEST_HOST, WAVE32_ONLY, WAVE7_NVIDIA};
+        struct Restore(Option<(bool, u32)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TEST_HOST.set(self.0);
+            }
+        }
+        let file = || File {
+            path: std::path::PathBuf::from("replacement.compute.dxil"),
+            bytes: vec![1],
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            interface: None,
+            heap: false,
+            cbvs: Vec::new(),
+            srvs: Vec::new(),
+            srv_shift_dword: None,
+            tsrvs: Vec::new(),
+            tsrv_shift_dword: None,
+            tuavs: Vec::new(),
+            tuav_shift_dword: None,
+        };
+        let other = 0x1111_2222_3333_4444;
+        let mut files = std::collections::HashMap::new();
+        for hash in WAVE32_ONLY.into_iter().chain([other]) {
+            files.insert((ReplacementHash(hash), "compute"), file());
+        }
+        let folder = Replacements { files, shadow_od: OnceLock::new(), skipped: Vec::new() };
+        let seen = |hash| folder.active((ReplacementHash(hash), "compute"), false).is_some();
+
+        let _restore = Restore(TEST_HOST.replace(Some((true, 32))));
+        assert!(WAVE32_ONLY.into_iter().all(seen));
+        TEST_HOST.set(Some((false, 64)));
+        assert!(!seen(WAVE7_NVIDIA));
+        assert!(WAVE32_ONLY.into_iter().filter(|&h| h != WAVE7_NVIDIA).all(seen));
+        TEST_HOST.set(Some((false, 16)));
+        assert!(!WAVE32_ONLY.into_iter().any(seen));
+        assert!(seen(other));
+        TEST_HOST.set(Some((true, 0)));
+        assert!(!WAVE32_ONLY.into_iter().any(seen));
+        assert!(seen(other));
+    }
+
+    #[test]
+    fn paired_groups_are_two_waves_of_the_code_in_use() {
+        use super::{PAIRED, paired_as_listed};
+        const GATHER: &str = "2dc364df5d3278b8";
+        let console = Some([8, 4, 1]);
+        assert!(paired_as_listed(GATHER, console, || Some([8, 8, 1])));
+        // Its translation or an older file, and a container that does not say.
+        assert!(!paired_as_listed(GATHER, console, || console));
+        assert!(!paired_as_listed(GATHER, console, || None));
+        assert!(!paired_as_listed(GATHER, Some([8, 8, 1]), || panic!("read")));
+        // A program not listed is not even read.
+        assert!(!paired_as_listed("940c2635dc1312f4", console, || panic!("read")));
+
+        // Each source declares the group of a pair and looks for it in the bit the host sets.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let bit = crate::indirect::PAIRED_BASE.trailing_zeros();
+        for hash in PAIRED {
+            let path = dir.join(format!("{hash:016x}.compute.hlsl"));
+            let text = std::fs::read_to_string(&path).expect("the source of a listed program");
+            let code: String =
+                text.lines().map(|l| l.split("//").next().unwrap_or_default()).collect::<Vec<_>>().join("\n");
+            assert!(code.contains("[WaveSize(32)]\n[numthreads(8, 8, 1)]"), "{hash:016x}");
+            assert!(code.contains(&format!("PAIRED_SHIFT = {bit}u;")), "{hash:016x}");
+            assert!(!code.contains("groupshared"), "{hash:016x}");
+        }
+    }
+
+    #[test]
+    fn kill_switch_is_zero_or_off_unless_such_a_folder_exists() {
+        use super::kill_switch;
+        use std::ffi::OsStr;
+        let none = |_: &std::path::Path| false;
+        for v in ["0", "off", "OFF", "Off"] {
+            assert!(kill_switch(Some(OsStr::new(v)), none), "{v}");
+            assert!(!kill_switch(Some(OsStr::new(v)), |_| true), "{v} as a folder");
+        }
+        for v in ["1", "", "shader-replace", "C:\\packs\\0", "no"] {
+            assert!(!kill_switch(Some(OsStr::new(v)), none), "{v}");
+        }
+        assert!(!kill_switch(None, none));
+    }
+
+    #[test]
+    fn empty_replacements_have_the_identity_rt_opt_reads_as_off() {
+        let folder = Replacements { files: std::collections::HashMap::new(), shadow_od: OnceLock::new(), skipped: Vec::new() };
+        assert_eq!(folder.identity(false), *blake3::hash(&0u64.to_le_bytes()).as_bytes());
+        assert_eq!(folder.identity(true), *blake3::hash(&0u64.to_le_bytes()).as_bytes());
+    }
+
+    // The switch must name every program with the steady edge and no other.
+    #[test]
+    fn steady_shadow_edges_name_the_sources() {
+        use super::{STEADY_SHADOW_EDGES, title_shadow_edges};
+        use std::ffi::OsStr;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut sources: Vec<u64> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "hlsl"))
+            .filter(|p| std::fs::read_to_string(p).is_ok_and(|text| text.contains("bool edge_pair(")))
+            .map(|p| {
+                let name = p.file_name().unwrap().to_str().unwrap().to_owned();
+                u64::from_str_radix(name.strip_suffix(".compute.hlsl").unwrap(), 16).unwrap()
+            })
+            .collect();
+        sources.sort_unstable();
+        assert_eq!(sources, STEADY_SHADOW_EDGES);
+        for (value, off) in [(None, false), (Some("1"), false), (Some(""), false), (Some("0"), true), (Some("OFF"), true)] {
+            assert_eq!(title_shadow_edges(value.map(OsStr::new)), off, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn skip_list_parses_and_skips_individual_hashes() {
+        use super::{TEST_HOST, WAVE32_ONLY, parse_skip_list};
+        use std::ffi::OsStr;
+        struct Restore(Option<(bool, u32)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TEST_HOST.set(self.0);
+            }
+        }
+        assert!(parse_skip_list(None).is_empty());
+        assert!(parse_skip_list(Some(OsStr::new(" ,  , "))).is_empty());
+        let parsed = parse_skip_list(Some(OsStr::new(
+            " 8bbcbda6008eaa37, 0x6318F669E4F17D65 , 0X0000CAED66EEA3B1, 0x, invalid, 8bbcbda6008eaa37, 1234, ",
+        )));
+        assert_eq!(parsed, vec![0x0000_caed_66ee_a3b1, 0x6318_f669_e4f1_7d65, 0x8bbc_bda6_008e_aa37]);
+
+        // read_with_skip normalizes an unsorted/duplicate skip list so binary_search stays valid.
+        let tmp = std::env::temp_dir().join(format!(
+            "larp-skip-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&tmp).unwrap();
+        let read_skipped = super::read_with_skip(
+            &tmp,
+            false,
+            vec![0x8bbc_bda6_008e_aa37, 0x0000_caed_66ee_a3b1, 0x8bbc_bda6_008e_aa37],
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&tmp).unwrap();
+        assert_eq!(read_skipped.skipped, vec![0x0000_caed_66ee_a3b1, 0x8bbc_bda6_008e_aa37]);
+
+        let skipped_a = ReplacementHash(0x8bbc_bda6_008e_aa37);
+        let skipped_b = ReplacementHash(0x6318_f669_e4f1_7d65);
+        let kept = ReplacementHash(WAVE32_ONLY[0]);
+        let files = [
+            ((skipped_a, "compute"), test_file(1)),
+            ((skipped_b, "pixel"), test_file(2)),
+            ((kept, "compute"), test_file(3)),
+            (SHADOW, test_file(4)),
+        ]
+        .into();
+        let _restore = Restore(TEST_HOST.replace(Some((true, 32))));
+        let without_skip = Replacements {
+            files: [
+                ((skipped_a, "compute"), test_file(1)),
+                ((skipped_b, "pixel"), test_file(2)),
+                ((kept, "compute"), test_file(3)),
+                (SHADOW, test_file(4)),
+            ]
+            .into(),
+            shadow_od: OnceLock::new(),
+            skipped: Vec::new(),
+        };
+        let mut skipped = vec![skipped_a.0, skipped_b.0, SHADOW.0.0];
+        skipped.sort_unstable();
+        let with_skip = Replacements { files, shadow_od: OnceLock::new(), skipped };
+        assert!(with_skip.active((skipped_a, "compute"), false).is_none());
+        assert!(with_skip.active((skipped_b, "pixel"), false).is_none());
+        assert!(with_skip.active(SHADOW, true).is_none());
+        assert!(!with_skip.needs_sidecar(SHADOW, true));
+        assert!(with_skip.active((kept, "compute"), false).is_some());
+        assert_ne!(with_skip.identity(false), without_skip.identity(false));
+        let only_kept = Replacements {
+            files: [((kept, "compute"), test_file(3))].into(),
+            shadow_od: OnceLock::new(),
+            skipped: Vec::new(),
+        };
+        assert_eq!(with_skip.identity(false), only_kept.identity(false));
+        assert_eq!(with_skip.identity(true), only_kept.identity(true));
+    }
+
+    #[test]
+    fn host_allows_across_amd_intel_and_nvidia() {
+        use super::{WAVE32_ONLY, WAVE7_NVIDIA, host_allows};
+        let w8_12 = [
+            0x1171_43a2_78e9_a631,
+            0x11bb_ed94_ee7a_3243,
+            0x488b_12f5_81b3_7bfc,
+            0x731a_3917_1b56_8298,
+            0x8cb2_7ccf_2d50_c606,
+            0x922e_1d0e_e1e1_9a85,
+            0xbe6c_e5d8_49d5_1127,
+        ];
+        for hash in w8_12 {
+            assert!(WAVE32_ONLY.contains(&hash), "{hash:016x} missing from WAVE32_ONLY");
+            // NVIDIA Wave32
+            assert!(host_allows(hash, true, 32), "{hash:016x} on NVIDIA");
+            // AMD RDNA Wave32/64
+            assert!(host_allows(hash, false, 64), "{hash:016x} on AMD RDNA");
+            // Intel Arc reporting narrow waves (< 32)
+            assert!(!host_allows(hash, false, 16), "{hash:016x} on Intel Arc 16");
+            assert!(!host_allows(hash, false, 8), "{hash:016x} on Intel Arc 8");
+            assert!(!host_allows(hash, false, 0), "{hash:016x} on unknown host");
+        }
+        // Wave 7 stays NVIDIA-only even on RDNA Wave64.
+        assert!(host_allows(WAVE7_NVIDIA, true, 32));
+        assert!(!host_allows(WAVE7_NVIDIA, false, 64));
+        assert!(!host_allows(WAVE7_NVIDIA, false, 32));
+        assert!(!host_allows(WAVE7_NVIDIA, false, 16));
+    }
 
     #[test]
     fn facial_rig_requires_wave64_on_wine_and_the_portable_heap_layout() {
@@ -1826,163 +2733,21 @@ mod tests {
     }
 
     #[test]
-    fn packaged_road_needs_the_portable_heap_layout_and_the_whole_bias() {
-        assert!(super::road_supported(999_999, 606_783, true));
-        for (null, heap_view, whole) in [
-            (999_999, 606_783, false),
-            (2_097_151, 1_703_935, true),
-            (999_999, 606_782, true),
-            // Half published, and not told at all.
-            (999_999, 1, true),
-            (0, 1, true),
-        ] {
-            assert!(!super::road_supported(null, heap_view, whole));
+    fn shadow_guard_requires_native_blackwell_and_an_affected_driver() {
+        let name = "NVIDIA GeForce RTX 5070 Ti";
+        let umd = |revision: u64| (32u64 << 48) | (16u64 << 16) | revision;
+        for (revision, expected) in [(1599, false), (1600, true), (1692, true), (2099, true), (2100, false)] {
+            assert_eq!(needs_shadow_od(0x10de, false, name, || Some(umd(revision))), expected);
         }
-        for (key, digest) in super::ROADS {
-            let mut bytes = vec![0; 32];
-            assert!(!super::packaged_road(*key, &bytes[..8]));
-            assert!(!super::packaged_road(*key, &bytes));
-            bytes[4..20].copy_from_slice(digest);
-            assert!(super::packaged_road(*key, &bytes));
-            assert!(!super::packaged_road((key.0, "compute"), &bytes));
+        assert!(!needs_shadow_od(0x10de, false, name, || None));
+        assert!(!needs_shadow_od(0x10de, false, name, || Some((15 << 16) | 9144)));
+        assert!(!needs_shadow_od(0x10de, true, name, || panic!("Wine")));
+        assert!(!needs_shadow_od(0x1002, false, name, || panic!("AMD")));
+        for other in ["RTX 4090", "Quadro RTX 5000", "RTX 5000 Ada Generation", "RTX 500", "RTX 50000"] {
+            assert!(!needs_shadow_od(0x10de, false, other, || panic!("{other}")));
         }
-    }
-
-    /// The selection and the warm manifest agree in each configuration, and a
-    /// file of the player's own is always used. The layout and the sampler
-    /// options are the process's: each case in a child of its own.
-    #[test]
-    fn packaged_road_selection_and_identity_follow_the_host() {
-        const CHILD: &str = "LARP_TEST_PACKAGED_ROAD";
-        // The null slot, texture_sharpness, manual_mip_bias, LARP_MIP_BIAS, used.
-        let cases = [
-            (999_999, 0, None, None, true),
-            (2_097_151, 0, None, None, false),
-            (999_999, 1, None, None, false),
-            (999_999, 2, None, None, false),
-            (999_999, 0, Some(0.0), Some("auto"), true),
-            (999_999, 0, Some(-0.5), None, false),
-            (999_999, 0, None, Some("-0.5"), false),
-        ];
-        let Ok(case) = std::env::var(CHILD) else {
-            for (n, case) in cases.iter().enumerate() {
-                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-                child.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"]);
-                child.env(CHILD, n.to_string()).env_remove(crate::mip_bias::SWITCH);
-                if let Some(value) = case.3 {
-                    child.env(crate::mip_bias::SWITCH, value);
-                }
-                let output = child.output().unwrap();
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                assert!(
-                    output.status.success() && stdout.contains("1 passed;"),
-                    "{case:?}: {stdout}{}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            return;
-        };
-        let (null, sharpness, manual, _, used) = cases[case.parse::<usize>().unwrap()];
-        crate::descriptor::translate_as_host(null);
-        crate::sampler::ask_texture_sharpness(sharpness);
-        crate::sampler::ask_manual_mip_bias(manual);
-        for (key, digest) in super::ROADS {
-            let folder = |packaged: Option<bool>| {
-                let mut files = std::collections::HashMap::from([((ReplacementHash(42), "pixel"), test_file(4))]);
-                if let Some(packaged) = packaged {
-                    let mut file = test_file(0);
-                    file.bytes = vec![7; 32];
-                    if packaged {
-                        file.bytes[4..20].copy_from_slice(digest);
-                    }
-                    files.insert(*key, file);
-                }
-                Replacements { files, shadow_od: OnceLock::new() }
-            };
-            let without = folder(None).identity(false);
-            assert_eq!(folder(Some(true)).active(*key, false).is_some(), used);
-            assert_eq!(folder(Some(true)).identity(false) != without, used);
-            assert!(folder(Some(false)).active(*key, false).is_some());
-            assert_ne!(folder(Some(false)).identity(false), without);
-        }
-    }
-
-    /// `larp translate` without a device or a layout: looking a replacement up
-    /// opens no device and tells the translator nothing, whatever the folder
-    /// holds. The folder, the layout and the device are the process's: each
-    /// case in a child of its own.
-    #[test]
-    fn replacement_lookup_asks_no_device_and_changes_no_limit() {
-        const CHILD: &str = "LARP_TEST_REPLACEMENT_LOOKUP";
-        // The file for the road program (none, ours, the player's own), the layout told, used.
-        let cases = [
-            (None, None, false),
-            (Some(true), None, false),
-            (Some(false), None, true),
-            (Some(true), Some(999_999), true),
-            (Some(true), Some(2_097_151), false),
-        ];
-        let Ok(case) = std::env::var(CHILD) else {
-            for (n, case) in cases.iter().enumerate() {
-                let output = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
-                    .env(CHILD, n.to_string())
-                    .env_remove(crate::mip_bias::SWITCH)
-                    .output()
-                    .unwrap();
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                assert!(
-                    output.status.success() && stdout.contains("1 passed;"),
-                    "{case:?}: {stdout}{}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            return;
-        };
-        let (packaged, layout, used) = cases[case.parse::<usize>().unwrap()];
-        crate::sampler::ask_texture_sharpness(0);
-        if let Some(null) = layout {
-            crate::descriptor::translate_as_host(null);
-        }
-        let (key, digest) = super::ROADS[0];
-        let mut files = std::collections::HashMap::new();
-        if let Some(packaged) = packaged {
-            let mut file = test_file(0);
-            file.bytes = vec![7; 32];
-            if packaged {
-                file.bytes[4..20].copy_from_slice(&digest);
-            }
-            files.insert(key, file);
-        }
-        assert!(super::FOLDER.set(Ok(Replacements { files, shadow_od: OnceLock::new() })).is_ok());
-        let told = || {
-            use larp_shader::emit;
-            (emit::view_heap_limit(), emit::view_title_limit(), emit::settings_generation())
-        };
-        let before = told();
-        assert_eq!((before.0, before.1 != 0), (layout.unwrap_or(0), layout.is_some()));
-        let hash = key.0.to_string();
-        assert_eq!(super::has(&hash, key.1), used);
-        let mut host = larp_shader::emit::host::stub_ps();
-        super::apply(&hash, key.1, &mut host);
-        super::untranslated(&hash, key.1);
-        super::identity();
-        assert_eq!(told(), before);
-        assert!(!crate::host::hardware_host_attempted());
-        assert!(!crate::vendor::selected());
-    }
-
-    /// The game's first lookup of any program waits for the probe, before the
-    /// bindings are chosen: with it after, a thread could see one limit of the
-    /// two, choose the translation's bindings and get the replacement's code.
-    #[test]
-    fn the_game_settles_the_view_heap_before_the_first_lookup() {
-        let source = include_str!("pipeline.rs");
-        let body = source.split_once("fn translated_slow(").unwrap().1.split_once("\n    }").unwrap().0;
-        let at = |call: &str| body.find(call).unwrap_or_else(|| panic!("missing {call}"));
-        let probe = at("crate::descriptor::host::probe_view_limit();");
-        for lookup in ["replacement_abi(", "untranslated(", "replace("] {
-            assert!(probe < at(lookup), "{lookup}");
+        for model in ["RTX 5060 Ti", "RTX 5070TI", "RTX 5090 Laptop GPU", "RTX PRO 6000 Blackwell"] {
+            assert!(needs_shadow_od(0x10de, false, model, || Some(umd(1692))));
         }
     }
 
@@ -1990,40 +2755,6 @@ mod tests {
         std::env::var_os("LARP_SHADER_REPLACE").map(std::path::PathBuf::from).unwrap_or_else(|| {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/vodka-win64/shader-replace")
         })
-    }
-
-    #[test]
-    fn legacy_tiles_require_an_exact_digest_even_for_same_size_shadows() {
-        for &(size, digest) in super::LEGACY_TILE_DXIL {
-            assert!(blake3::Hash::from_hex(digest).is_ok());
-            assert!(!super::legacy_tile_dxil(&vec![0; size]));
-        }
-    }
-
-    // Real release fixtures stay outside the source tree. Check every
-    // reader independently so a working writer check cannot mask a gap.
-    #[test]
-    #[ignore = "set VODKA_LEGACY_SHADER_REPLACE_DIR to the v0.8.1 shader-replace folder"]
-    fn legacy_tile_pack_is_rejected_even_for_an_explicit_override() {
-        let dir = std::path::PathBuf::from(std::env::var_os("VODKA_LEGACY_SHADER_REPLACE_DIR").unwrap());
-        for bundled in [true, false] {
-            let error = super::read(&dir, bundled).err().expect("legacy pack accepted");
-            assert!(error.contains(&dir.display().to_string()));
-            assert!(error.contains("8-bit") && error.contains("9-bit") && error.contains("vodka.exe"));
-            assert!(error.contains("b8f3f7979d6bbc50.compute.dxil"));
-            assert!(error.contains(super::SHADOW_OD_PATH));
-            assert_eq!(error.matches(".compute.dxil").count(), 17, "{error}");
-        }
-    }
-
-    #[test]
-    #[ignore = "requires the unpacked v0.9.0 release or LARP_SHADER_REPLACE"]
-    fn wide_tile_pack_is_accepted() {
-        let dir = packaged_dir();
-        let pack = super::read(&dir, true).unwrap();
-        assert!(pack.files.contains_key(&super::SHADOW));
-        assert!(pack.files.contains_key(&(ReplacementHash(0xb8f3_f797_9d6b_bc50), "compute")));
-        assert!(!super::legacy_tile_dxil(&std::fs::read(dir.join(super::SHADOW_OD_PATH)).unwrap()));
     }
 
     // #1107: verify the actual DXIL and its fixed bindings even on a
@@ -2058,9 +2789,7 @@ mod tests {
         let replacements = super::read(&dir, true).expect("read packaged shader replacements");
         let selected = |revision| {
             let umd = (32u64 << 48) | (16u64 << 16) | revision;
-            crate::vendor::HostPolicy::defaults(
-                crate::vendor::Vendor::Nvidia, 0, "NVIDIA GeForce RTX 5060 Ti", false, || Some(umd),
-            ).shadow_od
+            needs_shadow_od(0x10de, false, "NVIDIA GeForce RTX 5060 Ti", || Some(umd))
         };
         let name = "191ecaed66eea3b1.compute.dxil";
         let guarded = replacements.active(SHADOW, selected(1692));
@@ -2070,7 +2799,7 @@ mod tests {
         // selection logic. A stale allowlist must fail the structured case.
         match normal.bytes.len() {
             40_636 => {
-                assert_eq!(normal.bytes[4..20], 0xafb9f26464b907de1f591591debda60bu128.to_be_bytes());
+                assert_eq!(normal.bytes[4..20], 0x81e6d9bcb4e0885803ea1292e87484a3u128.to_be_bytes());
                 assert_eq!(guarded.expect("structured shader").path, normal.path);
                 assert_eq!(replacements.identity(selected(1692)), replacements.identity(selected(2147)));
                 assert!(replacements.shadow_od.get().is_none());
@@ -2090,6 +2819,16 @@ mod tests {
                 }
                 assert_ne!(replacements.identity(selected(1692)), replacements.identity(selected(2147)));
                 check_rejected_shadow_variants(&normal.bytes, name);
+            }
+            // The steadied edge: the drivers above have not compiled its -O3 build
+            // yet, so it is no known build and they get the -Od one.
+            37_668 => {
+                assert_eq!(normal.bytes[4..20], 0x7c238accad5303d284711735eb6c25a8u128.to_be_bytes());
+                let guarded = guarded.expect("load the -Od build");
+                assert_eq!(guarded.path, dir.join("nvidia-od").join(name));
+                assert_eq!(guarded.bytes.len(), 102_428);
+                assert_eq!(guarded.bytes[4..20], 0xa046dc28d86df555d17b3eab0603661au128.to_be_bytes());
+                assert_ne!(replacements.identity(selected(1692)), replacements.identity(selected(2147)));
             }
             size => panic!("unexpected shadow fixture ({size} bytes), verify compiler version"),
         }
@@ -2132,7 +2871,78 @@ mod tests {
             tsrvs: Vec::new(),
             tsrv_shift_dword: None,
             tuavs: Vec::new(),
+            tuav_shift_dword: None,
             interface: None,
+        }
+    }
+
+    #[test]
+    fn replacement_tsrvs_share_one_root_parameter_on_compute_and_graphics() {
+        let mut file = test_file(1);
+        let text = (0..27).map(|t| format!("{t} 1 {} tex2d\n", 30 - t)).collect::<String>();
+        file.tsrvs = super::tsrvs_of(&text).unwrap().1;
+        for stage in [larp_shader::HwStage::Cs, larp_shader::HwStage::Ps] {
+            let mut host = crate::pipeline::cs_canon::shader(stage, 0);
+            file.install_tables(&mut host, super::parse_bundle_tsrvs(Some("1")));
+            assert_eq!(host.table_srv_split(), (&[][..], file.tsrvs.as_slice()));
+            assert_eq!(host.bundle_range(), Some((0, 27)));
+            assert_eq!(host.root_dwords(), 1);
+
+            file.install_tables(&mut host, super::parse_bundle_tsrvs(None));
+            assert_eq!(host.table_srv_split(), (file.tsrvs.as_slice(), &[][..]));
+            assert_eq!(host.bundle_range(), None);
+            assert_eq!(host.root_dwords(), 27);
+        }
+    }
+
+    #[test]
+    fn replacement_tsrv_bundle_switch_matches_the_process_setting() {
+        let mut file = test_file(1);
+        file.tsrvs = super::tsrvs_of("0 0 5 tex2d\n1 2 3 bufu").unwrap().1;
+        let enabled = super::parse_bundle_tsrvs(std::env::var("LARP_REPLACE_TSRV_BUNDLE").ok().as_deref());
+        assert_eq!(file.tsrv_bundle(super::bundle_tsrvs()), if enabled { 2 } else { 0 });
+    }
+
+    #[test]
+    fn replacement_tsrvs_require_a_complete_ordered_range() {
+        let mut file = test_file(1);
+        let mut host = crate::pipeline::cs_canon::shader(larp_shader::HwStage::Cs, 0);
+        for regs in [vec![], vec![0], vec![1, 2], vec![0, 2], vec![0, 2, 1, 3], (0..=255).collect()] {
+            file.tsrvs = regs.iter().map(|&t| (t, 0, u32::from(t), 2)).collect();
+            host.promoted_bundle = 2; // Discard the translation's layout even with no sidecar.
+            file.install_tables(&mut host, true);
+            assert_eq!(host.promoted_bundle, 0);
+            assert_eq!(host.table_srv_split().0, file.tsrvs);
+            assert_eq!(host.root_dwords(), regs.len() as u32);
+        }
+    }
+
+    #[test]
+    fn replacement_bundle_preserves_raw_bias_fields_and_psv_bindings() {
+        use crate::pipeline::host::BundlePlan;
+        let mut file = test_file(1);
+        (file.tsrv_shift_dword, file.tsrvs) =
+            super::tsrvs_of("shift 7\n0 1 5 raw\n1 0 9 tex2du\n2 2 6 raw").unwrap();
+        file.tuavs = super::tuavs_of("0 2 8 rawu\n1 0 7 buf").unwrap().1;
+        file.validate_shifts().unwrap();
+        assert_eq!(file.raw_uav_shift_base(), 3);
+        let mut host = crate::pipeline::cs_canon::shader(larp_shader::HwStage::Cs, 0);
+        file.install_tables(&mut host, true);
+        assert_eq!(host.root_dwords(), 2); // One SRV and one UAV table.
+        assert_eq!(host.promoted_table_uavs, file.tuavs);
+        let (first, count) = host.bundle_range().unwrap();
+        let plan = BundlePlan::srvs(4, first, count, host.table_srv_split().1);
+        assert_eq!((plan.param, plan.count), (4, 3));
+        assert_eq!(plan.entries, [(0, 15, 1, 5, 11), (1, 0xff, 0, 9, 0x82), (2, 13, 2, 6, 11)]);
+
+        let binding = |kind, reg, shape| super::Binding {
+            kind, space: larp_shader::emit::PROMOTED_TABLE_SRV_SPACE,
+            lower: reg, upper: reg, resource_kind: Some(shape),
+        };
+        let valid = [binding(4, 0, 11), binding(3, 1, 2), binding(4, 2, 11), binding(7, 0, 11), binding(6, 1, 10)];
+        assert!(super::undeclared(&host, &valid).is_none());
+        for wrong in [binding(4, 1, 11), binding(3, 1, 10), binding(4, 3, 11)] {
+            assert!(super::undeclared(&host, &[wrong]).is_some());
         }
     }
 
@@ -2197,12 +3007,89 @@ mod tests {
             file.srv_shift_dword = Some(shift);
             file.srvs = roots;
             (file.tsrv_shift_dword, file.tsrvs) = super::tsrvs_of(tsrvs).unwrap();
-            file.tuavs = super::tuavs_of(tuavs).unwrap();
+            file.tuav_shift_dword = None;
+            (file.tuav_shift_dword, file.tuavs) = super::tuavs_of(tuavs).unwrap();
             assert!(file.validate_contract().is_ok());
             file.tsrvs[0].2 += 1;
             assert!(file.validate_contract().is_err());
             assert!(file.validate_sidecars(false).is_ok());
         }
+    }
+
+    /// The sky's stair-stepped blocks (#91): a `.tuavs` of v0.7.1 has every register and shape
+    /// right, and only the entries exchanged. The executable must not take it.
+    #[test]
+    fn a_fog_map_left_from_v071_is_refused() {
+        let (stem, [cbvs, srvs, tsrvs, _]) =
+            super::PROMOTIONS.iter().find(|(stem, _)| *stem == "d9978c76c746d809.compute").unwrap();
+        let mut file = test_file(1);
+        file.path = format!("{stem}.dxil").into();
+        file.cbvs = super::cbvs_of(cbvs).unwrap();
+        let (shift, roots) = super::srvs_of(srvs).unwrap();
+        (file.srv_shift_dword, file.srvs) = (Some(shift), roots);
+        (file.tsrv_shift_dword, file.tsrvs) = super::tsrvs_of(tsrvs).unwrap();
+        file.tuavs = [17, 21, 22, 20, 18, 19, 24, 23, 25].into_iter().enumerate().map(|(u, entry)| (u as u8, 1, entry, 2)).collect();
+        assert!(file.validate_contract().unwrap_err().contains("differ from the bundled shader"));
+        file.tuavs = (0..9).map(|u| (u, 1, 17 + u32::from(u), 2)).collect();
+        assert_eq!(file.validate_contract(), Ok(()));
+    }
+
+    /// Fog and clouds are put together by two programs on tiles side by side. Whatever table entry
+    /// both write has to hold the same kind of thing in both, light in three channels or one
+    /// number in four, or their tiles' edges show as blocks (#91). What each output holds is read
+    /// from the sources, where it goes from their `.tuavs`.
+    #[test]
+    fn both_fog_reconstructions_agree_on_what_each_target_holds() {
+        #[derive(Debug, PartialEq, Clone, Copy)]
+        enum Holds {
+            Light,
+            Number,
+        }
+        let targets = |source: &str, tuavs: &str| {
+            let registers: std::collections::HashMap<u8, u32> =
+                super::tuavs_of(tuavs).unwrap().1.into_iter().map(|(u, slot, entry, _)| (u, u32::from(slot) << 16 | entry)).collect();
+            let mut out = std::collections::BTreeMap::new();
+            for line in source.lines().map(str::trim) {
+                let Some((register, rest)) = line.strip_prefix('u').and_then(|l| l.split_once("[uint2(")) else { continue };
+                let Some(value) = rest.split_once("] = float4(").and_then(|(_, v)| v.strip_suffix(");")) else { continue };
+                let value: Vec<_> = value.split(", ").collect();
+                assert_eq!(value.len(), 4, "{line}");
+                let register: u8 = register.parse().unwrap();
+                let constant = value.iter().all(|v| !v.starts_with('v'));
+                let holds = if value.iter().all(|v| *v == value[0]) { Holds::Number } else { Holds::Light };
+                let before = out.insert(registers[&register], (!constant).then_some(holds));
+                assert!(before.is_none(), "u{register} and another go to one place");
+            }
+            out
+        };
+        macro_rules! fog {
+            ($hash:literal, $tuavs:expr) => {
+                targets(include_str!(concat!("../../../shaders/replace/", $hash, ".compute.hlsl")), $tuavs)
+            };
+        }
+        let whole_map = include_str!("../../../shaders/replace/d9978c76c746d809.compute.tuavs");
+        let whole = fog!("d9978c76c746d809", whole_map);
+        let plain = fog!("982f3cccd5c04294", include_str!("../../../shaders/replace/982f3cccd5c04294.compute.tuavs"));
+        assert_eq!((whole.len(), plain.len()), (9, 7));
+        let differ = |whole: &std::collections::BTreeMap<u32, Option<Holds>>| {
+            plain.iter().filter(|(at, held)| held.is_some_and(|held| whole.get(at).is_some_and(|w| w.is_some_and(|w| w != held)))).count()
+        };
+        assert_eq!(differ(&whole), 0, "{whole:?}\n{plain:?}");
+        // What was shipped up to v0.7.1 does not pass.
+        let before = "0 1 17 tex2d\n1 1 21 tex2d\n2 1 22 tex2d\n3 1 20 tex2d\n4 1 18 tex2d\n5 1 19 tex2d\n6 1 24 tex2d\n7 1 23 tex2d\n8 1 25 tex2d\n";
+        assert_eq!(differ(&fog!("d9978c76c746d809", before)), 4);
+    }
+
+    // Over 64 root DWORDs the pipeline would fall back to a slow layout.
+    #[test]
+    fn coloured_shadow_fits_the_root_signature() {
+        let (_, [cbvs, srvs, tsrvs, tuavs]) =
+            super::PROMOTIONS.iter().find(|(stem, _)| *stem == "ab5455fc6abb804f.compute").unwrap();
+        let views = super::cbvs_of(cbvs).unwrap().len() + super::srvs_of(srvs).unwrap().1.len();
+        assert!(!super::tuavs_of(tuavs).unwrap().1.is_empty());
+        // Twelve of user data, the list of table 1's views, one table for the UAVs.
+        let dwords = 12 + 1 + 1 + 2 * views + super::tsrvs_of(tsrvs).unwrap().1.len();
+        assert!(dwords <= larp_shader::emit::ROOT_SIGNATURE_DWORDS as usize, "{dwords}");
     }
 
     #[test]
@@ -2231,6 +3118,7 @@ mod tests {
         let folder = |base, od: Option<u8>| Replacements {
             files: [(SHADOW, file(base)), (pixel, file(3)), (other, file(4))].into(),
             shadow_od: od.map_or_else(OnceLock::new, |byte| OnceLock::from(Some(file(byte)))),
+            skipped: Vec::new(),
         };
         let mut portable = folder(1, None);
         let without_face = portable.identity(false);
@@ -2239,10 +3127,17 @@ mod tests {
             portable.identity(false) != without_face,
             portable.active(super::FACE_RIG, false).is_some()
         );
+        for edge in [0xab54_55fc_6abb_804f, 0x922e_1d0e_e1e1_9a85, 0xbe6c_e5d8_49d5_1127].map(|hash| (ReplacementHash(hash), "compute")) {
+            let mut translated = folder(1, None);
+            translated.files.insert(edge, file(5));
+            assert_eq!(translated.active(edge, false).unwrap().bytes, [5]);
+            assert!(translated.active(edge, true).is_none(), "{:016x}", edge.0.0);
+            assert_eq!(translated.identity(true), folder(1, None).identity(true));
+        }
         let mut structured = folder(1, None);
         let base = structured.files.get_mut(&SHADOW).unwrap();
         base.bytes.resize(40_636, 0);
-        base.bytes[4..20].copy_from_slice(&super::STRUCTURED_SHADOW);
+        base.bytes[4..20].copy_from_slice(&0x81e6d9bcb4e0885803ea1292e87484a3u128.to_be_bytes());
         assert!(std::ptr::eq(
             structured.active(SHADOW, true).unwrap(),
             structured.active(SHADOW, false).unwrap()
@@ -2272,61 +3167,14 @@ mod tests {
     }
 
     #[test]
-    fn material_masks_are_left_out_only_where_raw_reflections_are_asked_for() {
-        const CASE: &str = "LARP_TEST_RAW_MATERIAL";
-        let Ok(case) = std::env::var(CASE) else {
-            // The switch, Ray Reconstruction, and whether the run has raw reflections.
-            for case in ["0 1 0", "1 0 0", "1 1 1", "1 1 ends 1"] {
-                let mut word = case.split(' ');
-                let output = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
-                    .env(CASE, case)
-                    .env("LARP_RR_RAW", word.next().unwrap())
-                    .env("LARP_RR", word.next().unwrap())
-                    .env_remove("LARP_UPSCALER")
-                    .output()
-                    .unwrap();
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                assert!(output.status.success() && stdout.contains("1 passed;"), "{case}: {stdout}");
-            }
-            return;
-        };
-        let raw = case.ends_with('1');
-        let other = (ReplacementHash(42), "compute");
-        let with = Replacements {
-            files: [(super::RAW_MATERIAL, test_file(7)), (other, test_file(4))].into(),
-            shadow_od: OnceLock::new(),
-        };
-        let without = Replacements { files: [(other, test_file(4))].into(), shadow_od: OnceLock::new() };
-        assert_eq!(crate::rrraw::requested(), raw);
-        assert_eq!(with.active(super::RAW_MATERIAL, false).is_none(), raw);
-        assert_eq!(with.active(other, false).unwrap().bytes, [4]);
-        assert_eq!(with.identity(false) == without.identity(false), raw);
-        // One that was armed keeps its programs, and their keys, when raw reflections end in it:
-        // the title's own pipelines then run, made without the replacement from the start.
-        if raw && case.contains("ends") {
-            use crate::rrraw::{ArmReport, TitleMode, arm, armed, frame_reset};
-            assert!(arm(ArmReport { sites: ArmReport::ALL_SITES, hooks: 0, title: TitleMode::Beer, reason: "ok" }));
-            let before = with.identity(false);
-            crate::rrraw::state::stand_down("a test");
-            assert!(armed() && with.active(super::RAW_MATERIAL, false).is_none());
-            assert!(crate::rrraw::state::frame_begins(true) && frame_reset() && !armed());
-            assert!(crate::rrraw::requested() && with.active(super::RAW_MATERIAL, false).is_none());
-            assert_eq!(with.identity(false), before);
-            return;
-        }
-        // A run that could not be armed uses it again, and its key says so.
-        crate::rrraw::decline();
-        assert_eq!(with.active(super::RAW_MATERIAL, false).unwrap().bytes, [7]);
-        assert_ne!(with.identity(false), without.identity(false));
-    }
-
-    #[test]
     fn retired_replacements_match_whole_names_only() {
         assert!(retired("adc5c689b0552cc2.mesh.dxil"));
         assert!(retired("b7a81f5b96f4ca93.mesh.views"));
         assert!(retired("6697dff15287e544.compute.dxil"));
         assert!(!retired("6697dff15287e544.pixel.dxil"));
+        assert!(retired("5630e9f88a7bf24d.pixel.dxil"));
+        assert!(retired("5630e9f88a7bf24d.pixel.cbvs"));
+        assert!(!retired("5630e9f88a7bf24d.compute.dxil"));
         assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
         assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
         assert!(!retired("0000caed66eea3b1.compute.dxil"));
@@ -2345,15 +3193,32 @@ mod tests {
 
     #[test]
     fn a_tuavs_sidecar_declares_table_uavs() {
-        let text = "# outputs\n0 1 16 tex2d\n1 1 17 tex2du # packed\n\n2 0 3 tex3d\n3 1 20 tex2darray\n";
-        assert_eq!(super::tuavs_of(text), Ok(vec![(0, 1, 16, 2), (1, 1, 17, 0x82), (2, 0, 3, 4), (3, 1, 20, 7)]));
+        let text = "# outputs\nshift 7\n0 1 16 tex2d\n1 1 17 tex2du # packed\n\n2 0 3 tex3d\n3 1 20 tex2darray\n4 0 5 buf\n5 0 6 bufu\n6 0 7 raw\n7 0 8 rawu\n";
+        assert_eq!(
+            super::tuavs_of(text),
+            Ok((
+                Some(7),
+                vec![
+                    (0, 1, 16, 2),
+                    (1, 1, 17, 0x82),
+                    (2, 0, 3, 4),
+                    (3, 1, 20, 7),
+                    (4, 0, 5, 10),
+                    (5, 0, 6, 0x8a),
+                    (6, 0, 7, 11),
+                    (7, 0, 8, 0x8b),
+                ]
+            ))
+        );
         for bad in [
             "",
             "# nothing\n",
             "0 1 16",
-            "0 1 16 raw",
             "0 1 16 texcube",
-            "0 1 16 buf",
+            "16 1 16 raw",
+            "16 1 16 rawu",
+            "shift 32\n0 1 16 raw",
+            "shift 7\nshift 8\n0 1 16 raw",
             "256 1 16 tex2d",
             "0 1 16 tex2d\n0 1 17 tex2d",
             "u0 1 16 tex2d",
@@ -2361,8 +3226,62 @@ mod tests {
             assert!(super::tuavs_of(bad).is_err(), "{bad:?}");
         }
         let lines = |n: u32| (0..n).map(|k| format!("{k} 1 {k} tex2d\n")).collect::<String>();
-        assert_eq!(super::tuavs_of(&lines(16)).map(|v| v.len()), Ok(16));
+        assert_eq!(super::tuavs_of(&lines(16)).map(|(_, v)| v.len()), Ok(16));
         assert!(super::tuavs_of(&lines(17)).is_err());
+    }
+
+    /// Wave 12B: a raw shadow version runs under the host pipeline's own root signature, so it is
+    /// taken only where its program runs as it was made beside (the replacement, or for the sun's
+    /// two blurs the translation) and only binds what that host declares.
+    #[test]
+    fn a_raw_version_binds_a_subset_of_its_programs_host() {
+        use larp_shader::emit::{HostShader, SLOT_SHIFTS, SLOT_TABLES};
+        let host = HostShader {
+            stage: larp_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: vec![super::UserData { index: 0, slot: 0, root: super::RootType::Constants, dword: 0 }],
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: vec![SLOT_TABLES, SLOT_SHIFTS],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
+        };
+        let srv = |t: u8| super::Binding {
+            kind: 4, space: super::ROOT_CBV_SPACE, lower: u32::from(t), upper: u32::from(t), resource_kind: Some(11),
+        };
+        let user = super::Binding { kind: 2, space: super::USER_DATA_SPACE, lower: 0, upper: 0, resource_kind: None };
+        let version = |replaced, bindings: Vec<super::Binding>| {
+            let mut file = test_file(7);
+            file.bindings = bindings;
+            super::RawVersion { file, replaced }
+        };
+        // No raw version: the program itself serves both ways.
+        assert_eq!(super::raw_pick(None, &host, true), Ok(None));
+        // Within the host's interface: taken, as made beside its program.
+        let fits = version(true, vec![user, srv(SLOT_TABLES), srv(SLOT_SHIFTS)]);
+        assert_eq!(super::raw_pick(Some(&fits), &host, true), Ok(Some(&[7u8][..])));
+        assert!(super::raw_pick(Some(&fits), &host, false).is_err(), "the translation in the replacement's place");
+        let blur = version(false, vec![user, srv(SLOT_TABLES)]);
+        assert!(super::raw_pick(Some(&blur), &host, false).is_ok_and(|code| code.is_some()));
+        assert!(super::raw_pick(Some(&blur), &host, true).is_err(), "a replacement where none was");
+        // A structure the host does not bind refuses it (and its group stays as before).
+        let more = version(true, vec![user, srv(SLOT_TABLES), srv(larp_shader::emit::sites::SLOT_RTAS + 1)]);
+        let why = super::raw_pick(Some(&more), &host, true).unwrap_err();
+        assert!(why.contains("not bound for it"), "{why}");
     }
 
     #[test]
@@ -2425,6 +3344,7 @@ mod tests {
             tsrvs: Vec::new(),
             tsrv_shift_dword: None,
             tuavs,
+            tuav_shift_dword: None,
         };
         let mut promoted_file = make_file("2dc364df5d3278b8.compute.dxil", vec![(128, 0, 0)], Vec::new());
         let plain_file = make_file("1111222233334444.compute.dxil", Vec::new(), Vec::new());
@@ -2441,6 +3361,7 @@ mod tests {
         let folder = Replacements {
             files: std::collections::HashMap::from([(promoted_key, promoted_file), (plain_key, plain_file)]),
             shadow_od: OnceLock::new(),
+            skipped: Vec::new(),
         };
         // With promotions disabled on this thread, the promoted replacement is cleanly
         // bypassed (`None`, zero refusals) while non-promoted replacements stay active.
@@ -2454,18 +3375,46 @@ mod tests {
             larp_shader::emit::promote_bindings_enabled()
         );
 
-        // Validate all 16 sidecar files for the 4 promoted replacements in `shaders/replace/`.
+        // Validate all sidecar files for the 10 full-promoted replacements in `shaders/replace/`.
         let replace_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-        for hash in ["2dc364df5d3278b8", "34fb51b8a0312e82", "940c2635dc1312f4", "f0c91b4d2578f5bf"] {
+        for hash in [
+            "117143a278e9a631",
+            "2dc364df5d3278b8",
+            "34fb51b8a0312e82",
+            "488b12f581b37bfc",
+            "731a39171b568298",
+            "8cb27ccf2d50c606",
+            "922e1d0ee1e19a85",
+            "940c2635dc1312f4",
+            "be6ce5d849d51127",
+            "f0c91b4d2578f5bf",
+        ] {
             let cbvs = super::read_cbvs(&replace_dir.join(format!("{hash}.compute.cbvs")))
                 .unwrap_or_else(|e| panic!("{hash}.cbvs: {e}"));
             let (_, srvs) = super::read_srvs(&replace_dir.join(format!("{hash}.compute.srvs")))
                 .unwrap_or_else(|e| panic!("{hash}.srvs: {e}"));
             let (_, tsrvs) = super::read_tsrvs(&replace_dir.join(format!("{hash}.compute.tsrvs")))
                 .unwrap_or_else(|e| panic!("{hash}.tsrvs: {e}"));
-            let tuavs = super::read_tuavs(&replace_dir.join(format!("{hash}.compute.tuavs")))
+            let (_, tuavs) = super::read_tuavs(&replace_dir.join(format!("{hash}.compute.tuavs")))
                 .unwrap_or_else(|e| panic!("{hash}.tuavs: {e}"));
             assert!(!cbvs.is_empty() && !srvs.is_empty() && !tsrvs.is_empty() && !tuavs.is_empty());
         }
+        // Also validate 11bbed94ee7a3243 (.cbvs + .tsrvs only).
+        let cbvs = super::read_cbvs(&replace_dir.join("11bbed94ee7a3243.compute.cbvs")).unwrap();
+        let (_, tsrvs) = super::read_tsrvs(&replace_dir.join("11bbed94ee7a3243.compute.tsrvs")).unwrap();
+        assert!(!cbvs.is_empty() && !tsrvs.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod beer_skip_tests {
+    #[test]
+    fn beer_skips_the_material_replacement_once() {
+        let mut skipped = vec![0x1, super::BEER_MATERIAL];
+        super::skip_for_beer(&mut skipped);
+        assert_eq!(skipped, vec![0x1, super::BEER_MATERIAL]);
+        let mut none = Vec::new();
+        super::skip_for_beer(&mut none);
+        assert_eq!(none, vec![0xf0c9_1b4d_2578_f5bf]);
     }
 }

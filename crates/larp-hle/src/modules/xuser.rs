@@ -1,3 +1,4 @@
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
 //! XUser: one offline local user, signed in, never a guest, with every
 //! privilege. Served as the user provider's objects from `QueryApiImpl`;
 //! adding a user completes through `xasync` like any other async call. No
@@ -219,14 +220,35 @@ extern "system" fn token_async(
     _: This,
     _: Handle,
     _options: u32,
-    _method: *const c_char,
+    method: *const c_char,
     url: *const c_char,
     _header_count: usize,
     _headers: *const c_void,
-    _body_size: usize,
-    _body: *const c_void,
+    body_size: usize,
+    body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    // Adapted from larp-more-better v0.7.0, GPL-3.0-or-later (862f596).
+    // Only borrow XSAPI's payload for a matching, bounded POST. The offline
+    // token result and the title's request remain untouched.
+    if super::achievements::enabled()
+        && !body.is_null()
+        && (1..=super::achievements::MAX_PAYLOAD_BYTES).contains(&body_size)
+        && !method.is_null()
+        && !url.is_null()
+    {
+        // SAFETY: the XUser contract supplies NUL-terminated method and URL strings.
+        let method = unsafe { std::ffi::CStr::from_ptr(method) };
+        if method.to_bytes().eq_ignore_ascii_case(b"POST")
+            // SAFETY: same caller-provided string contract as above.
+            && let Ok(url) = unsafe { std::ffi::CStr::from_ptr(url) }.to_str()
+            && super::achievements::is_achievements_update_url(url)
+        {
+            // SAFETY: XUser supplies body_size readable bytes for this call.
+            let bytes = unsafe { std::slice::from_raw_parts(body.cast::<u8>(), body_size) };
+            super::achievements::observe(bytes);
+        }
+    }
     tracing::debug!(
         url = text(url).unwrap_or_default(),
         "token and signature: offline"
@@ -322,3 +344,122 @@ static DEVICE_VTABLE: Methods<6> = Methods([
     register as *const (),        // 0x20 device association changed
     unregister as *const (),      // 0x28
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CStr;
+    use std::ptr::{null, null_mut};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn xsapi_observer_preserves_offline_result_and_only_records_valid_posts() {
+        // Title binding and the worker live for the process. Isolate them from
+        // other runtime tests, and exercise the real XUser -> store path.
+        const CHILD: &str = "LARP_TEST_ACHIEVEMENT_TOKEN";
+        if std::env::var_os(CHILD).is_none() {
+            for flag in [None, Some("0"), Some("on"), Some("1")] {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.env_remove("LARP_ACHIEVEMENTS");
+                if let Some(value) = flag {
+                    cmd.env("LARP_ACHIEVEMENTS", value);
+                }
+                let result = cmd
+                    .args(["--exact", std::thread::current().name().unwrap()])
+                    .env(
+                        CHILD,
+                        if flag == Some("1") {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        },
+                    )
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&result.stdout);
+                assert!(
+                    result.status.success() && stdout.contains("1 passed"),
+                    "{stdout}{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
+            return;
+        }
+        let enabled = std::env::var(CHILD).unwrap() == "enabled";
+        assert_eq!(super::super::achievements::enabled(), enabled);
+        let dir = std::env::temp_dir().join(format!("tequila-xsapi-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        crate::runtime::set_title(crate::runtime::Title {
+            id: 0x7952_987a,
+            storage: dir.join("storage"),
+            ..Default::default()
+        });
+        let request = |method: &CStr, url: &CStr, body: &[u8]| {
+            let original = body.to_vec();
+            let mut block = AsyncBlock {
+                queue: null(),
+                context: null_mut(),
+                callback: None,
+                internal: [0; 4],
+            };
+            assert_eq!(
+                token_async(
+                    &OBJECT,
+                    user(),
+                    0,
+                    method.as_ptr(),
+                    url.as_ptr(),
+                    0,
+                    null(),
+                    body.len(),
+                    body.as_ptr().cast(),
+                    &mut block
+                ),
+                S_OK
+            );
+            assert_eq!(
+                xasync::XAsyncGetStatus(&mut block, true),
+                FAILED_TO_GET_TOKEN
+            );
+            assert_eq!(
+                token_result(&OBJECT, &mut block, 0, null_mut(), null_mut(), null_mut()),
+                FAILED_TO_GET_TOKEN
+            );
+            assert_eq!(body, original);
+        };
+        let url = c"https://achievements.xboxlive.com/users/xuid(1)/achievements/scid/update";
+        let ignored =
+            br#"{"action":"progressUpdate","achievements":[{"id":"2","percentComplete":100}]}"#;
+        request(c"GET", url, ignored);
+        request(
+            c"POST",
+            c"https://example.com/users/xuid(1)/achievements/scid/update",
+            ignored,
+        );
+        // A body with a valid prefix at the cap must not be accepted by truncation.
+        let mut oversized = ignored.to_vec();
+        oversized.resize(crate::modules::achievements::MAX_PAYLOAD_BYTES + 1, b' ');
+        request(c"POST", url, &oversized);
+        request(
+            c"post",
+            url,
+            br#"{"action":"progressUpdate","achievements":[{"id":"1","percentComplete":100}]}"#,
+        );
+        let path = dir.join("achievements.json");
+        if !enabled {
+            assert!(!super::super::achievements::worker_started());
+            assert!(!path.exists());
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !path.exists() && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let saved = std::fs::read_to_string(path).unwrap();
+        assert!(saved.contains(r#""1": { "percent": 100"#), "{saved}");
+        assert!(!saved.contains(r#""2":"#), "{saved}");
+        assert!(saved.contains(r#""imported": true"#), "{saved}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

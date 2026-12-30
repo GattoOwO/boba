@@ -336,6 +336,18 @@ pub struct Capacities {
     /// bytes (three in the placer, one in the page allocation). No other
     /// code names the table.
     pub alias_page_table_uses: [(usize, [u8; 3]); 4],
+    /// The placer's loop that maps an aliased target, one
+    /// `XMemMapPhysicalPages` a page. At its head the two loads of a page's
+    /// number (r13: the target's indexes into the table, r15: which of
+    /// them, r11: the table) become the arguments for all of them (rsi: how
+    /// many); its call (rcx: the target's address) is ours; its jump back
+    /// goes. What the loop changes is loaded again behind it.
+    pub alias_map_numbers: Load,
+    pub alias_map_call: CallSite,
+    pub alias_map_again: Load,
+    /// What that call called: `(address, page number)`, maps the one page
+    /// and breaks if it cannot.
+    pub alias_map_page: usize,
     /// The budget of the block the back buffers are carved from
     /// (`tex_backbuffers_create_q`), Series S then Series X: the `mov
     /// eax/ecx, imm32` that loads it, its opcode byte and the stock value.
@@ -366,27 +378,6 @@ pub struct RangeAllocator {
     pub watermark: usize,
     pub head_a: usize,
     pub head_b: usize,
-}
-
-/// The reflections' two tile lists, for each of the title's three kinds of
-/// reflecting surface: one lists tiles by half-size texel, the other by
-/// pixel.
-#[derive(Debug, Clone, Copy)]
-pub struct ReflectionTiles {
-    /// The frame reset's callback that makes the reflections' textures and
-    /// buffers for the current quality level, each from the object its slot
-    /// holds. Traced at the screen's size (global illumination at ultra) the
-    /// reflections need one list, and the second slot gets the first's
-    /// buffer and view.
-    pub setup: Function,
-    /// Offsets in the image of the first list's slots and the second's: the
-    /// buffers, then their views.
-    pub slots: [(usize, usize); 2],
-}
-
-impl ReflectionTiles {
-    /// The kinds of surface, a pointer each in every set of slots.
-    pub const KINDS: usize = 3;
 }
 
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
@@ -491,46 +482,6 @@ pub struct RainHeightRange {
     /// heights), written only by the phase's update
     /// (`pass_rain_collision_update_view`).
     pub range_at: usize,
-}
-
-/// Fixed instance array and its sole append routine (#2700, @sanleesam #3217).
-#[derive(Debug, Clone, Copy)]
-pub struct InstanceList {
-    pub add: Function,
-    /// Start of the 32-byte records, relative to the image.
-    pub first: usize,
-    /// RVA of the next-record pointer immediately after the array.
-    pub end_at: usize,
-}
-
-/// The room of the record pool ([`RecordPool`]): where the title keeps its
-/// extent, laid out once behind the frame heaps of one memory region.
-#[derive(Debug, Clone, Copy)]
-pub struct RecordRoom {
-    /// The call of the function that lays the frame heaps out; the pool is
-    /// made from the extent after it returns.
-    pub laid_out: CallSite,
-    /// Offsets in the image: the records' address (u64) and their size in
-    /// bytes (u32).
-    pub records: usize,
-    pub bytes: usize,
-    /// The region's address and its size in bytes (u64 each). The records
-    /// are the last thing the title puts in it.
-    pub region: usize,
-    pub region_size: usize,
-    /// A record's size, and the most records the title's code is safe with:
-    /// the list of those given back in a frame (image+0x8F71F50, filled by
-    /// title+0xB4480) has this many places and no check. The pool itself
-    /// could have 131,071.
-    pub record: usize,
-    pub most: usize,
-    /// In the pool's allocator, behind its lock: `mov [rsi],eax` (the
-    /// record's index, to the caller) and `mov rax,rdi` (its address). With
-    /// no record left rdi is null here, and the record is written next.
-    pub taken: Function,
-    /// The index (u32) of the record that stands for none: made first, what
-    /// a set is created with, never given back.
-    pub none: usize,
 }
 
 /// Title functions the copy-back replacements call, by offset in the image.
@@ -724,10 +675,6 @@ pub struct MipCounts {
 /// changes take.
 #[derive(Debug, Clone, Copy)]
 pub struct SettingsManager {
-    /// No-argument initializer that resets the first four world LOD floats.
-    pub lod_init: Function,
-    /// First float only. The settings apply stores block +0x524 here.
-    pub world_lod: usize,
     /// `frame_settings_mgr_apply(manager, settings, flag)`: copies a settings
     /// block (0x6F8 bytes) over the manager's current one and applies it. The
     /// only writer of the current block: the boot preset, the pending and the
@@ -788,6 +735,12 @@ pub struct StreamPager {
     /// a copy is wanted, `xmem_new16`, the size of a plain texture.
     pub readback_dest: Function,
     pub readback_calls: ReadbackCalls,
+    /// `0x20CF700(free_bytes)`: stores `(free_bytes >> 16) as i32` free
+    /// 64 KiB pages at `[job + 0x24]`, which `0x43C513D` (`shl eax, 0x10;
+    /// movsxd rcx, eax`) later turns back into bytes. Detoured to clamp it
+    /// to `0x7FFF` pages before a stream pool above 2 GiB free can make
+    /// that product negative (`apps/larp` `hooks.rs` `mip_clamp_installed`).
+    pub mip_job_alloc: Function,
     /// Offsets in the image of `g_xmem_pager_lock` and the functions that
     /// take and give it.
     pub lock: usize,
@@ -1304,9 +1257,6 @@ pub struct Hooks {
     /// of the free list besides the pool's init and its alloc; its callers
     /// reach it through a jump and a tail call.
     pub view_pool_free: Option<Function>,
-    /// The reflections' tile lists, which stay one buffer after the level
-    /// that shares them.
-    pub reflection_tiles: Option<ReflectionTiles>,
     /// `tex_stream_band_from_thresholds(d2, thresholds, n, scale) -> band`
     /// (xmm0, rdx, r8d, xmm3; the band in eax): the first `i` below `n`
     /// with `thresholds[i] > d2 * scale` (an unordered compare is not
@@ -1317,16 +1267,17 @@ pub struct Hooks {
     /// Replaced whole (`apps/larp` `hooks.rs`
     /// `stream_band`).
     pub stream_band: Option<Function>,
-    /// Motion limit for rising texture bands (wanted, current, optional object).
-    pub stream_speed: Option<Function>,
     pub settings: Option<SettingsManager>,
+    /// Offset in the image of the world's level of detail scale (an `f32`), by
+    /// which the title divides its distances. It puts 1 there as its levels of
+    /// detail start and 0 as the subsystem is made, whatever its settings block
+    /// says (from larp-more-better v0.8.1, GPL-3.0-or-later).
+    pub lod_scale: Option<usize>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
-    pub instance_list: Option<InstanceList>,
-    pub record_room: Option<RecordRoom>,
     pub speech: Option<Speech>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     /// Send the mixer's zero-output branch through the stream manager's lock release.
@@ -1357,10 +1308,40 @@ pub struct Hooks {
     /// The aim and speed vignette's two blocks (`apps/larp` `hooks.rs` `aim_vignette`).
     pub aim_vignette: Option<AimVignette>,
     pub population: Option<Population>,
-    /// 16-byte pool scaled at boot to prevent the ~1 hr `+0x3e425da` crash
-    /// (`apps/larp` `smallpool.rs`, ported from `larp-more-better` PR #873 / #505,
-    /// `davemathews12`, disassembly `@xd2333`, GPL-3.0).
-    pub small_pool: Option<SmallPool>,
+    /// The three hottest title CPU functions, replaced with host versions
+    /// that spin politely (`apps/larp` `hooks.rs` `spin_fixes`,
+    /// `LARP_TTAS_SPINFIX`).
+    pub spin_fixes: Option<SpinFixes>,
+}
+
+/// Hot spinlock, MPMC job-queue pop, and transient-heap contention fixes
+/// (`LARP_TTAS_SPINFIX`, default ON), from larp-more-better v0.6.3
+/// (GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy)]
+pub struct SpinFixes {
+    /// `sysCriticalSectionToken::Lock` (`0x4B40`, 14,586 call sites): the
+    /// global recursive critical section, a raw 1,000-iteration
+    /// `LOCK CMPXCHG` spin loop with no `PAUSE` (each probe takes the line
+    /// for ownership).
+    pub critical_lock: Function,
+    /// Slow waiter helper (`0xA7_C330`) called once the spin budget expires.
+    pub critical_slow_wait: usize,
+    /// `GetCurrentThreadId` IAT thunk (`0x10D_65A0`) and the title's TLS
+    /// cache of it (`0x1454` into its static TLS block).
+    pub get_current_tid: usize,
+    pub tls_tid_at: usize,
+    /// Bounded 2048-slot Vyukov MPMC job-queue pop (`0x4D9_DA60`) with no
+    /// `PAUSE` on its retries.
+    pub mpmc_pop: Function,
+    /// `g_frameheap` bump allocator (`0x3_1E30`): 64-bit `DIV` GCD/modulo
+    /// loops on every allocation.
+    pub frameheap_alloc: Function,
+    pub frameheap_align_table: usize,
+    pub frameheap_bias: usize,
+    pub frameheap_base: usize,
+    pub frameheap_buffers: usize,
+    pub frameheap_buffer_stride: usize,
+    pub frameheap_state: usize,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -1525,6 +1506,12 @@ const HOOKS: &[Hooks] = &[Hooks {
             copy_wanted: 0x4F6_68F0,
             new16: 0x4F9_7130,
             plain_size: 0x97_9820,
+        },
+        // `push rsi`, `push rdi`, `sub rsp, 28h`, `mov rdi, rcx` (0x20CF700).
+        mip_job_alloc: Function {
+            rva: 0x20C_F700,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCF],
+            rip_relative: &[],
         },
         lock: 0x71B_FAD8,
         lock_fn: 0x4B40,
@@ -1740,6 +1727,21 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x247_40EC, [0x4C, 0x8D, 0x1D]),
             (0x5EB_278D, [0x4C, 0x8D, 0x05]),
         ],
+        // mov rax, [r13+r15*8]; mov rdx, [r11+rax*8] becomes
+        // mov rdx, r13; mov r8, rsi; mov r9, r11.
+        alias_map_numbers: Load {
+            rva: 0x247_4064,
+            old: &[0x4B, 0x8B, 0x44, 0xFD, 0x00, 0x49, 0x8B, 0x14, 0xC3],
+            new: &[0x4C, 0x89, 0xEA, 0x49, 0x89, 0xF0, 0x4D, 0x89, 0xD9],
+        },
+        alias_map_call: CallSite { rva: 0x247_4074, bytes: [0xE8, 0xE7, 0x05, 0x00, 0x00] },
+        // cmp rsi, r15; jne to the loads above becomes a no-op.
+        alias_map_again: Load {
+            rva: 0x247_408E,
+            old: &[0x4C, 0x39, 0xFE, 0x75, 0xD1],
+            new: &[0x0F, 0x1F, 0x44, 0x00, 0x00],
+        },
+        alias_map_page: 0x247_4660,
     }),
     range_allocator: Some(RangeAllocator {
         // push rsi, rdi, rbp, rbx; sub rsp, 28h; mov ebp, [r8+4]; mov rdi, r8.
@@ -1798,29 +1800,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         entry: &[0x48, 0x89, 0xC8, 0x48, 0x2B, 0x05, 0x5E, 0x6F, 0x63, 0x02],
         rip_relative: &[6],
     }),
-    reflection_tiles: Some(ReflectionTiles {
-        // push rbp, r15, r14, r13.
-        setup: Function { rva: 0x1EE_A9E0, entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
-        slots: [(0x876_E680, 0x876_E640), (0x876_E6A0, 0x876_E660)],
-    }),
     // test r8d, r8d; jz short (compared only: the function is replaced, not
     // run).
     stream_band: Some(Function { rva: 0x4F5_0520, entry: &[0x45, 0x85, 0xC0, 0x74, 0x2C], rip_relative: &[] }),
-    stream_speed: Some(Function {
-        rva: 0x4FC_AB50,
-        // Replace only: the short branch skips the early return.
-        entry: &[0x38, 0xD1, 0x77, 0x03, 0x89, 0xC8, 0xC3, 0x80, 0x3D, 0xBF, 0xCC, 0x90, 0x04, 0x01],
-        rip_relative: &[],
-    }),
     settings: Some(SettingsManager {
-        // World scale identified by ToLIManl/VIctory-Hydra, Stage 14.
-        // sub rsp, 28h / vbroadcastss xmm0, [rip + disp32] (1.0).
-        lod_init: Function {
-            rva: 0x1DF_5040,
-            entry: &[0x48, 0x83, 0xEC, 0x28, 0xC4, 0xE2, 0x79, 0x18, 0x05, 0x8B, 0x1E, 0x1D, 0x04],
-            rip_relative: &[9],
-        },
-        world_lod: 0x0A15_E200,
         apply: Function {
             rva: 0x1D7_0C40,
             // push r15, r14, r13, r12, rsi, rdi, rbp, rbx.
@@ -1836,6 +1819,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         restart_flag_at: 0x248B,
         set_slot: 0x40,
     }),
+    lod_scale: Some(0x0A15_E200),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.
         view_init: Function { rva: 0x1FE_2E30, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
@@ -2073,26 +2057,6 @@ const HOOKS: &[Hooks] = &[Hooks {
         draw_record_at: 0x60,
         draw_record: 92,
     }),
-    instance_list: Some(InstanceList {
-        add: Function {
-            rva: 0x25E_6310,
-            entry: &[0x56, 0x57, 0x53, 0xB8, 0x20, 0x00, 0x00, 0x00],
-            rip_relative: &[],
-        },
-        first: 0x940_BFF0,
-        end_at: 0x957_F170,
-    }),
-    record_room: Some(RecordRoom {
-        laid_out: CallSite { rva: 0xCB_A720, bytes: [0xE8, 0x4B, 0xDA, 0x00, 0x00] },
-        records: 0x77A_E2F8,
-        bytes: 0x77A_E300,
-        region: 0x77A_EB08,
-        region_size: 0x77A_EB18,
-        record: 48,
-        most: 40_000,
-        taken: Function { rva: 0x4F3_FC06, entry: &[0x89, 0x06, 0x48, 0x89, 0xF8], rip_relative: &[] },
-        none: 0x6BA_7C30,
-    }),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.
         prepare: Function { rva: 0x200_E050, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38], rip_relative: &[] },
@@ -2224,9 +2188,9 @@ const HOOKS: &[Hooks] = &[Hooks {
             story_cond_slots: 0x9DF_7A28,
             story_cond_table_ptr: 0x9DF_7A30,
             script_mutex: 0xAAD_44E0,
+            weather_mutex: 0xAB4_5E60,
             atmos_preset_mgr_ptr: 0x856_E340,
             on_mission_flag: 0x9E4_0E38,
-            clock_paused_flag: 0x7F0_28B3,
             clock: 0xAB5_CDC0,
             frame_dt: 0xABB_EF4C,
             clock_time_scale: 0xAB4_9E78,
@@ -2251,6 +2215,11 @@ const HOOKS: &[Hooks] = &[Hooks {
             weather_set_count: 0xAB4_6540,
             active_cycle_idx: 0xAB4_6548,
             active_season_idx: 0xAB4_654C,
+            type_count: 0xAB4_5E80,
+            types_ptr: 0xAB4_5EB8,
+            prev_type_idx: 0xAB4_6190,
+            next_type_idx: 0xAB4_6194,
+            type_interp: 0xAB4_6198,
         },
         // Opaque progression condition hashes -> minimum (cycle_idx, season_idx), checked highest first.
         story_stages: [
@@ -2301,19 +2270,37 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
-    small_pool: Some(SmallPool {
-        // The maker, up to where it hands the pool its element size (0x10).
-        maker: 0x5DC_1000,
-        maker_end: 0x5DC_1061,
-        lookup: 0x50C_EF40,
-        hash: 0xFD0C_01EF,
-        // `mov rcx, [rip + 0x5A90154]` at title+0x3E42545, in the take.
-        pool: 0x98D_26A0,
-        element_size_at: 0x8,
-        count_at: 0xC,
-        in_use_at: 0x10,
-        element_size: 0x10,
-        empty: 0xFFFE,
+    // larp-more-better v0.6.3 (GPL-3.0-or-later), byte-for-byte.
+    spin_fixes: Some(SpinFixes {
+        // push r15, r14, rsi, rdi, rbp, rbx; sub rsp, 28h.
+        critical_lock: Function {
+            rva: 0x4B40,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        critical_slow_wait: 0xA7_C330,
+        get_current_tid: 0x10D_65A0,
+        tls_tid_at: 0x1454,
+        // mov eax, [rcx+4]; mov r8d, eax; mov edx, eax.
+        mpmc_pop: Function {
+            rva: 0x4D9_DA60,
+            entry: &[0x8B, 0x41, 0x04, 0x41, 0x89, 0xC0, 0x89, 0xC2],
+            rip_relative: &[],
+        },
+        // push r15..rbx; sub rsp, 38h.
+        frameheap_alloc: Function {
+            rva: 0x3_1E30,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38,
+            ],
+            rip_relative: &[],
+        },
+        frameheap_align_table: 0x620_85C0,
+        frameheap_bias: 0x77A_E2A0,
+        frameheap_base: 0x77A_E310,
+        frameheap_buffers: 0x77A_E1D0,
+        frameheap_buffer_stride: 0x18,
+        frameheap_state: 0x77A_E340,
     }),
 }];
 
@@ -2386,10 +2373,13 @@ pub struct WeatherCalls {
 pub struct WeatherGlobals {
     pub story_cond_slots: usize,
     pub story_cond_table_ptr: usize,
+    /// The title's script mutex.
     pub script_mutex: usize,
+    /// The weather engine's own mutex, held by the title whenever it mutates the
+    /// weather globals (upstream larp-more-better v0.7.0, GPL-3.0-or-later).
+    pub weather_mutex: usize,
     pub atmos_preset_mgr_ptr: usize,
     pub on_mission_flag: usize,
-    pub clock_paused_flag: usize,
     pub clock: usize,
     pub frame_dt: usize,
     pub clock_time_scale: usize,
@@ -2414,6 +2404,13 @@ pub struct WeatherGlobals {
     pub weather_set_count: usize,
     pub active_cycle_idx: usize,
     pub active_season_idx: usize,
+    /// The weather types' records: a u32 count and the table (layout in `apps/larp` `rain.rs`).
+    pub type_count: usize,
+    pub types_ptr: usize,
+    /// The weather on screen: a type, the type it turns to (-1: none) and how far (f32, 0 to 1).
+    pub prev_type_idx: usize,
+    pub next_type_idx: usize,
+    pub type_interp: usize,
 }
 
 /// The darker vignette when aiming or moving fast (the `aim_vignette` option, `apps/larp`
@@ -2457,27 +2454,6 @@ pub struct Population {
     pub vehicle_parked_density: Function,
 }
 
-/// A pool of 16-byte elements the title takes from at title+0x3E42545 (`apps/larp` `smallpool.rs`):
-/// scaled at boot so it does not run out and hit `int3` at title+0x3E425DA. The call that looks its
-/// size up is found between `maker` and `maker_end` when the title is loaded, by the function it
-/// calls and the pool's hash.
-/// Ported from `larp-more-better/larp-more-better` PR #873 / #505 (`davemathews12`, disassembly
-/// `@xd2333`, GPL-3.0).
-#[derive(Debug, Clone, Copy)]
-pub struct SmallPool {
-    pub maker: usize,
-    pub maker_end: usize,
-    pub lookup: usize,
-    pub hash: u32,
-    pub pool: usize,
-    pub element_size_at: usize,
-    pub count_at: usize,
-    pub in_use_at: usize,
-    pub element_size: u32,
-    /// The free list's index when nothing is free: 16 bits, so a pool holds fewer than this.
-    pub empty: u32,
-}
-
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
@@ -2499,37 +2475,6 @@ mod tests {
         }
         assert_eq!(copy.query_read.rva, 0x149_1356);
         assert!(hooks(&retail().blake3[..63]).and_then(|h| h.copy_back).is_none());
-    }
-
-    #[test]
-    fn instance_list_requires_the_complete_retail_hash() {
-        let hash = retail().blake3;
-        let list = hooks(hash).unwrap().instance_list.unwrap();
-        assert!(hooks(&hash[..63]).is_none());
-        assert!(hooks(&format!("{hash}0")).is_none());
-        assert!(hooks(&format!("0{}", &hash[1..])).is_none());
-        assert_eq!(list.add.rva, 0x25E_6310);
-        assert_eq!(list.add.entry, [0x56, 0x57, 0x53, 0xB8, 32, 0, 0, 0]);
-        assert!(list.add.rip_relative.is_empty());
-        assert_eq!(list.end_at - list.first, 47_500 * 32);
-    }
-
-    #[test]
-    fn record_room_names_the_frame_heaps_layout() {
-        let hash = retail().blake3;
-        assert!(hooks(&hash[..63]).and_then(|h| h.record_room).is_none());
-        let table = hooks(hash).unwrap();
-        let room = table.record_room.unwrap();
-        let events = table.heap_events.unwrap();
-        assert_eq!(room.record, events.record_pool.record);
-        assert!(events.record_rebuild.rva + events.record_rebuild.entry.len() <= room.taken.rva);
-        let [op, rel @ ..] = room.laid_out.bytes;
-        assert_eq!(op, 0xE8);
-        assert_eq!((room.laid_out.rva + 5).checked_add_signed(i32::from_le_bytes(rel) as isize), Some(0xCC_8170));
-        // All records given back in one frame fit their list: a count and 40,000 places (0x27108 bytes a frame).
-        assert_eq!(8 + room.most * 4, 0x2_7108);
-        // And an index has 17 bits, all of them set is the end of the free list.
-        assert!(room.most < 0x1_FFFF);
     }
 
     #[test]
@@ -2579,6 +2524,17 @@ mod tests {
         rvas.dedup();
         assert_eq!(rvas.len(), named, "two hook sites share one offset");
         assert_eq!(named, 11, "the table names eleven sites");
+    }
+
+    /// The weather engine has its own mutex, distinct from the script mutex;
+    /// the season sync must hold the engine's while it mutates its globals.
+    #[test]
+    fn weather_mutex_is_distinct_from_script_mutex() {
+        let w = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.weather)
+            .expect("the build's weather entry");
+        assert_eq!(w.globals.script_mutex, 0xAAD_44E0);
+        assert_eq!(w.globals.weather_mutex, 0xAB4_5E60);
     }
 
     /// Each aim vignette guard ends in the short `jne` that becomes a `jmp`.
@@ -2632,18 +2588,6 @@ mod tests {
     }
 
     #[test]
-    fn speed_rule_entry_compares_the_mapped_vehicle_flag() {
-        let h = retail();
-        let f = h.stream_speed.unwrap();
-        assert_eq!(f.rva, 0x4FC_AB50);
-        assert_eq!(&f.entry[..9], &[0x38, 0xd1, 0x77, 3, 0x89, 0xc8, 0xc3, 0x80, 0x3d]);
-        let displacement = i32::from_le_bytes(f.entry[9..13].try_into().unwrap());
-        assert_eq!((f.rva + 14).wrapping_add_signed(displacement as isize), h.mip_counts.unwrap().motion + 0x1d);
-        assert_eq!(f.entry[13], 1);
-        assert!(hooks(&h.blake3[..63]).is_none());
-    }
-
-    #[test]
     fn range_allocator_rejects_indices_from_the_lower_head_through_ffff() {
         let r = retail().range_allocator.unwrap();
         let p = r.is_free_node_head;
@@ -2679,5 +2623,66 @@ mod tests {
         assert_eq!(r.watermark, r.capacity + 0x12);
         assert_eq!(r.head_a, r.capacity + 0x14);
         assert_eq!(r.head_b, r.capacity + 0x16);
+    }
+
+    #[test]
+    fn spin_fix_sites_match_larp_more_better_v063() {
+        let s = retail().spin_fixes.expect("1.0.2.1 spin_fixes entry");
+        assert_eq!(s.critical_lock.rva, 0x4B40);
+        assert_eq!(s.mpmc_pop.rva, 0x4D9_DA60);
+        assert_eq!(s.frameheap_alloc.rva, 0x3_1E30);
+        assert_eq!((s.critical_slow_wait, s.get_current_tid, s.tls_tid_at), (0xA7_C330, 0x10D_65A0, 0x1454));
+        assert_eq!(
+            [s.frameheap_align_table, s.frameheap_bias, s.frameheap_base, s.frameheap_buffers, s.frameheap_state],
+            [0x620_85C0, 0x77A_E2A0, 0x77A_E310, 0x77A_E1D0, 0x77A_E340]
+        );
+        assert_eq!(s.frameheap_buffer_stride, 0x18);
+        for (name, f) in [("critical_lock", s.critical_lock), ("mpmc_pop", s.mpmc_pop), ("frameheap_alloc", s.frameheap_alloc)] {
+            // `larp_loader::replace` / `detour` take 5..=19 whole bytes.
+            assert!((5..=19).contains(&f.entry.len()), "{name}: {} bytes", f.entry.len());
+            assert!(f.rip_relative.is_empty(), "{name}: no RIP-relative operand is copied");
+        }
+        // The lock's first six bytes are the ones every other caller of it
+        // checks (range allocator, native actions): the spin fix must go in
+        // after them.
+        let r = retail().range_allocator.unwrap();
+        assert_eq!(r.lock.rva, s.critical_lock.rva);
+        assert_eq!(s.critical_lock.entry[..r.lock.entry.len()], *r.lock.entry);
+        // `mov eax, [rcx+4]` reads the dequeue cursor the replacement CASes.
+        assert_eq!(s.mpmc_pop.entry[..3], [0x8B, 0x41, 0x04]);
+        // Prologue ends `sub rsp, imm8` on both pushes-only functions.
+        assert_eq!(s.critical_lock.entry[s.critical_lock.entry.len() - 4..], [0x48, 0x83, 0xEC, 0x28]);
+        assert_eq!(s.frameheap_alloc.entry[s.frameheap_alloc.entry.len() - 4..], [0x48, 0x83, 0xEC, 0x38]);
+        assert!(hooks(&"0".repeat(64)).and_then(|h| h.spin_fixes).is_none());
+    }
+
+    #[test]
+    fn alias_target_loop_sites_fit_together() {
+        let c = retail().capacities.unwrap();
+        let (numbers, call, again) = (c.alias_map_numbers, c.alias_map_call, c.alias_map_again);
+        assert_eq!(numbers.old.len(), numbers.new.len());
+        assert_eq!(again.old.len(), again.new.len());
+        // The call names the function for one page.
+        let to = i32::from_le_bytes(call.bytes[1..].try_into().unwrap()) as isize;
+        assert_eq!((call.rva + 5).wrapping_add_signed(to), c.alias_map_page);
+        // The jump back goes to the loads: the loop is all between them.
+        let back = again.old[4] as i8 as isize;
+        assert_eq!((again.rva + 5).wrapping_add_signed(back), numbers.rva);
+        // The table's address is loaded again behind the call, by an
+        // instruction that moves with the table: apart from all three.
+        assert_eq!(c.alias_page_table_uses[1].0, call.rva + 5);
+        assert!(numbers.rva + numbers.old.len() <= call.rva && call.rva + 5 + 7 <= again.rva);
+    }
+
+    #[test]
+    fn mip_job_alloc_is_its_own_site_with_a_plain_prologue() {
+        let p = retail().stream_pager.unwrap();
+        let f = p.mip_job_alloc;
+        assert_eq!(f.rva, 0x20C_F700);
+        assert_eq!(f.entry, [0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCF]);
+        assert!(f.rip_relative.is_empty());
+        for other in [p.init, p.alloc_map, p.free_map, p.span_encode, p.readback_dest] {
+            assert_ne!(other.rva, f.rva);
+        }
     }
 }

@@ -1,3 +1,4 @@
+// Performance changes adapted from VODKA v0.7.7 (fcffdc1), GPL-3.0-or-later.
 //! The console's audio hardware (`AcpHal.dll`):
 //!
 //! * the APU heap: host memory with 32-bit device addresses;
@@ -62,6 +63,7 @@ struct Block {
     size: usize,
     apu: u32,
     layout: Layout,
+    locked: bool,
     /// Pinned packet ranges. Also serializes short writes to this allocation
     /// with pin registration and with each other, even for aliased rings.
     inputs: Mutex<Vec<Range<usize>>>,
@@ -69,6 +71,9 @@ struct Block {
 
 impl Drop for Block {
     fn drop(&mut self) {
+        if self.locked {
+            unlock_audio_pages(self.host as *mut u8, self.size);
+        }
         // SAFETY: heap_alloc owns this allocation. Unmapping drops the heap's
         // Arc, but the storage survives until the last frame copy ends.
         unsafe { std::alloc::dealloc(self.host as *mut u8, self.layout) };
@@ -210,6 +215,96 @@ impl Heap {
     }
 }
 
+fn env_switch_on_value(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| {
+        v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Whether APU heap blocks stay in the process's working set
+/// (`LARP_AUDIO_LOCK=1`: yes). The title's XMA input and rings live on this
+/// heap; when a long session has paged most of larp's committed memory out,
+/// a burst of new voices (a camera move) waits on those pages and the mixer
+/// misses its deadline, which is heard as crackle. Locking the heap keeps
+/// those pages resident. Off until asked; at most 1 GiB is locked.
+fn audio_lock() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_switch_on_value(std::env::var("LARP_AUDIO_LOCK").ok().as_deref()))
+}
+
+/// Locked APU heap bytes so far (`LARP_AUDIO_LOCK`).
+static AUDIO_LOCKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const AUDIO_LOCK_CAP: usize = 1 << 30;
+
+/// Holds a newly allocated APU heap block in the working set; false if the
+/// switch is off, the cap is full, or Windows refused.
+fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
+    if !audio_lock() || size == 0 {
+        return false;
+    }
+    let held = AUDIO_LOCKED.load(Ordering::Relaxed);
+    if held.saturating_add(size) > AUDIO_LOCK_CAP {
+        tracing::warn!(size, held, "audio heap block not locked: 1 GiB cap");
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::VirtualLock;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize,
+        };
+        // Grow the working-set quota so VirtualLock can keep these pages.
+        // SAFETY: pseudo-handle for this process.
+        let process = unsafe { GetCurrentProcess() };
+        let (mut min, mut max) = (0usize, 0usize);
+        // SAFETY: this process, and two outputs for its working-set quota.
+        let got = unsafe { GetProcessWorkingSetSize(process, &mut min, &mut max) } != 0;
+        if got {
+            let need = size.saturating_mul(2).max(64 << 20);
+            let min = min.saturating_add(need);
+            let max = max.max(min).saturating_add(need);
+            // SAFETY: this process; the sizes are the current quota plus the block.
+            unsafe { SetProcessWorkingSetSize(process, min, max) };
+        }
+        // SAFETY: a heap block we just allocated, of `size` bytes.
+        let ok = unsafe { VirtualLock(ptr.cast(), size) } != 0;
+        if ok {
+            AUDIO_LOCKED.fetch_add(size, Ordering::Relaxed);
+            if size >= 1 << 20 {
+                tracing::info!(
+                    mb = size >> 20,
+                    "audio heap kept in the working set (LARP_AUDIO_LOCK)"
+                );
+            }
+        } else {
+            tracing::warn!(size, "VirtualLock of an audio heap block was refused");
+        }
+        ok
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ptr;
+        false
+    }
+}
+
+fn unlock_audio_pages(ptr: *mut u8, size: usize) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::VirtualUnlock;
+        // SAFETY: a block `lock_audio_pages` held with VirtualLock.
+        unsafe { VirtualUnlock(ptr.cast(), size) };
+        AUDIO_LOCKED.fetch_sub(size, Ordering::Relaxed);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ptr, size);
+    }
+}
+
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     let layout = Layout::from_size_align(size.max(1), align.max(16)).ok()?;
@@ -218,16 +313,18 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     // Large allocations must not block the mixer's mapping lookups.
     // SAFETY: non-zero size.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-    let mut heap = HEAP.write().unwrap_or_else(|e| e.into_inner());
     if ptr.is_null() {
-        heap.give_back(apu, apu + bytes);
+        HEAP.write().unwrap_or_else(|e| e.into_inner()).give_back(apu, apu + bytes);
         return None;
     }
+    let locked = lock_audio_pages(ptr, size);
+    let mut heap = HEAP.write().unwrap_or_else(|e| e.into_inner());
     let block = Arc::new(Block {
         host: ptr as usize,
         size,
         apu,
         layout,
+        locked,
         inputs: Mutex::new(Vec::new()),
     });
     heap.blocks.insert(block.host, block);
@@ -450,10 +547,27 @@ const INPUT_INVALID: u32 = 4;
 const SAMPLE_RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
 
 struct Tuning {
-    priority: bool,
+    priority: Option<i32>,
     lead_ms: u32,
     hold: Duration,
     refill: bool,
+}
+
+fn xma_priority(enabled: bool, value: Option<&str>) -> Option<i32> {
+    use windows_sys::Win32::System::Threading::{
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+        THREAD_PRIORITY_TIME_CRITICAL,
+    };
+    enabled.then(|| match value.map(str::trim) {
+        Some("time_critical") => THREAD_PRIORITY_TIME_CRITICAL,
+        Some("above_normal") => THREAD_PRIORITY_ABOVE_NORMAL,
+        Some("normal") => THREAD_PRIORITY_NORMAL,
+        None | Some("highest") => THREAD_PRIORITY_HIGHEST,
+        Some(value) => {
+            tracing::warn!(value, "XMA: invalid LARP_XMA_PRIORITY, using highest");
+            THREAD_PRIORITY_HIGHEST
+        }
+    })
 }
 
 fn tuning() -> &'static Tuning {
@@ -478,21 +592,15 @@ fn tuning() -> &'static Tuning {
             }
         };
         Tuning {
-            priority: enabled("LARP_AUDIO_PRIORITY"),
+            priority: xma_priority(
+                enabled("LARP_AUDIO_PRIORITY"),
+                std::env::var("LARP_XMA_PRIORITY").ok().as_deref(),
+            ),
             lead_ms: millis("LARP_AUDIO_BUFFER_MS", 60, 500),
             hold: Duration::from_millis(u64::from(millis("LARP_XMA_HOLD_MS", 50, 1000))),
             refill: enabled("LARP_XMA_REFILL"),
         }
     })
-}
-
-/// A failed Pro Audio registration can cause crackling on busy hosts (#365).
-fn mmcss_failure_hint(requested: bool, registered: bool) -> Option<&'static str> {
-    (requested && !registered).then_some(concat!(
-        "MMCSS registration failed; audio may crackle on CPU-bound systems. ",
-        "On Windows, check the Multimedia Class Scheduler service (Get-Service MMCSS) ",
-        "and repair it if stopped/broken.",
-    ))
 }
 
 type VoiceBuffers = (VecDeque<i16>, Vec<i16>, Vec<u8>);
@@ -803,6 +911,17 @@ impl Context {
         // cursor in the same word. Preserve fields changed since our load.
         // SAFETY: same aligned context word as in get.
         let cell = unsafe { AtomicU32::from_ptr(self.0.add(word)) };
+        // Writable and input-valid flags share words with guest updates.
+        // A single atomic bit operation preserves those updates without a
+        // compare-exchange retry when another field changes.
+        if bits == 1 {
+            if value & 1 == 0 {
+                cell.fetch_and(!mask, Ordering::AcqRel);
+            } else {
+                cell.fetch_or(mask, Ordering::AcqRel);
+            }
+            return;
+        }
         let _ = cell.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
             Some((old & !mask) | ((value << shift) & mask))
         });
@@ -939,7 +1058,8 @@ impl Xma {
     /// `busy` is the caller's list, kept between calls for its memory.
     /// Returns how many contexts are enabled.
     fn pump_partition(&self, busy: &mut Vec<u32>, worker: usize, workers: usize) -> u32 {
-        let start = Instant::now();
+        let start = (cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG))
+            .then(Instant::now);
         busy.clear();
         // Two workers own even and odd slots. A lone successful spawn owns both.
         let partition = match workers {
@@ -976,6 +1096,7 @@ impl Xma {
             });
             first = false;
         }
+        let Some(start) = start else { return active };
         let took = start.elapsed();
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "XMA decoding: a slow pass");
@@ -1122,8 +1243,10 @@ fn fill_block(context: Context, voice: &mut Voice, writer: Writer) -> Option<u32
     })?;
     drop(heap);
     if cfg!(any(test, feature = "diagnostics")) || tracing::enabled!(tracing::Level::DEBUG) {
-        for &sample in front.iter().chain(back) {
-            voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
+        for slice in [front, back] {
+            voice.trace.peak = slice.iter().fold(voice.trace.peak, |peak, sample| {
+                peak.max(sample.saturating_abs())
+            });
         }
     }
     // Draining a VecDeque prefix advances its head without moving the
@@ -1289,14 +1412,10 @@ fn wake_decoder_slot(index: u32) {
                 .name(format!("larp XMA decoder {worker}"))
                 .spawn(move || {
                     let workers = DECODERS.wait().len();
-                    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_TIME_CRITICAL;
-                    // LARP_AUDIO_PRIORITY controls both priority and Pro Audio for XMA.
-                    let enabled = tuning().priority;
-                    let priority = enabled.then_some(THREAD_PRIORITY_TIME_CRITICAL);
-                    let _audio = super::placement::audio_thread(priority, "XMA", enabled);
-                    if let Some(hint) = mmcss_failure_hint(enabled, _audio.is_some()) {
-                        tracing::warn!("XMA decoder thread priority: {hint}");
-                    }
+                    // As for Opus, keep real-time Pro Audio scheduling opt-in.
+                    let _audio = super::placement::audio_thread(
+                        tuning().priority, "XMA", super::placement::audio_mmcss(),
+                    );
                     #[cfg(feature = "diagnostics")]
                     if worker == 0 {
                         larp_gpu::on_report(count::report);
@@ -1333,26 +1452,53 @@ fn unpark_decoder_slot(threads: &[std::thread::Thread], index: u32) {
     }
 }
 
-/// Runs an XMA command; false for one this does not know.
-fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) -> bool {
+// Read each guest mask word once, visiting selected contexts in command
+// order. Ignore padding bits in the last word and missing payload words.
+fn selected_contexts(count: usize, word: impl Fn(usize) -> Option<u32>, mut visit: impl FnMut(u32)) {
+    for base in (0..count).step_by(32) {
+        let mut mask = word(base / 32).unwrap_or(0);
+        while mask != 0 {
+            let index = base + mask.trailing_zeros() as usize;
+            if index >= count {
+                break;
+            }
+            visit(index as u32);
+            mask &= mask - 1;
+        }
+    }
+}
+
+#[test]
+fn sparse_xma_mask_reads_each_word_once() {
+    let reads = std::cell::Cell::new(0);
+    let mut selected = Vec::new();
+    selected_contexts(66, |i| {
+        reads.set(reads.get() + 1);
+        [Some(0x8000_0001), None, Some(u32::MAX)][i]
+    }, |i| selected.push(i));
+    assert_eq!(reads.get(), 3);
+    assert_eq!(selected, [0, 31, 64, 65]);
+}
+
+/// Runs a recognized XMA command.
+fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) {
     let xma = xma();
     match command {
         ENABLE_XMA => xma.enable(word(0).unwrap_or(u32::MAX), wake_decoder_slot),
         DISABLE_XMA => xma.disable(word(0).unwrap_or(u32::MAX)),
         ENABLE_XMAS | DISABLE_XMAS => {
-            for i in 0..xma.slots.len() as u32 {
-                if word(i as usize / 32).unwrap_or(0) & (1 << (i % 32)) != 0 {
-                    match command {
-                        ENABLE_XMAS => xma.enable(i, wake_decoder_slot),
-                        _ => xma.disable(i),
-                    }
-                }
-            }
+            selected_contexts(xma.slots.len(), word, |i| match command {
+                ENABLE_XMAS => xma.enable(i, wake_decoder_slot),
+                _ => xma.disable(i),
+            });
         }
-        ADVANCE_XMA_READ => xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0)),
-        _ => return false,
+        ADVANCE_XMA_READ => {
+            #[cfg(windows)]
+            scheduling::mixer_read();
+            xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0));
+        }
+        _ => {}
     }
-    true
 }
 
 // The audio coprocessor.
@@ -1394,13 +1540,9 @@ impl State {
         self.since.elapsed().as_micros() as u64
     }
 
-    fn frame(&self) -> u32 {
-        (self.usec() * FRAMES_PER_SECOND / 1_000_000) as u32
-    }
-
     /// Queues a registered message; a full queue drops it and counts it in
     /// the next one that fits.
-    fn post(&mut self, kind: u32, data: &[u8]) {
+    fn post(&mut self, kind: u32, fill: impl FnOnce(&mut [u8; 16], u64)) {
         if self.mask & kind == 0 {
             return;
         }
@@ -1409,13 +1551,16 @@ impl State {
             tracing::trace!(kind, dropped = self.dropped, "audio coprocessor: message dropped");
             return;
         }
+        // Derive the completion frame and timestamp from the same clock
+        // sample, and do neither for unregistered or dropped messages.
+        let usec = self.usec();
         let mut message = Message {
             kind,
             dropped: std::mem::take(&mut self.dropped),
-            usec: self.usec() as u32,
+            usec: usec as u32,
             data: [0; 16],
         };
-        message.data[..data.len()].copy_from_slice(data);
+        fill(&mut message.data, usec);
         self.messages.push_back(message);
     }
 }
@@ -1467,9 +1612,15 @@ extern "system" fn disconnect(this: *mut Acp) -> HRESULT {
     if !state.connected {
         return E_FAIL;
     }
-    state.post(DISCONNECTED, &[]);
+    state.post(DISCONNECTED, |_, _| {});
     state.connected = false;
     S_OK
+}
+
+fn first_command(seen: &AtomicU64, command: u32) -> bool {
+    let Some(bit) = 1u64.checked_shl(command) else { return false };
+    // Only the first observation needs a write to the shared cache line.
+    seen.load(Ordering::Relaxed) & bit == 0 && seen.fetch_or(bit, Ordering::Relaxed) & bit == 0
 }
 
 /// Done at once: message registrations take effect, a flowgraph completes
@@ -1483,10 +1634,8 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
-    super::waits::note_audio_thread();
-    static SEEN: Mutex<u64> = Mutex::new(0);
-    if command < 64 && *lock(&SEEN) & 1 << command == 0 {
-        *lock(&SEEN) |= 1 << command;
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    if first_command(&SEEN, command) {
         tracing::debug!(command, "audio coprocessor: first command of this kind");
     }
     let word = |at: usize| -> Option<u32> {
@@ -1497,30 +1646,29 @@ extern "system" fn submit(
     // which an XMA command does not touch, so it is not held across one:
     // the title's other calls on the object (its message reads) do not
     // wait behind a context's lock.
-    match command {
-        REGISTER_MESSAGES => {
-            state(this).mask |= word(0).unwrap_or(0);
-        }
-        UNREGISTER_MESSAGES => {
-            state(this).mask &= !word(0).unwrap_or(0);
-        }
-        LOAD_FLOWGRAPH => {
-            let flowgraph = word(1).unwrap_or(0);
-            state(this).post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
-        }
-        _ if xma_command(command, word) => {}
-        // shortcut: context updates and the other SHAPE units' commands are
-        // acknowledged but not carried out; add them when a title sends
-        // them (each kind is logged once above).
-        _ => {}
+    let control = matches!(command, REGISTER_MESSAGES | UNREGISTER_MESSAGES | LOAD_FLOWGRAPH);
+    if !control {
+        // Unknown SHAPE commands are still acknowledged.
+        xma_command(command, word);
     }
-    if id != 0 {
+    if control || id != 0 {
         let mut state = state(this);
-        let mut done = [0u8; 16];
-        done[..4].copy_from_slice(&command.to_le_bytes());
-        done[4..12].copy_from_slice(&id.to_le_bytes());
-        done[12..].copy_from_slice(&state.frame().to_le_bytes());
-        state.post(COMMAND_COMPLETED, &done);
+        match command {
+            REGISTER_MESSAGES => state.mask |= word(0).unwrap_or(0),
+            UNREGISTER_MESSAGES => state.mask &= !word(0).unwrap_or(0),
+            LOAD_FLOWGRAPH => state.post(FLOWGRAPH_COMPLETED, |data, _| {
+                data[..4].copy_from_slice(&word(1).unwrap_or(0).to_le_bytes());
+            }),
+            _ => {}
+        }
+        if id != 0 {
+            state.post(COMMAND_COMPLETED, |done, usec| {
+                let frame = (usec * FRAMES_PER_SECOND / 1_000_000) as u32;
+                done[..4].copy_from_slice(&command.to_le_bytes());
+                done[4..12].copy_from_slice(&id.to_le_bytes());
+                done[12..].copy_from_slice(&frame.to_le_bytes());
+            });
+        }
     }
     if notification != 0
         && !HEAP.read().unwrap_or_else(|e| e.into_inner()).notify(notification)
@@ -1574,7 +1722,16 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
     S_OK
 }
 
+#[cfg(windows)]
+#[path = "audio/device.rs"]
+mod device;
+#[cfg(windows)]
+#[path = "audio/scheduling.rs"]
+pub(super) mod scheduling;
+
 pub(crate) fn module() -> HleModule {
+    #[cfg(windows)]
+    device::install();
     HleModule {
         name: "audio",
         dlls: &["acphal.dll"],
@@ -1595,6 +1752,59 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flowgraph_precedes_completion_and_overflow_is_reported_once() {
+        let mut acp = std::ptr::null_mut();
+        assert_eq!(AcpHalCreate(&mut acp), S_OK);
+        assert_eq!(connect(acp, 1, 2), S_OK);
+        let mask = FLOWGRAPH_COMPLETED | COMMAND_COMPLETED;
+        assert_eq!(submit(acp, REGISTER_MESSAGES, 0, 0, (&raw const mask).cast(), 0), S_OK);
+        let words = [0u32, 42];
+        let send = |id| submit(acp, LOAD_FLOWGRAPH, id, 0, words.as_ptr().cast(), 0);
+        assert_eq!(send(7), S_OK);
+        assert_eq!(send(8), S_OK);
+        let pop = || state(acp).messages.pop_front().unwrap();
+        let Message { kind, data, .. } = pop();
+        assert_eq!(kind, FLOWGRAPH_COMPLETED);
+        assert_eq!(&data[..4], &42u32.to_le_bytes());
+        let Message { kind, data, usec, .. } = pop();
+        assert_eq!(kind, COMMAND_COMPLETED);
+        assert_eq!(&data[4..12], &7u64.to_le_bytes());
+        let frame = (u64::from(usec) * FRAMES_PER_SECOND / 1_000_000) as u32;
+        assert_eq!(&data[12..], &frame.to_le_bytes());
+        assert_eq!(send(9), S_OK);
+        assert_eq!([pop().dropped, pop().dropped], [2, 0]);
+        release(acp);
+    }
+
+    #[test]
+    fn xma_priority_respects_the_master_switch_and_defaults_to_highest() {
+        assert_eq!(xma_priority(true, None), Some(2));
+        for (value, expected) in [
+            ("highest", 2),
+            ("time_critical", 15),
+            ("above_normal", 1),
+            (" normal ", 0),
+            ("bad", 2),
+        ] {
+            assert_eq!(xma_priority(true, Some(value)), Some(expected));
+            assert_eq!(xma_priority(false, Some(value)), None);
+        }
+    }
+
+    #[test]
+    fn command_log_claims_each_bit_once_across_submitters() {
+        let seen = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            let claims = (0..4)
+                .map(|_| scope.spawn(|| (0..=64).filter(|&cmd| first_command(&seen, cmd)).count()))
+                .collect::<Vec<_>>();
+            assert_eq!(claims.into_iter().map(|c| c.join().unwrap()).sum::<usize>(), 64);
+        });
+        assert_eq!(seen.load(Ordering::Relaxed), u64::MAX);
+        assert!(!first_command(&seen, u32::MAX));
+    }
 
     #[test]
     fn active_slots_follow_enable_disable_and_single_worker_fallback() {
@@ -1666,7 +1876,7 @@ mod tests {
         context.set_field(1, 31, 1, 1);
         let ring = Mutex::new(Taken::default());
         let tuning = Tuning {
-            priority: false,
+            priority: None,
             lead_ms: 60,
             hold: Duration::from_secs(1),
             refill: true,
@@ -1882,6 +2092,19 @@ mod tests {
     }
 
     #[test]
+    fn flag_updates_preserve_adjacent_fields_and_mask_the_value() {
+        let mut words = [0x5a5a_5a5a; 16];
+        let context = Context(words.as_mut_ptr());
+        for shift in [20, 21, 31] {
+            let original = context.get(0);
+            context.set_field(0, shift, 1, 3);
+            assert_eq!(context.get(0), original | (1 << shift));
+            context.set_field(0, shift, 1, 2);
+            assert_eq!(context.get(0), original & !(1 << shift));
+        }
+    }
+
+    #[test]
     fn ring_blocks_wrap_at_the_ring_size() {
         assert_eq!(advance_block(4, 1, 5), 0);
         assert_eq!(advance_block(31, u32::MAX, 7), 6);
@@ -1901,7 +2124,7 @@ mod tests {
         let mut words = [0; 16];
         let context = Context(words.as_mut_ptr());
         let mut tuning = Tuning {
-            priority: false,
+            priority: None,
             lead_ms: 60,
             hold: Duration::from_secs(60),
             refill: true,
@@ -1933,17 +2156,25 @@ mod tests {
     }
 
     #[test]
-    fn mmcss_failure_hint_only_when_registration_failed() {
-        assert!(mmcss_failure_hint(true, false).is_some_and(|hint| hint.contains("Get-Service MMCSS")));
-        assert!(mmcss_failure_hint(true, true).is_none());
-        assert!(mmcss_failure_hint(false, false).is_none());
-    }
-
-    #[test]
     fn heap_range_check_rejects_overflow_and_out_of_bounds() {
         assert!(heap_range_fits(16, 8, 8));
         assert!(heap_range_fits(16, 16, 0));
         assert!(!heap_range_fits(16, 8, 9));
         assert!(!heap_range_fits(16, usize::MAX - 7, 16));
+    }
+
+    #[test]
+    fn audio_lock_is_off_until_asked() {
+        assert!(!env_switch_on_value(None));
+        assert!(!env_switch_on_value(Some("")));
+        assert!(!env_switch_on_value(Some("0")));
+        assert!(!env_switch_on_value(Some("off")));
+        assert!(!env_switch_on_value(Some("false")));
+        assert!(!env_switch_on_value(Some("no")));
+        assert!(env_switch_on_value(Some("1")));
+        assert!(env_switch_on_value(Some(" on ")));
+        assert!(env_switch_on_value(Some("TRUE")));
+        assert!(env_switch_on_value(Some("yes")));
+        assert!(!lock_audio_pages(std::ptr::null_mut(), 0));
     }
 }

@@ -53,6 +53,19 @@ pub struct BindReport {
 ///
 /// `dir` receives derived game data, so it must be outside the repository.
 pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
+    map(prepared, dir)?.finish()
+}
+
+/// An image at its place in memory, with the OS's TLS index, whose code is
+/// not changed for this process yet: nothing of it may run before
+/// [`MappedImage::finish`].
+#[must_use]
+pub struct MappedImage(LoadedImage);
+
+/// The first part of [`load`]. The rest goes through all of the image's
+/// code (about 1.5 s for the title), so a caller can start other work in
+/// between.
+pub fn map(prepared: &PreparedImage, dir: &Path) -> Result<MappedImage> {
     larp_core::ensure_outside_repo(dir)?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join(prepared.file_name());
@@ -74,26 +87,33 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
             }
         );
     }
-    let loaded = LoadedImage {
+    Ok(MappedImage(LoadedImage {
         module,
         path,
         info: prepared.info.clone(),
-    };
-    // A DLL indexes its TLS properly; only an exe assumes index 0.
-    if !loaded.info.is_dll() {
+    }))
+}
+
+impl MappedImage {
+    /// The rest of [`load`].
+    pub fn finish(self) -> Result<LoadedImage> {
+        let loaded = self.0;
+        // A DLL indexes its TLS properly; only an exe assumes index 0.
+        if !loaded.info.is_dll() {
+            // SAFETY: just mapped, and no title code has run.
+            unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
+        }
         // SAFETY: just mapped, and no title code has run.
-        unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
+        unsafe { crate::console_insn::patch_clzero_loops(loaded.base(), &loaded.info) }?;
+        tracing::debug!(
+            base = format_args!("{:#x}", loaded.base()),
+            preferred = format_args!("{:#x}", loaded.info.image_base),
+            path = %loaded.path.display(),
+            "image mapped"
+        );
+        crate::threads::mapped(&loaded);
+        Ok(loaded)
     }
-    // SAFETY: just mapped, and no title code has run.
-    unsafe { crate::console_insn::patch_clzero_loops(loaded.base(), &loaded.info) }?;
-    tracing::debug!(
-        base = format_args!("{:#x}", loaded.base()),
-        preferred = format_args!("{:#x}", loaded.info.image_base),
-        path = %loaded.path.display(),
-        "image mapped"
-    );
-    crate::threads::mapped(&loaded);
-    Ok(loaded)
 }
 
 /// Maps the DLLs the title ships in `title_dir` that `main` imports,

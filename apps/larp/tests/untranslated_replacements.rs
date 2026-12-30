@@ -74,6 +74,9 @@ fn a_program_that_does_not_translate_takes_its_replacement_only_with_an_interfac
         );
         return;
     }
+    // This isolated child never creates a device. Model the 32-lane host
+    // under test so NO_INTERFACE passes the WaveSize(32) capability check.
+    emit::set_host_max_wave(32);
     shader_replace::open().unwrap();
     assert!(shader_replace::has(NO_INTERFACE, "compute"));
     let native = decal_resolve_layout();

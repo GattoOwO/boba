@@ -42,9 +42,10 @@
 //! Its parameter maps are a C++ interface, called through its table of
 //! virtual functions, whose layout is checked at start ([`Layout`]).
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -55,6 +56,11 @@ use crate::console::Console;
 use crate::object::This;
 
 mod bias_mask;
+mod colour_check;
+// Adapted from larp-more-better v0.7.0, GPL-3.0-or-later.
+mod mask_combine;
+mod menu;
+mod sanitize;
 pub mod nr;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
@@ -130,7 +136,11 @@ fn upscaler_of(taken: u64) -> u32 {
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
-    resolve_upscaler(ASKED_UPSCALER.load(Relaxed), ready)
+    match ASKED_UPSCALER.load(Relaxed) {
+        DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
+        u if ready(u) => u,
+        _ => OWN,
+    }
 }
 
 /// Whether the next frame reset will use an external temporal upscaler.
@@ -144,54 +154,20 @@ pub fn external_requested() -> bool {
 /// Series S, 0 on Series X), beside what its upscaler asks for, is left out: always under DLSS, FSR
 /// and XeSS. Made for the console's own upscaler, it draws fine patterns too sharp for ours, as
 /// stripes and dots that change with every frame. `LARP_TITLE_MIP_BIAS=1` keeps the title's.
-/// Adapted from `recompdev/tequila` v0.6.0 (`e3144761`, GPL-3.0-or-later).
 pub fn leaves_out_mip_bias() -> bool {
     static KEPT: OnceLock<bool> = OnceLock::new();
     let kept = *KEPT.get_or_init(|| std::env::var("LARP_TITLE_MIP_BIAS").is_ok_and(|v| v.trim() == "1"));
-    !kept && external_requested()
+    !crate::abtest::pick("LARP_TITLE_MIP_BIAS", kept) && external_requested()
 }
 
-/// Whether the player's choice leaves the upscaling to DLSS where it is there.
-pub(crate) fn dlss_chosen() -> bool {
-    wanted() && matches!(ASKED_UPSCALER.load(Relaxed), DEFAULT | DLSS)
+/// Query for the settings layer. Keep answers() tied to the latched
+/// backend used by the dispatch hooks, even when TAA-off is allowed.
+pub fn requires_jitter() -> bool {
+    jitter_required(external_requested(), std::env::var("LARP_ALLOW_TAA_OFF").ok().as_deref())
 }
 
-/// The backend Auto would use with the runtimes already prepared for this run.
-pub fn default_upscaler() -> u32 {
-    evidence_upscaler(None, false)
-}
-
-fn resolve_upscaler(requested: u32, available: impl Fn(u32) -> bool) -> u32 {
-    match requested {
-        DEFAULT => [DLSS, FSR].into_iter().find(|&u| available(u)).unwrap_or(OWN),
-        u if available(u) => u,
-        _ => OWN,
-    }
-}
-
-#[test]
-fn evidence_resolves_auto_and_explicit_backends_like_play() {
-    assert_eq!(resolve_upscaler(DEFAULT, |_| true), DLSS);
-    assert_eq!(resolve_upscaler(DEFAULT, |u| u == FSR), FSR);
-    assert_eq!(resolve_upscaler(DEFAULT, |u| u == XESS), OWN);
-    assert_eq!(resolve_upscaler(DLSS, |u| u == FSR), OWN);
-    assert_eq!(resolve_upscaler(XESS, |u| u == XESS), XESS);
-    assert_eq!(resolve_upscaler(OWN, |_| true), OWN);
-}
-
-// Play has already probed the runtimes. Full only needs to probe the
-// requested candidates, once, after offline preparation has finished.
-pub(crate) fn evidence_upscaler(requested: Option<u32>, offline: bool) -> u32 {
-    if !wanted() || NOT_USED.get().is_some() {
-        return OWN;
-    }
-    resolve_upscaler(requested.unwrap_or(DEFAULT), |u| {
-        ready(u) || (offline && match u {
-            DLSS => prepare().is_ok(),
-            FSR => crate::fsr::prepare().is_ok(),
-            _ => false,
-        })
-    })
+fn jitter_required(external: bool, allow_off: Option<&str>) -> bool {
+    external && !allow_off.is_some_and(|v| v.trim() == "1")
 }
 
 /// The settled output, only after the host has enlarged the write-combined
@@ -230,11 +206,13 @@ pub fn native_available() -> bool {
 const NATIVE: f32 = 0.98;
 const QUALITY: f32 = 2.0 / 3.0;
 
-/// The host upscaler's Auto choice, shared with the F10 value label.
+/// The host upscaler's Auto choice, shared with the F10 value label:
+/// Quality (2/3) on both profiles. Series X once took Performance (0.5:
+/// 540p rendered for a 1080p display, visibly soft); an explicit
+/// `upscaler_scale` still picks any other.
 pub const fn default_scale(console: Console) -> f32 {
     match console {
-        Console::SeriesS => QUALITY,
-        Console::SeriesX => 0.5,
+        Console::SeriesS | Console::SeriesX => QUALITY,
     }
 }
 
@@ -268,41 +246,15 @@ fn native_fallback(taken: u64) -> bool {
         && f32::from_bits(taken as u32) == QUALITY
 }
 
-/// The size the title renders at, as its last upscaler context or dispatch named it (packed; 0: none yet).
-static RENDER: AtomicU64 = AtomicU64::new(0);
-
-fn note_render(size: [u32; 2]) {
-    if size.contains(&0) {
-        return;
-    }
-    let packed = u64::from(size[0]) << 32 | u64::from(size[1]);
-    let before = RENDER.swap(packed, Relaxed);
-    if before != 0 && before != packed {
-        crate::rrraw::clear();
-    }
-}
-
-pub(crate) fn raw_render() -> Option<[u32; 2]> {
-    let packed = RENDER.load(Relaxed);
-    (packed != 0).then(|| [(packed >> 32) as u32, packed as u32])
-}
-
-#[cfg(test)]
-pub(crate) fn raw_render_for_test([width, height]: [u32; 2]) {
-    RENDER.store(u64::from(width) << 32 | u64::from(height), Relaxed);
-}
-
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
 /// number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
-    // The title's reflections come unfiltered for this whole run: only Ray Reconstruction cleans them.
-    if crate::rrraw::running() && which.is_some_and(|w| w != DLSS) {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| tracing::warn!("raw reflections are on: another upscaler can be chosen once they are not"));
+    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | XESS)).unwrap_or(DEFAULT);
+    if crate::rrraw::state::boot_mode() && which != DLSS {
+        tracing::warn!("changing the upscaler while Beer RR raw is armed requires a restart");
         return;
     }
-    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | XESS)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
 }
 
@@ -376,12 +328,9 @@ pub fn status() -> String {
             said.push("Series S native mode unavailable. Using Quality.".to_owned());
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
-            DLSS if crate::rrraw::running() => {
-                said.push("DLSS is active. Raw reflections keep it on while they run.".to_owned());
-            }
-            DLSS => said.push("DLSS is active.".to_owned()),
-            FSR => said.push(crate::fsr::version().map_or("FSR is active.".to_owned(), |v| format!("FSR {v} is active."))),
-            XESS => said.push(crate::xess::version().map_or("XeSS is active.".to_owned(), |v| format!("XeSS {v} is active."))),
+            DLSS => said.push("DLSS answers.".to_owned()),
+            FSR => said.push(crate::fsr::version().map_or("FSR answers.".to_owned(), |v| format!("FSR {v} answers."))),
+            XESS => said.push(crate::xess::version().map_or("XeSS answers.".to_owned(), |v| format!("XeSS {v} answers."))),
             _ => {}
         },
     }
@@ -402,14 +351,11 @@ fn taken() -> u64 {
 /// what the title was answered with, its request for the frame reset is
 /// raised, here and on this thread so that the frame's end finds it at its
 /// first test (module comment), and at every frame until the reset has
-/// taken it. So is it where raw reflections are to end, which they do in the
-/// reset ([`crate::rrraw::frame_reset`]).
+/// taken it.
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    let can_ask = request != 0 && taken != NOT_TAKEN;
-    let end_raw = crate::rrraw::state::frame_begins(can_ask);
-    if can_ask && (end_raw || taken != asked_for()) {
+    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -437,15 +383,6 @@ pub(crate) fn on() -> bool {
     upscaler() != OWN
 }
 
-/// Active upscaler render scale (`render_width / display_width`), or `1.0`
-/// when no external upscaler is active.
-pub(crate) fn current_render_scale() -> f32 {
-    if !on() || NOT_USED.get().is_some() {
-        return 1.0;
-    }
-    crate::mip_bias::render_ratio().unwrap_or_else(|| f32::from_bits(selection() as u32))
-}
-
 // Tequila 94e3ef8: the first samplers can precede the first dispatch.
 // Use only the selected, available DLSS backend and replace the provisional
 // scale as soon as the title sizes its targets (including tile rounding).
@@ -460,27 +397,22 @@ fn dlss_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
 pub fn resetting() {
     SIZES.store(0, Relaxed);
     crate::slotfree::frame_reset();
-    crate::rrraw::frame_reset();
     crate::rr::reset_guides(None);
+    // Beer RR: the raw chain's views and traces were of the old targets.
+    crate::rrraw::state::reset_boot_generation();
     let asked = asked_for();
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
-    if upscaler_of(asked) != DLSS {
-        // Only a DLSS dispatch would let them go, and none comes now.
-        crate::rr::release_guides();
-    }
-    if upscaler_of(was) != upscaler_of(asked) {
-        // Switching away from DLSS or FSR+NIS leaves the cached sharpening
-        // scratch texture unused even when sharpening strength stays > 0.
-        crate::sharpen::schedule_trim();
-    }
     if was != asked {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
             scale = f32::from_bits(asked as u32),
             "upscaler: the settings' choice taken at the title's frame reset"
         );
+        // (The title's own upscaler renders at the same part of the output
+        // as Quality.)
+        nr::make_room(if upscaler_of(asked) == OWN { QUALITY } else { f32::from_bits(asked as u32) });
     }
 }
 
@@ -513,6 +445,20 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
             );
         }
     }
+    let capped = lit_scale(width, height, scale);
+    if capped < scale {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                asked = scale,
+                scale = capped,
+                output = format_args!("{width}x{height}"),
+                "upscaler: the render size is held to {} pixels a side, the most the title's tiled lighting reaches                  (said once)",
+                MAX_TILES * GRID
+            );
+        }
+        scale = capped;
+    }
     let render = scaled_size(width, height, scale, upscaler_of(selected));
     // The size hook can be installed even if the mode hook failed.
     if width > 0 && render.0 > 0 && NOT_USED.get().is_none()
@@ -521,6 +467,21 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
         crate::mip_bias::set_scale(Some(scale));
     }
     render
+}
+
+/// The most tiles of [`GRID`] pixels a side of the render size has. The
+/// title's tiled lighting lists a tile as `y << 8 | x`, nothing of `x`
+/// masked: tile 256 of a row is listed as tile 0 of another, so past pixel
+/// 4096 no tile is lit (ultrawide native/DLAA at 5120 wide lost its right
+/// side's lights). Ported from larp-more-better v0.6.3 (GPL-3.0-or-later).
+const MAX_TILES: i32 = 256;
+
+/// `scale`, or the largest one that keeps both sides of the render size
+/// within [`MAX_TILES`] tiles: one scale for both, so the picture keeps its
+/// shape.
+fn lit_scale(width: i32, height: i32, scale: f32) -> f32 {
+    let longest = width.max(height).max(1) as f32;
+    scale.min((MAX_TILES * GRID) as f32 / longest)
 }
 
 fn scaled_size(width: i32, height: i32, scale: f32, backend: u32) -> (i32, i32) {
@@ -549,7 +510,7 @@ const QUERY_GPU_MEMORY: u64 = 0x0001_0008;
 const FFX_HDR: u32 = 1 << 0;
 const FFX_DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const FFX_MV_JITTERED: u32 = 1 << 2;
-pub(crate) const FFX_DEPTH_INVERTED: u32 = 1 << 3;
+const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
 
 // NGX constants (`nvsdk_ngx_defs.h`).
@@ -562,12 +523,18 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
-/// for DLAA, Quality and Balanced.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: DLSS 4's first transformer
+/// model; kept as the fallback where a runtime refuses [`PRESET_M`].
 const PRESET_K: u32 = 11;
-/// `..._L` and `..._M`: NVIDIA's choice for Ultra Performance and for Performance.
-const PRESET_L: u32 = 12;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: DLSS 4.5's second-generation
+/// transformer, the preset requested by default on an RTX 40 or 50
+/// (larp-more-better v0.6.3, GPL-3.0-or-later; [`preset_by_card`]).
+/// `LARP_DLSS_PRESET` still picks any other.
 const PRESET_M: u32 = 13;
+/// `NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E` / `_F`: RR's
+/// transformer of DLSS 4, and the second generation that came with DLSS 4.5.
+const RR_PRESET_E: u32 = 5;
+const RR_PRESET_F: u32 = 6;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -742,10 +709,7 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
-    /// The preset asked, or `None` to choose by mode ([`sr_preset`]).
-    preset: Option<u32>,
-    /// The card computes presets L and M slowly ([`crate::overlay::advisor::without_fp8`]).
-    without_fp8: bool,
+    preset: u32,
     negate_jitter: bool,
     rr_available: bool,
 }
@@ -776,6 +740,15 @@ static LOCK: Mutex<()> = Mutex::new(());
 
 pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// [`lock`], if nothing of NGX runs now.
+pub(crate) fn try_lock() -> Option<std::sync::MutexGuard<'static, ()>> {
+    match LOCK.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 /// A UTF-16 string, terminated.
@@ -884,7 +857,8 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// NvAPI_SYS_GetDriverAndBranchVersion, in hundredths (580.00 = 58000).
+/// The NVIDIA driver's release in hundredths (580.00 = 58000), by
+/// NvAPI_SYS_GetDriverAndBranchVersion (`nvapi_interface.h`).
 pub(crate) fn driver_version() -> Option<u32> {
     let query = crate::reflex::interface().ok()?;
     // SAFETY: NvAPI's initialized query interface, no reference taken.
@@ -901,42 +875,155 @@ pub(crate) fn driver_version() -> Option<u32> {
     (status == 0 && version != 0).then_some(version)
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), if any.
-fn asked_preset(value: Option<&str>) -> Option<u32> {
-    let value = value?.trim();
-    value.parse().ok().or(match value.to_ascii_uppercase().as_bytes() {
-        [c @ b'A'..=b'O'] => Some(u32::from(c - b'A') + 1),
-        _ => None,
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else the
+/// card's ([`preset_by_card`]).
+fn preset() -> u32 {
+    use crate::framewarp::mfg::{Arch, arch};
+    parse_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref())
+        .unwrap_or_else(|| preset_by_card(arch() == Arch::AmpereTuring, crate::streamline::dlss_int8_wanted()))
+}
+
+/// The preset for a card with nothing asked: M, and K on an RTX 20 or 30.
+/// Those compute M without FP8, which takes 14 to 24 % of their frame rate and
+/// twice the memory of K (press tests; an RTX 3080 Ti at 4K, Quality: 42 fps
+/// with K, 32 with M). The INT8 package brings them kernels of its own for M.
+// The split by card is VODKA v0.9.1's (a7faaf53, skuzadev), GPL-3.0-or-later.
+const fn preset_by_card(without_fp8: bool, int8_kernels: bool) -> u32 {
+    if without_fp8 && !int8_kernels { PRESET_K } else { PRESET_M }
+}
+
+/// `LARP_DLSS_PRESET` as a preset number: a letter `A`..`O` or the number;
+/// `None` for unset or unreadable (the default, [`preset_by_card`]).
+fn parse_preset(raw: Option<&str>) -> Option<u32> {
+    let v = raw?.trim();
+    match v.parse::<u32>() {
+        Ok(n) => Some(n),
+        Err(_) => match v.to_ascii_uppercase().as_bytes() {
+            [c @ b'A'..=b'O'] => Some(u32::from(c - b'A') + 1),
+            _ => None,
+        },
+    }
+}
+
+/// The Super Resolution presets to make a feature with, in turn: the one
+/// asked, then (only for the default M, never an explicit user choice) K,
+/// for a DLSS runtime older than 310.4 that has no preset M.
+fn sr_presets(asked: u32, explicit: bool) -> Vec<u32> {
+    let mut presets = vec![asked];
+    if !explicit && asked == PRESET_M {
+        presets.push(PRESET_K);
+    }
+    presets
+}
+
+fn preset_explicit() -> bool {
+    static EXPLICIT: OnceLock<bool> = OnceLock::new();
+    *EXPLICIT.get_or_init(|| parse_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref()).is_some())
+}
+
+/// The first NVIDIA driver that has RR's preset F (580.00, in hundredths).
+// The check is VODKA v0.9.1's (07f9db80, skuzadev), GPL-3.0-or-later.
+const RR_F_DRIVER: u32 = 58_000;
+
+/// Whether the driver is known and too old for RR's preset F.
+fn rr_f_missing() -> bool {
+    static MISSING: OnceLock<bool> = OnceLock::new();
+    *MISSING.get_or_init(|| {
+        let old = driver_version().filter(|&v| v < RR_F_DRIVER);
+        if let Some(v) = old {
+            tracing::warn!("DLSS RR: NVIDIA driver {}.{:02} is older than 580.00 and has no preset F: preset E stands in for it", v / 100, v % 100);
+        }
+        old.is_some()
     })
 }
 
-/// The preset for a perf-quality value: the one asked, else NVIDIA's own choice, K up to Balanced,
-/// M for Performance and L for Ultra Performance. RTX 20 and 30 cards keep K: they compute M and L
-/// without FP8, which costs more than the lower render size gains.
-fn sr_preset(asked: Option<u32>, without_fp8: bool, quality: i32) -> u32 {
-    asked.unwrap_or(match quality {
-        0 if !without_fp8 => PRESET_M,
-        3 if !without_fp8 => PRESET_L,
-        _ => PRESET_K,
-    })
+/// Whether NGX perf-quality value `quality` ([`perf_quality`]) is a
+/// performance mode: MaxPerf (0) or UltraPerformance (3).
+const fn performance_mode(quality: i32) -> bool {
+    matches!(quality, 0 | 3)
 }
 
-/// The preset of the last Super Resolution feature made; 0 before the first.
-static SR_PRESET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// RR's preset for a mode: the one asked, else (0, the default) E from Balanced
+/// up and F for Performance and Ultra Performance. F keeps hair, skin and signs
+/// sharper while the camera turns, but trembles more where it is dark: by 15 %
+/// under a turning camera, by a sixth to three quarters under a still one (RTX
+/// 4080 SUPER, 3440x1440 Quality, a yard in the afternoon). E stands in for F
+/// where the driver lacks it (`f_missing`, [`rr_f_missing`]).
+const fn rr_render_preset(preset: u32, performance_mode: bool, f_missing: bool) -> u32 {
+    match (preset, performance_mode) {
+        (0, true) | (RR_PRESET_F, _) => if f_missing { RR_PRESET_E } else { RR_PRESET_F },
+        (0, false) => RR_PRESET_E,
+        (preset, _) => preset,
+    }
+}
+
+/// Ray Reconstruction's six hints for `preset` ([`rr_render_preset`]), one a
+/// mode: without them `nvngx_dlssd.dll` picks by itself. After
+/// larp-more-better v0.6.3 (GPL-3.0-or-later).
+fn rr_preset_hints(preset: u32, f_missing: bool) -> [(&'static std::ffi::CStr, u32); 6] {
+    [
+        (c"RayReconstruction.Hint.Render.Preset.DLAA", false),
+        (c"RayReconstruction.Hint.Render.Preset.UltraQuality", false),
+        (c"RayReconstruction.Hint.Render.Preset.Quality", false),
+        (c"RayReconstruction.Hint.Render.Preset.Balanced", false),
+        (c"RayReconstruction.Hint.Render.Preset.Performance", true),
+        (c"RayReconstruction.Hint.Render.Preset.UltraPerformance", true),
+    ]
+    .map(|(mode, performance)| (mode, rr_render_preset(preset, performance, f_missing)))
+}
 
 fn preset_name(preset: u32) -> String {
     match preset {
+        0 => "default".to_owned(),
         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
         n => n.to_string(),
     }
 }
 
+/// The preset of the Super Resolution feature made last (0: none yet).
+static SR_PRESET: AtomicU32 = AtomicU32::new(0);
+/// Publish the kind and accepted preset together. SR preset 0 is a valid
+/// request, distinct from no evaluation and from a standby SR creation.
+static ACTIVE_PRESET: AtomicU64 = AtomicU64::new(0);
+const ACTIVE_SR: u64 = 1 << 32;
+const ACTIVE_RR: u64 = 2 << 32;
+
+fn resolve_active_preset(active: u64, sr: u32, configured: u32) -> u32 {
+    if active != 0 {
+        active as u32
+    } else if sr != 0 {
+        sr
+    } else {
+        configured
+    }
+}
+
 pub(crate) fn active_preset() -> Option<String> {
-    let ngx = NGX.get().filter(|_| upscaler() == DLSS)?;
-    Some(preset_name(match SR_PRESET.load(Relaxed) {
-        0 => sr_preset(ngx.preset, ngx.without_fp8, perf_quality(f32::from_bits(selection() as u32))),
-        made => made,
-    }))
+    NGX.get().filter(|_| upscaler() == DLSS).map(|ngx| {
+        preset_name(resolve_active_preset(ACTIVE_PRESET.load(Relaxed), SR_PRESET.load(Relaxed), ngx.preset))
+    })
+}
+
+pub(crate) fn log_state(reason: &str) {
+    // A settings change may precede device selection. Don't probe or cache
+    // the adapter just to report an as-yet undecided SR default.
+    let sr = NGX.get().map(|ngx| ngx.preset).or_else(|| parse_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref()));
+    let active = ACTIVE_PRESET.load(Relaxed);
+    tracing::info!(
+        target: "dlss_state",
+        reason,
+        rt_mode = %std::env::var("LARP_RT").unwrap_or_else(|_| "unset".to_owned()),
+        rr_asked = crate::rr::asked(),
+        rr_available = rr_available(),
+        rr_vram_deferred = crate::rr::is_vram_deferred(),
+        rr_forced = crate::rr::forced(),
+        firefly_bias_fix = bias_mask::firefly_fix(),
+        sr_preset = %sr.map_or_else(|| "auto".to_owned(), preset_name),
+        rr_preset = %preset_name(crate::rr::preset()),
+        active_preset = %preset_name(resolve_active_preset(active, SR_PRESET.load(Relaxed), sr.unwrap_or_default())),
+        active_rr = active & ACTIVE_RR != 0,
+        "dlss/rr state"
+    );
 }
 
 /// NGX searches the executable and the optional model directory. An
@@ -959,7 +1046,7 @@ fn rr_runtime_present(model: Option<&str>) -> bool {
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
-    if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {
+    if !larp_shader::emit::host_nvidia() {
         return Err("DLSS requires an NVIDIA adapter".to_owned());
     }
     let (module, core) = load_core()?;
@@ -1071,8 +1158,7 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
-    let preset = asked_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref());
-    let without_fp8 = crate::overlay::advisor::without_fp8();
+    let preset = preset();
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx {
         allocate,
@@ -1085,14 +1171,14 @@ pub fn prepare() -> Result<String, String> {
         release,
         layout,
         preset,
-        without_fp8,
         negate_jitter,
         rr_available,
     });
+    log_state("init");
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, RR {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
-        preset.map_or_else(|| "by mode".to_owned(), preset_name),
+        preset_name(preset),
         if rr_available { "available" } else { "unavailable" },
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
@@ -1107,14 +1193,6 @@ pub fn mode_picked(picked: u32, answered: u32) {
         tracing::debug!(picked, answered, "upscaler: the title's mode pick answered with FidelityFX in place of its own, run by DLSS or FSR");
     }
     FORCED.fetch_add(u64::from(picked != answered), Relaxed);
-}
-
-// Count actual RR handles, including in-flight holds during a rebuild.
-// Capability discovery alone cannot guarantee that NGX created a feature.
-static LIVE_RR: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn rr_resident() -> bool {
-    LIVE_RR.load(Relaxed) != 0 && crate::rr::ready()
 }
 
 /// A DLSS feature and the parameter map it is evaluated with. Released
@@ -1132,29 +1210,129 @@ struct Feature {
     auto_exposure: bool,
     /// None for Super Resolution, or whether RR packs roughness with normals.
     packed: Option<bool>,
+    /// Preset accepted when this feature was created (SR or RR).
+    preset: u32,
     last_evaluated: AtomicU64,
-    /// The pictures its history holds, as the card was sent them ([`history_reset`]).
-    history: Arc<AtomicU64>,
-    motion: Mutex<crate::rr::motion::History>,
+    idle_release: AtomicBool,
+}
+
+impl Feature {
+    fn evaluated(&self) {
+        let active = u64::from(self.preset) | if self.packed.is_some() { ACTIVE_RR } else { ACTIVE_SR };
+        if ACTIVE_PRESET.swap(active, Relaxed) != active {
+            log_state("eval_switch");
+        }
+    }
 }
 
 impl Drop for Feature {
     fn drop(&mut self) {
         let Some(ngx) = NGX.get() else { return };
+        let host = crate::host::host();
+        // SAFETY: read-only device health query on a live host device.
+        let device_healthy = host.is_none_or(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_ok());
+        let measured = if self.idle_release.load(Relaxed) && device_healthy { host } else { None };
         let _held = lock();
+        let before = measured.and_then(|host| host.video_memory_groups());
         // SAFETY: a handle and a map from the core, used by nothing that is
-        // still to run (every list that evaluated it held a share).
-        unsafe {
-            let result = (ngx.release)(self.handle as *mut c_void);
-            if !succeeded(result) {
-                tracing::warn!(result = format_args!("{result:#x}"), "DLSS: a feature could not be released");
+        // still to run (every list that evaluated it held a share); skipped
+        // cleanly if the D3D12 device was already removed or reset.
+        if device_healthy {
+            unsafe {
+                if self.handle != 0 {
+                    let result = (ngx.release)(self.handle as *mut c_void);
+                    if !succeeded(result) {
+                        tracing::warn!(result = format_args!("{result:#x}"), "DLSS: a feature could not be released");
+                    }
+                }
+                if self.params != 0 {
+                    (ngx.destroy)(self.params as *mut Params);
+                }
             }
-            (ngx.destroy)(self.params as *mut Params);
         }
-        if self.packed.is_some() {
-            LIVE_RR.fetch_sub(1, Relaxed);
-        }
+        let after = measured.filter(|_| before.is_some()).and_then(|host| host.video_memory_groups());
+        drop(_held);
         RELEASED.fetch_add(1, Relaxed);
+        if let (Some(before), Some(after)) = (before, after) {
+            log_idle_release_video_memory(before, after);
+        }
+    }
+}
+
+fn log_idle_release_video_memory(before: [[u64; 4]; 2], after: [[u64; 4]; 2]) {
+    let segment = |i: usize| {
+        let initial = before[i][1];
+        let current = after[i][1];
+        let delta_mib = ((i128::from(current) - i128::from(initial)) / (1 << 20)) as i64;
+        (initial >> 20, current >> 20, delta_mib)
+    };
+    let (local_before, local_after, local_delta) = segment(0);
+    let (nonlocal_before, nonlocal_after, nonlocal_delta) = segment(1);
+    tracing::info!(
+        target: "vram_telemetry",
+        feature = "upscaler",
+        local_mib_before = local_before,
+        local_mib_after = local_after,
+        local_mib_delta = local_delta,
+        nonlocal_mib_before = nonlocal_before,
+        nonlocal_mib_after = nonlocal_after,
+        nonlocal_mib_delta = nonlocal_delta,
+        "vram_feature_idle_release"
+    );
+}
+
+/// Dispatch limit for a brief RR miss while SR is released (0 disables).
+/// A separate two-present limit applies even with a larger override.
+fn rr_hold_frames() -> u32 {
+    static FRAMES: OnceLock<u32> = OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("LARP_RR_HOLD_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(8)
+            .min(60)
+    })
+}
+
+/// `LARP_RR_BRIEF_MISS` (3 unless said, 0 off, 60 at most): the dispatches
+/// after the last by Ray Reconstruction that go up plain when its guides are
+/// missing and no Super Resolution feature is there. The first frame after
+/// the pause menu or a cut has no G-buffer yet, and the next one has: on a
+/// card past its target, Super Resolution was made for that one frame and let
+/// go after it, a stop of 170 to 375 ms for a picture that had no history to
+/// upscale from either. A longer miss makes the feature.
+fn rr_brief_miss() -> u64 {
+    static MISSES: OnceLock<u64> = OnceLock::new();
+    *MISSES.get_or_init(|| {
+        std::env::var("LARP_RR_BRIEF_MISS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3).min(60)
+    })
+}
+
+static RR_HELD: AtomicU64 = AtomicU64::new(0);
+/// Frames that went up plain in a brief miss ([`rr_brief_miss`]).
+static RR_PLAIN: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+struct RrPicture {
+    dispatch: u64,
+    last_rr_present: u64,
+    output: usize,
+}
+
+impl RrPicture {
+    fn can_hold(self, hold: u64, dispatch: u64, present: u64, output: usize, rr_ready: bool, sr_resident: bool) -> bool {
+        // A loading screen can present hundreds of frames without a single
+        // upscale dispatch. Never extend either window on a held picture.
+        rr_ready
+            && !sr_resident
+            && output == self.output
+            && dispatch.checked_sub(self.dispatch).is_some_and(|gap| (1..=hold).contains(&gap))
+            && present.checked_sub(self.last_rr_present).is_some_and(|gap| gap <= 2)
+    }
+
+    /// Whether a miss at `dispatch` is among the first `most` since.
+    fn missed_briefly(self, most: u64, dispatch: u64) -> bool {
+        dispatch.checked_sub(self.dispatch).is_some_and(|gap| (1..=most).contains(&gap))
     }
 }
 
@@ -1165,12 +1343,24 @@ struct Context {
     max_upscale: [u32; 2],
     feature: Mutex<FeatureSlot>,
     rr_feature: Mutex<FeatureSlot>,
+    /// The feature in `rr_feature` was made ahead ([`make_ahead`]), and no
+    /// dispatch has taken it yet.
+    rr_ahead: AtomicBool,
     dispatches: AtomicU64,
-    output: Arc<Output>,
+    last_rr: Mutex<Option<RrPicture>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS: the runtime's side ([`crate::xess`]).
     xess: Option<crate::xess::Context>,
+}
+
+/// The contexts the title has now.
+static OPEN: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the title has an upscaler context, so that a frame may come that
+/// is dispatched through one.
+fn has_context() -> bool {
+    OPEN.load(Relaxed) != 0
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -1191,6 +1381,13 @@ static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// One snapshot so the overlay never mixes two dispatches during a resize.
 static SIZES: AtomicU64 = AtomicU64::new(0);
 
+/// For `crate::cutlog`: features made and released, histories begun again,
+/// frames without Ray Reconstruction's guides that went up plain, and those
+/// that kept its last picture.
+pub(crate) fn cut_counts() -> [u64; 5] {
+    [&CREATED, &RELEASED, &RESETS, &RR_PLAIN, &RR_HELD].map(|n| n.load(Relaxed))
+}
+
 fn pack_sizes(sizes: [u32; 4]) -> u64 {
     if sizes.iter().any(|&side| side == 0 || side > u16::MAX as u32) {
         return 0;
@@ -1205,6 +1402,96 @@ fn unpack_sizes(bits: u64) -> [u32; 4] {
 pub(crate) fn dispatch_sizes() -> Option<[u32; 4]> {
     let bits = SIZES.load(Relaxed);
     (bits != 0).then(|| unpack_sizes(bits))
+}
+
+/// Whether Ray Reconstruction failed (creation or evaluation) at least once
+/// this boot. Latched; the Beer raw route stays off for the rest of the boot.
+pub(crate) fn rr_broken() -> bool {
+    crate::rr::ever_failed()
+}
+
+/// Whether Ray Reconstruction is actually denoising: wanted, usable, and the
+/// last evaluation was taken by RR rather than SR.
+pub(crate) fn rr_denoising() -> bool {
+    crate::rr::ready() && crate::rr::denoising_sustained()
+}
+
+/// The live render and output sizes of the running upscaler.
+pub(crate) fn live_sizes() -> Option<([u32; 2], [u32; 2])> {
+    dispatch_sizes().map(|[rw, rh, ow, oh]| ([rw, rh], [ow, oh]))
+}
+
+/// The live render size used by the raw reflection route.
+pub(crate) fn raw_render() -> Option<[u32; 2]> {
+    dispatch_sizes().map(|[rw, rh, _, _]| [rw, rh])
+}
+
+/// A left-handed, row-vector perspective projection (`w = +z`), as the RR
+/// feature wants it for the raw reflection route. `None` for degenerate planes.
+fn perspective_lh(near: f64, far: f64, fov: f64, aspect: f64, depth_inverted: bool) -> Option<[[f64; 4]; 4]> {
+    const FAR_LIMIT: f64 = 1e30;
+    if !(near.is_finite()
+        && !far.is_nan()
+        && near > 0.0
+        && near < far.min(FAR_LIMIT)
+        && fov.is_finite()
+        && fov > 0.01
+        && fov < 3.1
+        && aspect.is_finite()
+        && aspect > 0.1
+        && aspect < 10.0)
+    {
+        return None;
+    }
+    let sy = 1.0 / (fov * 0.5).tan();
+    let sx = sy / aspect;
+    let (a, b) = match (far >= FAR_LIMIT, depth_inverted) {
+        (false, false) => (far / (far - near), -near * far / (far - near)),
+        (false, true) => (-near / (far - near), near * far / (far - near)),
+        (true, false) => (1.0, -near),
+        (true, true) => (0.0, near),
+    };
+    let to_clip = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, 1.0], [0.0, 0.0, b, 0.0]];
+    to_clip.iter().flatten().all(|v| v.is_finite()).then_some(to_clip)
+}
+
+fn gpu_camera_matrices(
+    cam: crate::rrhit::GpuCamera,
+    render: [u32; 2],
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+) -> Option<[[[f32; 4]; 4]; 2]> {
+    if planes.iter().any(|p| p.is_nan()) || render[0] == 0 || render[1] == 0 {
+        return None;
+    }
+    let near = f64::from(planes[0].min(planes[1]));
+    let far = f64::from(planes[0].max(planes[1]));
+    let aspect = if cam.scale[0] > 0.0 && cam.scale[1] > 0.0 {
+        f64::from(cam.scale[1] / cam.scale[0])
+    } else {
+        f64::from(render[0]) / f64::from(render[1])
+    };
+    let to_clip = perspective_lh(near, far, f64::from(fov), aspect, depth_inverted)?;
+    Some([cam.world_to_view_lh, to_clip.map(|row| row.map(|v| v as f32))])
+}
+
+/// Converts the raw trace pose through the same handedness and translation
+/// path as the stock resolve camera (Beer RR). The trace decoder has already
+/// converted the title's origin offset.
+pub(crate) fn raw_trace_camera_matrices(
+    camera: crate::rrraw::hit::Camera,
+    render: [u32; 2],
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+) -> Option<[[[f32; 4]; 4]; 2]> {
+    if (camera.projection[3][2] > 0.0) != depth_inverted {
+        return None;
+    }
+    let scale = [camera.projection[0][0], camera.projection[1][1]];
+    let camera = crate::rrhit::GpuCamera::from_rh_pose(camera.world_to_view, camera.position, scale)?;
+    gpu_camera_matrices(camera, render, planes, fov, depth_inverted)
 }
 
 /// Wait for the actual dispatch size when an upscaler is running.
@@ -1327,8 +1614,9 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
+        rr_ahead: AtomicBool::new(false),
         dispatches: AtomicU64::new(0),
-        output: Arc::default(),
+        last_rr: Mutex::new(None),
         fsr,
         xess,
     };
@@ -1342,8 +1630,17 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
         "upscaler: the title made its FidelityFX context"
     );
+    if upscaler == DLSS {
+        crate::rr::make_ahead();
+        menu::make_ahead();
+    }
+    let ctx = Arc::new(ctx);
+    if upscaler == DLSS && crate::enabled_by_default("LARP_UPSCALER_AHEAD") {
+        make_ahead(&ctx);
+    }
     // SAFETY: the title's slot for the context.
-    unsafe { context.write(Arc::into_raw(Arc::new(ctx)).cast_mut().cast()) };
+    unsafe { context.write(Arc::into_raw(ctx).cast_mut().cast()) };
+    OPEN.fetch_add(1, Relaxed);
     code
 }
 
@@ -1358,17 +1655,161 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         return FFX_PARAMETER;
     }
     // SAFETY: made by `create_context`; the title destroys it once.
-    let ctx = unsafe { Arc::from_raw(ctx.cast::<Context>().cast_const()) };
-    if ctx.fsr.is_none() && ctx.xess.is_none() {
-        crate::rr::hit::release();
-        crate::rrraw::clear();
+    let ctx = unsafe { Arc::from_raw(ctx.cast_const().cast::<Context>()) };
+    for slot in [&ctx.feature, &ctx.rr_feature] {
+        if let Some(feature) = take_feature(slot) {
+            retire_feature(feature);
+        }
     }
-    crate::sharpen::schedule_trim();
+    reap_completed_leases(crate::frame::current(), crate::host::submissions());
     drop(ctx);
+    // Fence-retired; the next combine remakes the ring.
+    mask_combine::clear();
+    sanitize::clear();
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
+    OPEN.fetch_sub(1, Relaxed);
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
     FFX_OK
+}
+
+/// The slot's feature, for a context that goes. None if a thread is making
+/// one ahead ([`feature_ahead`]): no dispatch has used that one, and it goes
+/// with that thread's share of the context.
+fn take_feature<T>(slot: &Mutex<FeatureSlot<T>>) -> Option<Arc<T>> {
+    match slot.try_lock() {
+        Ok(mut slot) => slot.feature.take(),
+        Err(TryLockError::Poisoned(e)) => e.into_inner().feature.take(),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// What must be free on the card for a feature to be made ahead: it takes
+/// some 0.8 GB at an output of 3840x2160, beside what the title is loading.
+const AHEAD_ROOM: u64 = 2 << 30;
+
+/// Whether the card has [`AHEAD_ROOM`]. Unknown figures: it has not.
+fn room_ahead(figures: Option<crate::cardmem::Figures>) -> bool {
+    figures.is_some_and(|f| f.budget != 0 && f.budget.saturating_sub(f.used) >= AHEAD_ROOM)
+}
+
+/// What the context's dispatches ask for while the title renders at the
+/// largest size it made the context for, and gives an exposure texture or
+/// leaves the exposure to DLSS by the context's flag.
+fn request_ahead(
+    console: Console,
+    native_output: Option<(u32, u32)>,
+    flags: u32,
+    max_render: [u32; 2],
+    max_upscale: [u32; 2],
+) -> FeatureRequest {
+    feature_request(console, native_output, max_render, max_render, max_upscale, flags & FFX_AUTO_EXPOSURE != 0)
+}
+
+/// Makes what the context's first dispatch would stop for, on a thread of
+/// its own: Ray Reconstruction's feature with Super Resolution's as its
+/// standby, or the latter alone, and the pipelines of the passes around them.
+/// The title makes its context as it begins to load, 14 to 39 s before the
+/// first frame of the world, and some 3 s before the next one after a change
+/// of its render size; that frame's list stood 205 ms at the dispatch while
+/// all this was made. The features are the ones the dispatch would make. One
+/// that asks for another (a smaller render size) makes it as before, as does
+/// one that finds none. `LARP_UPSCALER_AHEAD=0` leaves all of it to the
+/// dispatch.
+fn make_ahead(ctx: &Arc<Context>) {
+    let ctx = Arc::clone(ctx);
+    let begun = crate::pipeline::worker_builder().name("larp-dlss-ahead".into()).spawn(move || {
+        let (Some(ngx), Some(host)) = (NGX.get(), crate::host::host()) else { return };
+        let started = Instant::now();
+        let native_output = BUDGETED_OUTPUT.get().copied().filter(|_| f32::from_bits(selection() as u32) == 1.0);
+        let sr = request_ahead(crate::console::current(), native_output, ctx.flags, ctx.max_render, ctx.max_upscale);
+        let rr = crate::rr::ready().then(crate::rr::packed).flatten().map(|packed| FeatureRequest { packed: Some(packed), ..sr });
+        let first = room_ahead(crate::cardmem::fresh_figures()) && feature_ahead(host, ngx, &ctx, rr.unwrap_or(sr));
+        // The standby under the first dispatch's own conditions.
+        let keep = keep_sr_with_rr();
+        let standby = first
+            && rr.is_some()
+            && keep != Some(false)
+            && (keep == Some(true) || sr_room_now(ctx.max_render, ctx.max_upscale) == SrRoom::Resident)
+            && crate::enabled_by_default("LARP_RR_PREWARM_SR")
+            && crate::cardmem::fresh_figures()
+                .is_some_and(|m| should_prewarm_sr(m.budget, m.used, true, Instant::now(), &SR_BACKOFF))
+            && feature_ahead(host, ngx, &ctx, sr);
+        let features_ms = started.elapsed().as_secs_f64() * 1e3;
+        sanitize::make_ahead(&host.device);
+        crate::sharpen::make_ahead(&host.device, ctx.flags & FFX_HDR != 0);
+        tracing::info!(
+            ray_reconstruction = first && rr.is_some(),
+            super_resolution = standby || first && rr.is_none(),
+            features_ms,
+            ms = started.elapsed().as_secs_f64() * 1e3,
+            "DLSS: made ahead of the context's first frame (LARP_UPSCALER_AHEAD)"
+        );
+    });
+    if let Err(error) = begun {
+        tracing::warn!(%error, "DLSS: no thread to make the features ahead on; the first dispatch makes them");
+    }
+}
+
+/// Makes the feature `request` asks for into its empty slot, on a list of
+/// ours, and returns once the card has run that. A dispatch that needs the
+/// feature meanwhile waits at the slot, for less than it would take to make
+/// it; its list goes to the card behind ours. False where none was made: the
+/// slot is then as it was, for the dispatch.
+fn feature_ahead(host: &crate::host::Host, ngx: &Ngx, ctx: &Arc<Context>, request: FeatureRequest) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let rr = request.packed.is_some();
+    let slot = if rr { &ctx.rr_feature } else { &ctx.feature };
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    // A dispatch was here first, or the title has let the context go.
+    if slot.feature.is_some() || slot.refused.is_some() || Arc::strong_count(ctx) == 1 {
+        return false;
+    }
+    let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    // SAFETY: plain creation of objects of our own.
+    let ours = unsafe {
+        (|| -> windows::core::Result<_> {
+            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(kind)?;
+            let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, kind, &allocator, None)?;
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            Ok((allocator, list, fence))
+        })()
+    };
+    let (allocator, list, fence) = match ours {
+        Ok(ours) => ours,
+        Err(error) => {
+            tracing::warn!(%error, "DLSS: no list to make a feature ahead on");
+            return false;
+        }
+    };
+    let made = {
+        let _held = lock();
+        make_feature(ngx, ctx, list.as_raw(), request).map(Arc::new)
+    };
+    let Some(feature) = made else { return false };
+    // SAFETY: an open list of ours.
+    if let Err(error) = unsafe { list.Close() } {
+        tracing::warn!(%error, "DLSS: a feature made ahead did not record");
+        return false;
+    }
+    if let Err(error) = host.run_own_over_picture(&list, &fence, 1) {
+        tracing::warn!(%error, "DLSS: a feature made ahead could not be followed");
+        // The card may still run the list: nothing it names goes.
+        std::mem::forget((allocator, list, feature));
+        return false;
+    }
+    slot.feature = Some(Arc::clone(&feature));
+    if rr {
+        ctx.rr_ahead.store(true, Relaxed);
+    }
+    drop(slot);
+    // SAFETY: our fence.
+    while unsafe { fence.GetCompletedValue() } < 1 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // What the list named is let go of only now.
+    drop((allocator, list, feature));
+    true
 }
 
 /// FSR's Halton number (`ffx_fsr3upscaler.cpp` `halton`).
@@ -1417,8 +1858,13 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            // (A DLSS context's: FSR's answered above, XeSS has no Ray
+            // Reconstruction.)
+            // SAFETY: made by `create_context`, alive until the title
+            // destroys it.
+            let other = !ctx.is_null() && unsafe { (*ctx.cast::<Context>()).xess.is_some() };
+            let rr = !other && upscaler() == DLSS && crate::rr::ready();
+            let count = jitter_phases(render, display, rr);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1479,6 +1925,39 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
+/// Ray Reconstruction gathers its picture over at least so many jitter
+/// positions, also where few pixels or none are left out (Darner #1229).
+const RR_PHASES: i32 = 32;
+
+/// The jitter positions for a render width and a display width. As FSR: 8
+/// times the ratio of pixel areas.
+fn jitter_phases(render: u32, display: u32, rr: bool) -> i32 {
+    let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+    if rr { count.max(RR_PHASES) } else { count }
+}
+
+/// What a feature is made with, of the context's flags. Ray Reconstruction
+/// never has auto exposure (Darner #1229).
+fn creation_flags(ctx_flags: u32, auto_exposure: bool, rr: bool) -> i32 {
+    let mut flags = 0;
+    if ctx_flags & FFX_HDR != 0 {
+        flags |= DLSS_IS_HDR;
+    }
+    if ctx_flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
+        flags |= DLSS_MV_LOW_RES;
+    }
+    if ctx_flags & FFX_MV_JITTERED != 0 {
+        flags |= DLSS_MV_JITTERED;
+    }
+    if ctx_flags & FFX_DEPTH_INVERTED != 0 {
+        flags |= DLSS_DEPTH_INVERTED;
+    }
+    if auto_exposure && !rr {
+        flags |= DLSS_AUTO_EXPOSURE;
+    }
+    flags
+}
+
 /// The perf-quality value for a render-to-output ratio. Ultra Quality (0.77) is told as MaxQuality: NGX has a value for
 /// UltraQuality (4) but refuses to make a feature with it (0xBAD00010,
 /// for DLSS and Ray Reconstruction alike), and takes any render size up to
@@ -1502,7 +1981,7 @@ fn make_feature(
     request: FeatureRequest,
 ) -> Option<Feature> {
     let FeatureRequest { render, output, quality, auto_exposure, packed } = request;
-    let started = Instant::now();
+    let auto_exposure = auto_exposure && packed.is_none();
     let _zone = larp_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
@@ -1512,22 +1991,7 @@ fn make_feature(
         return None;
     }
     let map = Map { params, layout: ngx.layout };
-    let mut flags = 0;
-    if ctx.flags & FFX_HDR != 0 {
-        flags |= DLSS_IS_HDR;
-    }
-    if ctx.flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
-        flags |= DLSS_MV_LOW_RES;
-    }
-    if ctx.flags & FFX_MV_JITTERED != 0 {
-        flags |= DLSS_MV_JITTERED;
-    }
-    if ctx.flags & FFX_DEPTH_INVERTED != 0 {
-        flags |= DLSS_DEPTH_INVERTED;
-    }
-    if auto_exposure {
-        flags |= DLSS_AUTO_EXPOSURE;
-    }
+    let flags = creation_flags(ctx.flags, auto_exposure, packed.is_some());
     map.set_u32(c"CreationNodeMask", 1);
     map.set_u32(c"VisibilityNodeMask", 1);
     map.set_u32(c"Width", render[0]);
@@ -1538,39 +2002,34 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    let (feature_id, hints, preset_val) = if let Some(is_packed) = packed {
+    // Each preset to try, in turn, with its six hints: RR's one, or SR's
+    // asked preset then K for a runtime without M.
+    let tries: Vec<(u32, [(&'static std::ffi::CStr, u32); 6])> = if let Some(is_packed) = packed {
         map.set_i32(c"DLSS.Denoise.Mode", 1);
         map.set_i32(c"DLSS.Roughness.Mode", i32::from(is_packed));
         map.set_i32(c"DLSS.Use.HW.Depth", 1);
-        (
-            NGX_FEATURE_SUPER_SAMPLING_DENOISING,
-            [
-                c"RayReconstruction.Hint.Render.Preset.DLAA",
-                c"RayReconstruction.Hint.Render.Preset.Quality",
-                c"RayReconstruction.Hint.Render.Preset.Balanced",
-                c"RayReconstruction.Hint.Render.Preset.Performance",
-                c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
-                c"RayReconstruction.Hint.Render.Preset.UltraQuality",
-            ],
-            crate::rr::preset(),
-        )
+        let (asked, performance) = (crate::rr::preset(), performance_mode(quality));
+        let f_missing = rr_render_preset(asked, performance, false) == RR_PRESET_F && rr_f_missing();
+        vec![(rr_render_preset(asked, performance, f_missing), rr_preset_hints(asked, f_missing))]
     } else {
-        (
-            NGX_FEATURE_SUPER_SAMPLING,
-            [
-                c"DLSS.Hint.Render.Preset.DLAA",
-                c"DLSS.Hint.Render.Preset.Quality",
-                c"DLSS.Hint.Render.Preset.Balanced",
-                c"DLSS.Hint.Render.Preset.Performance",
-                c"DLSS.Hint.Render.Preset.UltraPerformance",
-                c"DLSS.Hint.Render.Preset.UltraQuality",
-            ],
-            sr_preset(ngx.preset, ngx.without_fp8, quality),
-        )
+        sr_presets(ngx.preset, preset_explicit())
+            .into_iter()
+            .map(|p| {
+                (
+                    p,
+                    [
+                        (c"DLSS.Hint.Render.Preset.DLAA", p),
+                        (c"DLSS.Hint.Render.Preset.Quality", p),
+                        (c"DLSS.Hint.Render.Preset.Balanced", p),
+                        (c"DLSS.Hint.Render.Preset.Performance", p),
+                        (c"DLSS.Hint.Render.Preset.UltraPerformance", p),
+                        (c"DLSS.Hint.Render.Preset.UltraQuality", p),
+                    ],
+                )
+            })
+            .collect()
     };
-    for hint in hints {
-        map.set_u32(hint, preset_val);
-    }
+    let feature_id = if packed.is_some() { NGX_FEATURE_SUPER_SAMPLING_DENOISING } else { NGX_FEATURE_SUPER_SAMPLING };
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
@@ -1584,8 +2043,28 @@ fn make_feature(
     } else {
         "right before the DLSS feature is made"
     });
-    // SAFETY: an open host list, a map of the core's and its out pointer.
-    let result = unsafe { (ngx.create)(list, feature_id, params, &mut handle) };
+    let mut result = 0xBAD0_0000;
+    let mut preset_val = tries.first().map_or(0, |t| t.0);
+    for (i, (preset, hints)) in tries.iter().enumerate() {
+        for (hint, value) in hints {
+            map.set_u32(hint, *value);
+        }
+        handle = std::ptr::null_mut();
+        preset_val = *preset;
+        // SAFETY: an open host list, a map of the core's and its out pointer.
+        result = unsafe { (ngx.create)(list, feature_id, params, &mut handle) };
+        if succeeded(result) && !handle.is_null() {
+            break;
+        }
+        if let Some((next, _)) = tries.get(i + 1) {
+            tracing::warn!(
+                result = format_args!("{result:#x}"),
+                preset = preset_name(*preset),
+                next = preset_name(*next),
+                "DLSS: the runtime refused this preset (a DLSS runtime older than 310.4 has no preset M); trying the next"
+            );
+        }
+    }
     memory(if packed.is_some() {
         "right after the DLSS Ray Reconstruction feature is made"
     } else {
@@ -1598,13 +2077,8 @@ fn make_feature(
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
-    if packed.is_some() {
-        LIVE_RR.fetch_add(1, Relaxed);
-    } else {
+    if packed.is_none() {
         SR_PRESET.store(preset_val, Relaxed);
-        // Count successful SR creation (including standby) from the start
-        // of the request, so a slow NGX call cannot hide a quick fallback.
-        SR_BACKOFF.lock().unwrap_or_else(|e| e.into_inner()).created(started);
     }
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
@@ -1624,9 +2098,9 @@ fn make_feature(
         quality,
         auto_exposure,
         packed,
+        preset: preset_val,
         last_evaluated: AtomicU64::new(0),
-        history: Arc::default(),
-        motion: Mutex::default(),
+        idle_release: AtomicBool::new(false),
     })
 }
 
@@ -1670,7 +2144,7 @@ struct FeatureSlot<T = Feature> {
     feature: Option<Arc<T>>,
     /// A refused creation is only retried with a different request.
     refused: Option<FeatureRequest>,
-    idle: SrIdle,
+    idle: SrIdle<T>,
 }
 
 impl<T> Default for FeatureSlot<T> {
@@ -1679,24 +2153,464 @@ impl<T> Default for FeatureSlot<T> {
     }
 }
 
-fn ensure_feature(
+struct SrIdle<T = Feature> {
+    frames: u32,
+    released: bool,
+    sr_dispatch: u64,
+    draining: Option<(Weak<T>, u64)>,
+}
+
+impl<T> Default for SrIdle<T> {
+    fn default() -> Self {
+        Self { frames: 0, released: false, sr_dispatch: 0, draining: None }
+    }
+}
+
+const SR_DRAIN_MOST_DISPATCHES: u64 = 8;
+
+enum SrHandoff<T> {
+    Clear(Option<Arc<T>>),
+    Draining(Option<Arc<T>>),
+}
+
+fn sr_still_draining<T>(draining: &Option<(Weak<T>, u64)>, dispatch: u64) -> bool {
+    draining
+        .as_ref()
+        .is_some_and(|(sr, since)| sr.strong_count() > 0 && dispatch.saturating_sub(*since) < SR_DRAIN_MOST_DISPATCHES)
+}
+
+fn hand_off_sr<T>(
+    feature: &mut Option<Arc<T>>,
+    draining: &mut Option<(Weak<T>, u64)>,
+    dispatch: u64,
+) -> SrHandoff<T> {
+    if sr_still_draining(draining, dispatch) {
+        return SrHandoff::Draining(None);
+    }
+    *draining = None;
+    let Some(sr) = feature.take() else { return SrHandoff::Clear(None) };
+    if Arc::strong_count(&sr) == 1 {
+        return SrHandoff::Clear(Some(sr));
+    }
+    *draining = Some((Arc::downgrade(&sr), dispatch));
+    SrHandoff::Draining(Some(sr))
+}
+
+fn sr_drain_notice() {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::info!(
+            "DLSS: Ray Reconstruction is made once the submissions using Super Resolution have finished, so the two \
+             never hold scratch memory together; the upscale waits a few frames (said once)"
+        );
+    }
+}
+
+const SR_IDLE_GRACE_FRAMES: [u32; 3] = [180, 600, 1800];
+const SR_FLIP_WINDOW: Duration = Duration::from_secs(60);
+const SR_FLIPS_TO_PIN: usize = 3;
+
+static SR_BACKOFF: Mutex<SrBackoff> = Mutex::new(SrBackoff::new());
+
+struct SrBackoff {
+    step: usize,
+    recreated: VecDeque<Instant>,
+    pinned: bool,
+    released_at: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SrRecreate {
+    Stepped { grace: u32 },
+    Pinned,
+}
+
+impl SrBackoff {
+    const fn new() -> Self {
+        Self { step: 0, recreated: VecDeque::new(), pinned: false, released_at: None }
+    }
+
+    fn grace(&self) -> u32 {
+        SR_IDLE_GRACE_FRAMES[self.step.min(SR_IDLE_GRACE_FRAMES.len() - 1)]
+    }
+
+    fn note_released(&mut self, now: Instant) {
+        self.released_at = Some(now);
+    }
+
+    fn recreated(&mut self, now: Instant) -> Option<SrRecreate> {
+        if self.pinned {
+            return None;
+        }
+        self.step = (self.step + 1).min(SR_IDLE_GRACE_FRAMES.len() - 1);
+        self.recreated.retain(|&at| now.saturating_duration_since(at) <= SR_FLIP_WINDOW);
+        self.recreated.push_back(now);
+        if self.recreated.len() >= SR_FLIPS_TO_PIN {
+            self.pinned = true;
+            return Some(SrRecreate::Pinned);
+        }
+        Some(SrRecreate::Stepped { grace: self.grace() })
+    }
+}
+
+fn sr_idle_release_flag(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|raw| sr_override(&raw.to_string_lossy()))
+        .unwrap_or(true)
+}
+
+fn sr_idle_release_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = sr_idle_release_flag(std::env::var_os("LARP_DLSS_SR_IDLE_RELEASE").as_deref());
+        tracing::info!(on, "DLSS: idle Super Resolution release under Ray Reconstruction (LARP_DLSS_SR_IDLE_RELEASE)");
+        on
+    })
+}
+
+const SR_RESIDENT_LEAST_MIB: u64 = 14 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Headroom {
+    Unreported,
+    NearTarget,
+    Clear,
+    PastTarget,
+}
+
+impl Headroom {
+    fn of(figures: Option<crate::cardmem::Figures>) -> Self {
+        match figures {
+            Some(f) if f.budget == 0 || f.used == 0 => Self::Unreported,
+            Some(f) if f.used > f.target() => Self::PastTarget,
+            Some(f) if f.used.saturating_add(f.reserve()) >= f.target() => Self::NearTarget,
+            Some(_) => Self::Clear,
+            None => Self::Unreported,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SrRoom {
+    Resident,
+    Release,
+    Pressed,
+}
+
+fn sr_room(low_memory: bool, dedicated_mib: u64, headroom: Headroom, vram_tight: bool) -> SrRoom {
+    match headroom {
+        Headroom::PastTarget => SrRoom::Pressed,
+        Headroom::Clear if !low_memory && !vram_tight && dedicated_mib > SR_RESIDENT_LEAST_MIB => SrRoom::Resident,
+        _ => SrRoom::Release,
+    }
+}
+
+fn low_memory_flag(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|raw| sr_override(&raw.to_string_lossy()))
+        .unwrap_or(false)
+}
+
+fn low_memory_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let low_memory = low_memory_flag(std::env::var_os("LARP_LOW_MEMORY").as_deref());
+        let dedicated_mib = dedicated_mib();
+        tracing::info!(
+            low_memory,
+            dedicated_mib,
+            resident_above_mib = SR_RESIDENT_LEAST_MIB,
+            resident = sr_room(low_memory, dedicated_mib, Headroom::Clear, false) == SrRoom::Resident,
+            "DLSS: an idle Super Resolution feature under Ray Reconstruction stays resident only while the card's \
+             headroom is verified (more than the resident floor, no LARP_LOW_MEMORY, budget and use reported and clear \
+             of the VRAM target, not Native/DLAA on a tight card); past the target it is freed at once"
+        );
+        low_memory
+    })
+}
+
+fn dedicated_mib() -> u64 {
+    crate::cardmem::dedicated_bytes() >> 20
+}
+
+fn sr_room_now(render: [u32; 2], upscale: [u32; 2]) -> SrRoom {
+    let dedicated_mib = dedicated_mib();
+    sr_room(
+        low_memory_on(),
+        dedicated_mib,
+        Headroom::of(crate::cardmem::figures()),
+        vram_tight_for(render, upscale, dedicated_mib),
+    )
+}
+
+const RR_IDLE_GRACE_FRAMES: u32 = 300;
+const RR_IDLE_GRACE_FRAMES_TIGHT_VRAM: u32 = 8;
+const TIGHT_VRAM_MIB: u64 = 17_408;
+
+fn near_native(render: [u32; 2], upscale: [u32; 2]) -> bool {
+    u64::from(render[0]) * 10 >= u64::from(upscale[0].max(1)) * 9
+}
+
+fn vram_tight_for(render: [u32; 2], upscale: [u32; 2], dedicated_mib: u64) -> bool {
+    near_native(render, upscale) && dedicated_mib > 0 && dedicated_mib <= TIGHT_VRAM_MIB
+}
+
+fn rr_idle_grace(vram_tight: bool) -> u32 {
+    if vram_tight { RR_IDLE_GRACE_FRAMES_TIGHT_VRAM } else { RR_IDLE_GRACE_FRAMES }
+}
+
+fn sr_hand_off_on_rr_create(backoff: &Mutex<SrBackoff>, vram_tight: bool, room: SrRoom) -> bool {
+    match room {
+        SrRoom::Pressed => true,
+        SrRoom::Resident => vram_tight,
+        SrRoom::Release => vram_tight || !backoff.lock().unwrap_or_else(|e| e.into_inner()).pinned,
+    }
+}
+
+fn sr_dispatched<T>(slot: &mut FeatureSlot<T>, dispatch: u64) {
+    slot.idle.frames = 0;
+    slot.idle.sr_dispatch = slot.idle.sr_dispatch.max(dispatch);
+}
+
+fn sr_made<T>(slot: &mut FeatureSlot<T>, backoff: &Mutex<SrBackoff>, now: impl FnOnce() -> Instant) -> Option<SrRecreate> {
+    if !std::mem::take(&mut slot.idle.released) {
+        return None;
+    }
+    backoff.lock().unwrap_or_else(|e| e.into_inner()).recreated(now())
+}
+
+fn install<T>(
+    slot: &mut FeatureSlot<T>,
+    rr: bool,
+    asked: FeatureRequest,
+    made: Option<Arc<T>>,
+    backoff: &Mutex<SrBackoff>,
+    now: impl FnOnce() -> Instant,
+) -> (Option<Arc<T>>, Option<SrRecreate>) {
+    slot.refused = made.is_none().then_some(asked);
+    let recreate = if rr || made.is_none() { None } else { sr_made(slot, backoff, now) };
+    (std::mem::replace(&mut slot.feature, made), recreate)
+}
+
+fn detach_idle_sr(
+    slot: &Mutex<FeatureSlot>,
+    backoff: &Mutex<SrBackoff>,
+    enabled: bool,
+    room: SrRoom,
+    dispatch: u64,
+) -> Option<(Arc<Feature>, u32)> {
+    if !enabled {
+        return None;
+    }
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.feature.is_none() || dispatch <= slot.idle.sr_dispatch {
+        return None;
+    }
+    if room == SrRoom::Resident {
+        slot.idle.frames = 0;
+        return None;
+    }
+    slot.idle.frames = slot.idle.frames.saturating_add(1);
+    if room == SrRoom::Release {
+        let backoff = backoff.lock().unwrap_or_else(|e| e.into_inner());
+        if backoff.pinned || slot.idle.frames < backoff.grace() {
+            return None;
+        }
+    }
+    let feature = slot.feature.take()?;
+    let idle_frames = std::mem::take(&mut slot.idle.frames);
+    slot.idle.released = true;
+    feature.idle_release.store(true, Relaxed);
+    backoff.lock().unwrap_or_else(|e| e.into_inner()).note_released(Instant::now());
+    Some((feature, idle_frames))
+}
+
+fn retire_idle_sr(feature: Arc<Feature>, idle_frames: u32, card_past_target: bool) {
+    tracing::info!(
+        idle_frames,
+        card_past_target,
+        render = format_args!("{}x{}", feature.render[0], feature.render[1]),
+        output = format_args!("{}x{}", feature.output[0], feature.output[1]),
+        "DLSS: Super Resolution feature idle under Ray Reconstruction; released after the submissions using it finish"
+    );
+    retire_feature(feature);
+}
+
+fn detach_idle_rr(slot: &Mutex<FeatureSlot>, enabled: bool, immediate: bool, grace: u32) -> Option<Arc<Feature>> {
+    if !enabled && !immediate {
+        return None;
+    }
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    slot.feature.as_ref()?;
+    if !immediate {
+        slot.idle.frames = slot.idle.frames.saturating_add(1);
+        if slot.idle.frames < grace {
+            return None;
+        }
+    }
+    slot.idle.frames = 0;
+    slot.refused = None;
+    let feature = slot.feature.take()?;
+    feature.idle_release.store(true, Relaxed);
+    Some(feature)
+}
+
+struct FeatureLeaseEntry<T = Feature> {
+    frame: u64,
+    started_after: u64,
+    lease: Arc<Mutex<Option<Arc<T>>>>,
+}
+
+static ACTIVE_LEASES: Mutex<Vec<FeatureLeaseEntry>> = Mutex::new(Vec::new());
+
+fn reap_completed_leases_in<T>(
+    leases: &mut Vec<FeatureLeaseEntry<T>>,
+    current_frame: u64,
+    (now_started, now_finished): (u64, u64),
+) -> Vec<Arc<T>> {
+    let mut released = Vec::new();
+    leases.retain_mut(|entry| {
+        if entry.started_after == u64::MAX && current_frame >= entry.frame.saturating_add(2) {
+            entry.started_after = now_started;
+        }
+        if now_finished >= entry.started_after {
+            if let Some(f) = entry.lease.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                released.push(f);
+            }
+            false
+        } else {
+            Arc::strong_count(&entry.lease) > 1
+        }
+    });
+    released
+}
+
+fn reap_completed_leases(current_frame: u64, submissions: (u64, u64)) {
+    let released = {
+        let mut guard = ACTIVE_LEASES.lock().unwrap_or_else(|e| e.into_inner());
+        reap_completed_leases_in(&mut guard, current_frame, submissions)
+    };
+    for feature in released {
+        retire_feature(feature);
+    }
+}
+
+fn hold_feature_on_list(list: &crate::host::HostList, feature: Arc<Feature>) {
+    let frame = crate::frame::current();
+    reap_completed_leases(frame, crate::host::submissions());
+    let lease = Arc::new(Mutex::new(Some(feature)));
+    ACTIVE_LEASES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(FeatureLeaseEntry {
+            frame,
+            started_after: u64::MAX,
+            lease: Arc::clone(&lease),
+        });
+    list.hold(Box::new(lease));
+}
+
+fn sr_recreate_notice(recreate: SrRecreate) {
+    match recreate {
+        SrRecreate::Stepped { grace } => tracing::info!(
+            next_grace_frames = grace,
+            "DLSS: Super Resolution needed again after an idle release; feature made again"
+        ),
+        SrRecreate::Pinned => tracing::info!(
+            "DLSS: Super Resolution made again {SR_FLIPS_TO_PIN} times within {} s; kept resident for the rest of the session",
+            SR_FLIP_WINDOW.as_secs()
+        ),
+    }
+}
+
+fn feature_matches(f: &Feature, render: [u32; 2], request: FeatureRequest) -> bool {
+    f.output == request.output
+        && f.quality == request.quality
+        && render[0] <= f.render[0]
+        && render[1] <= f.render[1]
+        // (RR is made without it whatever is asked.)
+        && (f.auto_exposure || !request.auto_exposure || request.packed.is_some())
+        && f.packed == request.packed
+}
+
+enum RrEnsure {
+    Ready { feature: Arc<Feature>, made: bool, handed_off_sr: bool },
+    Draining,
+    Failed { made: bool },
+}
+
+fn ensure_rr_feature(
     ngx: &Ngx,
     ctx: &Context,
-    slot: &Mutex<FeatureSlot>,
     raw: *mut c_void,
     render: [u32; 2],
     request: FeatureRequest,
+    dispatch: u64,
+    handoff_sr: bool,
+) -> RrEnsure {
+    let mut slot = ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner());
+    slot.idle.frames = 0;
+    if slot.feature.as_ref().is_some_and(|f| feature_matches(f, render, request)) {
+        // One made ahead counts as made here at its first frame: the standby
+        // is made then if it was not made ahead too.
+        let made = ctx.rr_ahead.swap(false, Relaxed);
+        return RrEnsure::Ready { feature: slot.feature.clone().unwrap(), made, handed_off_sr: false };
+    }
+    if slot.refused == Some(request) {
+        return RrEnsure::Failed { made: false };
+    }
+    let mut handed_off_sr = false;
+    if handoff_sr {
+        let mut sr_slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+        let sr = &mut *sr_slot;
+        let (taken, waiting) = match hand_off_sr(&mut sr.feature, &mut sr.idle.draining, dispatch) {
+            SrHandoff::Clear(taken) => (taken, false),
+            SrHandoff::Draining(taken) => (taken, true),
+        };
+        if let Some(old_sr) = &taken {
+            sr.idle.frames = 0;
+            sr.idle.released = true;
+            old_sr.idle_release.store(true, Relaxed);
+            SR_BACKOFF.lock().unwrap_or_else(|e| e.into_inner()).note_released(Instant::now());
+            handed_off_sr = true;
+        }
+        drop(sr_slot);
+        if let Some(old_sr) = taken {
+            retire_feature(old_sr);
+        }
+        if waiting {
+            drop(slot);
+            sr_drain_notice();
+            return RrEnsure::Draining;
+        }
+    }
+    let feature = {
+        let _held = lock();
+        make_feature(ngx, ctx, raw, request).map(Arc::new)
+    };
+    let (old, _) = install(&mut slot, true, request, feature.clone(), &SR_BACKOFF, Instant::now);
+    drop(slot);
+    if let Some(old) = old {
+        retire_feature(old);
+    }
+    match feature {
+        Some(feature) => RrEnsure::Ready { feature, made: true, handed_off_sr },
+        None => RrEnsure::Failed { made: true },
+    }
+}
+
+fn ensure_sr_feature(
+    ngx: &Ngx,
+    ctx: &Context,
+    raw: *mut c_void,
+    render: [u32; 2],
+    request: FeatureRequest,
+    dispatch: u64,
+    sr_release_enabled: bool,
 ) -> (Option<Arc<Feature>>, bool) {
-    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-    slot.idle = SrIdle::default();
-    if slot.feature.as_ref().is_some_and(|f| {
-        f.output == request.output
-            && f.quality == request.quality
-            && render[0] <= f.render[0]
-            && render[1] <= f.render[1]
-            && (f.auto_exposure || !request.auto_exposure)
-            && f.packed == request.packed
-    }) {
+    let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+    sr_dispatched(&mut slot, dispatch);
+    if slot.feature.as_ref().is_some_and(|f| feature_matches(f, render, request)) {
         return (slot.feature.clone(), false);
     }
     // A refused request can coexist with a different, prewarmed SR
@@ -1704,29 +2618,40 @@ fn ensure_feature(
     if slot.refused == Some(request) {
         return (None, false);
     }
+    if sr_release_enabled && sr_still_draining(&slot.idle.draining, dispatch) {
+        let draining_sr = slot
+            .idle
+            .draining
+            .as_ref()
+            .and_then(|(weak, _)| weak.upgrade())
+            .filter(|f| feature_matches(f, render, request));
+        return (draining_sr, false);
+    }
     let feature = {
         let _held = lock();
         make_feature(ngx, ctx, raw, request).map(Arc::new)
     };
-    slot.refused = feature.is_none().then_some(request);
-    let old = std::mem::replace(&mut slot.feature, feature.clone());
-    // Dropping the last share calls NGX and takes its lock.
+    let (old, recreate) = install(&mut slot, false, request, feature.clone(), &SR_BACKOFF, Instant::now);
+    // Dropping the last share calls NGX and takes its lock: deferred until
+    // the submissions running now have finished, so `ReleaseFeature` never
+    // frees scratch memory a list on the card still reads.
     drop(slot);
-    drop(old);
+    if let Some(old) = old {
+        retire_feature(old);
+    }
+    if let Some(recreate) = recreate {
+        sr_recreate_notice(recreate);
+    }
     (feature, true)
 }
 
-// Decide and detach under the same lock as ensure_feature. Drop the share
-// outside it: the last share calls NGX, and submitted lists hold their own.
-fn release_idle<T>(slot: &Mutex<FeatureSlot<T>>, release: impl FnOnce(&mut SrIdle) -> bool) -> bool {
-    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.feature.is_none() || !release(&mut slot.idle) {
-        return false;
-    }
-    let feature = slot.feature.take();
-    drop(slot);
-    drop(feature);
-    true
+/// Lets an NGX feature's share go only once the submissions running now
+/// have finished ([`crate::host::retire`]): the last share's drop calls
+/// `ReleaseFeature`, which frees the feature's scratch memory at once.
+/// Lists still being recorded hold their own share. Ported from
+/// larp-more-better v0.6.3 (GPL-3.0-or-later).
+fn retire_feature<T: 'static>(feature: Arc<T>) {
+    crate::host::retire(feature);
 }
 
 fn sr_override(value: &str) -> Option<bool> {
@@ -1737,338 +2662,11 @@ fn sr_override(value: &str) -> Option<bool> {
     }
 }
 
-/// Dispatch limit for a brief RR miss while SR is released (0 disables).
-/// A separate two-present limit applies even with a larger override.
-fn rr_hold_frames() -> u32 {
-    static FRAMES: OnceLock<u32> = OnceLock::new();
-    *FRAMES.get_or_init(|| {
-        std::env::var("LARP_RR_HOLD_FRAMES")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(8)
-            .min(60)
-    })
-}
-
-static RR_HELD: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Clone, Copy)]
-struct RrPicture {
-    dispatch: u64,
-    last_rr_present: u64,
-    output: usize,
-    /// [`crate::rrraw::state::history_epoch`] as it was made.
-    epoch: u64,
-    /// It lies in its output, made with a history of its own kind only, and nothing was sent over
-    /// it since.
-    whole: bool,
-}
-
-/// What writes a context's output.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Writer {
-    /// Ray Reconstruction, for a picture of `epoch`. `clean` as in [`history_sent`].
-    Rr { epoch: u64, clean: bool },
-    /// What stands in for it, which leaves its history alone.
-    Other,
-}
-
-/// What lies in a context's output, and what is about to. Under one lock: a list that is sent goes
-/// from the one to the other.
-#[derive(Default)]
-struct Output(Mutex<Shown>);
-
-#[derive(Default)]
-struct Shown {
-    /// The last picture Ray Reconstruction made that was sent to the card.
-    last: Option<RrPicture>,
-    /// What is recorded to write the output, and was neither sent nor thrown away yet, by number.
-    /// Any of it may still reach the card ahead of a list that is recorded now.
-    unsent: Vec<(u64, Writer)>,
-    entered: u64,
-}
-
-impl Shown {
-    fn any(&self, is: impl Fn(u64, Writer) -> bool) -> bool {
-        self.unsent.iter().any(|&(id, writer)| is(id, writer))
-    }
-}
-
-/// One of [`Shown::unsent`], until it is dropped: with the list it is on, or once that was sent and
-/// what it leaves is noted.
-struct UnsentWrite {
-    output: Arc<Output>,
-    id: u64,
-}
-
-impl Output {
-    fn shown(&self) -> std::sync::MutexGuard<'_, Shown> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Before the epoch is looked at for the last time ([`of_now`]): either whoever records a
-    /// picture of the next one finds this write here, or this one finds that it is of the last.
-    fn enter(self: &Arc<Self>, writer: Writer) -> UnsentWrite {
-        let mut shown = self.shown();
-        shown.entered += 1;
-        let id = shown.entered;
-        shown.unsent.push((id, writer));
-        UnsentWrite { output: self.clone(), id }
-    }
-
-    /// The last picture, for a list of `epoch` that is recorded now: not a whole one where
-    /// anything else may still come to lie in the output ahead of that list.
-    fn last(&self, epoch: u64) -> Option<RrPicture> {
-        let shown = self.shown();
-        let covers = shown.any(|_, writer| writer != Writer::Rr { epoch, clean: true });
-        shown.last.map(|last| RrPicture { whole: last.whole && !covers, ..last })
-    }
-}
-
-impl UnsentWrite {
-    /// Whether an evaluate of `epoch` other than this one may find a history of another kind when
-    /// the card comes to it, whatever was sent so far.
-    fn mixed(&self, epoch: u64) -> bool {
-        self.output.shown().any(|id, writer| {
-            id != self.id && writer != Writer::Other && writer != Writer::Rr { epoch, clean: true }
-        })
-    }
-
-    fn becomes(&self, writer: Writer) {
-        if let Some(own) = self.output.shown().unsent.iter_mut().find(|own| own.0 == self.id) {
-            own.1 = writer;
-        }
-    }
-
-    /// It was sent, and is no picture of Ray Reconstruction's: none lies in the output any more.
-    fn cover(&self) {
-        if let Some(last) = self.output.shown().last.as_mut() {
-            last.whole = false;
-        }
-    }
-}
-
-impl Drop for UnsentWrite {
-    fn drop(&mut self) {
-        self.output.shown().unsent.retain(|own| own.0 != self.id);
-    }
-}
-
-/// `list` has a picture in the output that Ray Reconstruction did not make: none of its own lies
-/// there any more once the list is sent.
-fn covered(ctx: &Context, list: &crate::host::HostList) {
-    if !crate::rrraw::ever_armed() {
-        return;
-    }
-    let write = ctx.output.enter(Writer::Other);
-    list.after_signal(move |fence| {
-        if fence.value != u64::MAX {
-            write.cover();
-        }
-        drop(write);
-    });
-}
-
-/// Whether Ray Reconstruction must drop its history for a picture of `epoch`: raw reflections
-/// started over at another render size, or ended, since the last one the card was sent.
-fn history_reset(history: &AtomicU64, epoch: u64) -> bool {
-    history.load(Relaxed) != epoch
-}
-
-/// The card was sent a picture of `epoch`. `clean`: it was reconstructed, from what a picture of
-/// its kind needs. `reset`: it dropped the history before it. A list that is never sent, or that
-/// began before the last change, leaves the next picture to drop it.
-fn history_sent(history: &AtomicU64, epoch: u64, clean: bool, reset: bool) {
-    if clean && reset {
-        history.store(epoch, Relaxed);
-    } else if !clean || history.load(Relaxed) != epoch {
-        // Of no epoch, or two mixed: the next picture starts over.
-        history.store(u64::MAX, Relaxed);
-    }
-}
-
-/// What an evaluate of Ray Reconstruction leaves for the ones behind it, once its list was sent.
-struct RrSent {
-    history: Arc<AtomicU64>,
-    /// What it left in its output, if it worked.
-    picture: Option<RrPicture>,
-    epoch: u64,
-    clean: bool,
-    reset: bool,
-    /// Under way until all of this is noted.
-    write: UnsentWrite,
-}
-
-impl RrSent {
-    /// `now`: the epoch at the time its list was sent. Called in the order the lists were sent, so
-    /// the last picture noted is the one that lies in the output, whatever was recorded later.
-    fn note(self, now: u64) {
-        let current = self.epoch == now;
-        history_sent(&self.history, self.epoch, self.clean && current, self.reset);
-        let mut shown = self.write.output.shown();
-        let last = &mut shown.last;
-        if let Some(picture) = self.picture {
-            let in_order = last.is_none_or(|last| last.epoch != picture.epoch || last.dispatch < picture.dispatch);
-            let whole = current && in_order && !history_reset(&self.history, self.epoch);
-            *last = Some(RrPicture { whole, ..picture });
-        } else if !current && let Some(last) = last.as_mut() {
-            last.whole = false;
-        }
-    }
-}
-
-impl RrPicture {
-    fn can_hold(self, hold: u64, dispatch: u64, present: u64, output: usize, epoch: u64, rr_ready: bool, sr_resident: bool) -> bool {
-        // A loading screen can present hundreds of frames without a single
-        // upscale dispatch. Never extend either window on a held picture.
-        rr_ready
-            && self.whole
-            && !sr_resident
-            && output == self.output
-            && epoch == self.epoch
-            && dispatch.checked_sub(self.dispatch).is_some_and(|gap| (1..=hold).contains(&gap))
-            && present.checked_sub(self.last_rr_present).is_some_and(|gap| gap <= 2)
-    }
-}
-
 /// LARP_DLSS_KEEP_SR: 1/true/on/yes keeps SR resident, 0/false/off/no
 /// releases it on the first RR success. Unset or unrecognized selects auto.
 fn keep_sr_with_rr() -> Option<bool> {
     static KEEP: OnceLock<Option<bool>> = OnceLock::new();
     *KEEP.get_or_init(|| std::env::var("LARP_DLSS_KEEP_SR").ok().and_then(|s| sr_override(&s)))
-}
-
-// A context can be replaced during a settings change. Keep backoff for
-// the whole session, independently of each slot's consecutive RR frames.
-enum SrBackoff {
-    Armed,
-    /// Released at `at`; a return within 15 s holds SR for `hold`.
-    Released { at: Instant, hold: Duration },
-    /// A quick fallback recreated SR at `since`. Keep it for a bounded
-    /// interval before releasing it again when room is short.
-    Held { since: Instant, hold: Duration },
-}
-
-/// The first hold after a quick return; each further quick return doubles
-/// it, up to [`SR_HOLD_MOST`]. A slow return starts again from here.
-const SR_HOLD_LEAST: Duration = Duration::from_secs(60);
-const SR_HOLD_MOST: Duration = Duration::from_secs(600);
-
-static SR_BACKOFF: Mutex<SrBackoff> = Mutex::new(SrBackoff::Armed);
-
-#[derive(Clone, Copy)]
-struct SrMemory {
-    figures: Option<crate::cardmem::Figures>,
-    pressure: u32,
-}
-
-impl SrMemory {
-    fn fresh() -> Self {
-        Self {
-            figures: crate::cardmem::fresh_figures(),
-            pressure: crate::cardmem::pressure_level(),
-        }
-    }
-
-    fn valid(self) -> Option<crate::cardmem::Figures> {
-        crate::cardmem::pressure_figures(self.figures)
-    }
-}
-
-impl SrBackoff {
-    const RECREATE_WINDOW: Duration = Duration::from_secs(15);
-
-    fn created(&mut self, started: Instant) {
-        if let Self::Released { at, hold } = *self && let Some(elapsed) = started.checked_duration_since(at) {
-            if elapsed < Self::RECREATE_WINDOW {
-                *self = Self::Held { since: started, hold };
-                tracing::info!(
-                    hold_s = hold.as_secs(),
-                    "DLSS: SR needed again soon after release, holding it for up to {} s",
-                    hold.as_secs()
-                );
-            } else {
-                *self = Self::Armed;
-            }
-        }
-    }
-
-    /// Return the next hold only if this sample warrants releasing SR.
-    fn next_hold(&self, now: Instant, memory: SrMemory) -> Option<Duration> {
-        let figures = memory.valid();
-        let over_target = figures.is_some_and(|m| m.used > m.target());
-        // A title-pool refusal alone can raise pressure to level 4 even
-        // when the card has ample room for the resident fallback.
-        if !over_target && figures.is_some_and(|m| keep_sr_room(m.budget, m.used)) {
-            return None;
-        }
-        if over_target || memory.pressure >= crate::cardmem::MOST_PRESSURE {
-            // Protect quick recreations through brief fades. A pressure-driven
-            // eviction must not lengthen the next hold.
-            if let Self::Held { since, .. } = *self
-                && now.saturating_duration_since(since) < Self::RECREATE_WINDOW
-            {
-                return None;
-            }
-            return Some(SR_HOLD_LEAST);
-        }
-        // Without a usable budget, wait for the next sample.
-        figures?;
-        match *self {
-            Self::Held { since, hold } => {
-                (now.saturating_duration_since(since) >= hold).then_some((hold * 2).min(SR_HOLD_MOST))
-            }
-            Self::Released { hold, .. } => Some(hold),
-            Self::Armed => Some(SR_HOLD_LEAST),
-        }
-    }
-}
-
-#[derive(Default)]
-struct SrIdle {
-    last_rr: u64,
-    clean: u32,
-    since: Option<Instant>,
-}
-
-impl SrIdle {
-    // Brief fades can alternate RR and SR (Xmarc / @recompdev). Require
-    // both elapsed time and consecutive successes before querying DXGI.
-    fn after_rr(
-        &mut self,
-        dispatch: u64,
-        keep: Option<bool>,
-        now: Instant,
-        backoff: &Mutex<SrBackoff>,
-        sample: impl FnOnce() -> SrMemory,
-    ) -> bool {
-        if let Some(keep) = keep {
-            return !keep;
-        }
-        if self.last_rr.checked_add(1) != Some(dispatch) {
-            *self = Self::default();
-        }
-        self.last_rr = dispatch;
-        self.clean = self.clean.saturating_add(1);
-        let since = *self.since.get_or_insert(now);
-        if self.clean < 4 || now.duration_since(since) < Duration::from_secs(3) {
-            return false;
-        }
-        // Recheck a retained feature at most once per grace interval.
-        *self = Self::default();
-        let memory = sample();
-        let mut backoff = backoff.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(hold) = backoff.next_hold(now, memory) else {
-            return false;
-        };
-        *backoff = SrBackoff::Released { at: now, hold };
-        true
-    }
-}
-
-// A resident feature needs less spare memory than a speculative creation.
-fn keep_sr_room(budget: u64, used: u64) -> bool {
-    budget >= 10 << 30 && budget.saturating_sub(used) >= 1 << 30
 }
 
 // Tequila 94e3ef8: RR can first succeed well after dispatch one. Prepare
@@ -2080,21 +2678,27 @@ fn standby_request(rr: FeatureRequest, resident: bool, refused: Option<FeatureRe
     (!resident && refused != Some(sr)).then_some(sr)
 }
 
-fn prewarm_room(budget: u64, used: u64) -> bool {
-    budget >= 10 << 30 && budget.saturating_sub(used) >= 2 << 30
+/// The dispatches after a context's first in which the world's textures are
+/// still arriving.
+const FILLING: u64 = 600;
+
+/// Room for a Super Resolution feature nothing asks for yet. `filling`: what
+/// is free now is about to be taken by the world's textures ([`FILLING`]):
+/// the feature (0.8 GB at a 4K output) would stand in their way, and be let
+/// go for them seconds later.
+fn prewarm_room(budget: u64, used: u64, filling: bool) -> bool {
+    budget >= 10 << 30 && budget.saturating_sub(used) >= if filling { 8 << 30 } else { 2 << 30 }
 }
 
-// A fresh RR context can briefly have room for a standby just after we
-// released SR. Speculative creation must not trigger a hold without a
-// real fallback. Real SR requests bypass this gate.
-fn should_prewarm_sr(memory: SrMemory, now: Instant, backoff: &Mutex<SrBackoff>) -> bool {
-    let Some(m) = memory.valid() else { return false };
-    if memory.pressure != 0 || m.used > m.target() || !prewarm_room(m.budget, m.used) {
+// VODKA v0.8.0 #3238: a fresh RR context can briefly have room for a standby
+// just after we released SR. Creating it now would waste scratch VRAM and
+// cause thrashing without a single SR fallback. Real SR requests bypass this.
+fn should_prewarm_sr(budget: u64, used: u64, filling: bool, now: Instant, backoff: &Mutex<SrBackoff>) -> bool {
+    if !prewarm_room(budget, used, filling) {
         return false;
     }
     let state = backoff.lock().unwrap_or_else(|e| e.into_inner());
-    !matches!(*state, SrBackoff::Released { at, .. }
-        if now.saturating_duration_since(at) < SrBackoff::RECREATE_WINDOW)
+    !matches!(state.released_at, Some(at) if now.saturating_duration_since(at) < SR_FLIP_WINDOW)
 }
 
 // Only the feature changes on success. A prior refusal belongs to the
@@ -2104,49 +2708,6 @@ impl<T> FeatureSlot<T> {
         debug_assert!(self.feature.is_none());
         self.feature.clone_from(standby);
     }
-}
-
-/// A camera's `[world to view, view to clip]` with view space's Z turned to run forward, as
-/// larp-more-better gives the two to Ray Reconstruction; their product stays the same.
-fn forward_z([mut to_view, mut to_clip]: [[[f32; 4]; 4]; 2]) -> [[[f32; 4]; 4]; 2] {
-    for row in &mut to_view {
-        row[2] = -row[2];
-    }
-    to_clip[2] = to_clip[2].map(|v| -v);
-    [to_view, to_clip]
-}
-
-/// Beer RR: the guides of what the raw reflections show, written over the title's own (the
-/// specular reflectance, the normals and the hit distance of glass and water, and the hit distance
-/// of everything else), and the hit distance guide to give. Nothing is recorded where it fails.
-#[allow(clippy::too_many_arguments)]
-fn raw_guides(
-    list: &crate::host::HostList,
-    frame: crate::rrraw::state::BootFrame,
-    evaluate: u64,
-    guides: &crate::rr::Guides,
-    title_depth: This,
-    render: [u32; 2],
-    jitter: [f32; 2],
-    camera: Option<crate::rrraw::hit::Camera>,
-) -> Result<ID3D12Resource, &'static str> {
-    use crate::rrraw;
-    if !rrraw::state::reads() {
-        return Err("the reflections' textures share memory");
-    }
-    if !guides.converted {
-        return Err("the guides of this frame are the title's own textures");
-    }
-    let depth = crate::resource::host_resource(title_depth).ok_or("the raw evaluate has no scene depth")?;
-    let hit = guides.hit.clone().or_else(|| crate::rr::hit_target(render)).ok_or("no hit distance guide")?;
-    let camera = camera.ok_or("no camera for the raw reflections")?;
-    let trace = rrraw::boot_hit_trace(frame, depth, render, camera)?;
-    let targets = rrraw::guides::Targets { specular: &guides.specular, normals: &guides.normals, hit: &hit };
-    let key = rrraw::guides::surfaces::capture_key().filter(|_| frame.token.knobs.guides);
-    list.flush_pending_barriers();
-    rrraw::record_surface_chain(list, &trace, depth, &guides.albedo, targets, jitter, frame.token, evaluate, key)?;
-    list.keep(&hit);
-    Ok(hit)
 }
 
 // Adapted from vaststudios #672 (e52c97c1). Return the reset NGX actually
@@ -2166,10 +2727,6 @@ fn evaluate_with_history(
         last_evaluated.store(0, Relaxed);
         Err(result)
     }
-}
-
-fn mv_scale(scale: [f32; 2]) -> [f32; 2] {
-    scale.map(|v| if v == 0.0 { 1.0 } else { v })
 }
 
 fn view_to_clip(planes: [f32; 2], fov: f32, aspect: f32, depth_inverted: bool) -> Option<[[f32; 4]; 4]> {
@@ -2210,9 +2767,8 @@ fn set_eval_common(
     map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
     map.set_f32(c"Jitter.Offset.X", jitter[0]);
     map.set_f32(c"Jitter.Offset.Y", jitter[1]);
-    let [sx, sy] = mv_scale(scale);
-    map.set_f32(c"MV.Scale.X", sx);
-    map.set_f32(c"MV.Scale.Y", sy);
+    map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
+    map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
     map.set_i32(c"Reset", i32::from(reset));
     map.set_f32(c"Sharpness", 0.0);
     map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
@@ -2220,6 +2776,28 @@ fn set_eval_common(
     map.set_f32(c"DLSS.Pre.Exposure", sanitize_pre_exposure(pre_exposure));
     map.set_f32(c"DLSS.Exposure.Scale", 1.0);
     map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+}
+
+/// A dispatch's scalar inputs as the evaluation takes them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Sanitized {
+    jitter: [f32; 2],
+    scale: [f32; 2],
+    frame_ms: f32,
+    pre_exposure: f32,
+}
+
+/// The title's jitter, motion vector scale, frame time and pre-exposure
+/// with every non-finite value replaced (larp-more-better v0.6.3,
+/// GPL-3.0-or-later): jitter 0, a scale of 0 or non-finite 1, a frame time
+/// below 0 or non-finite 16.667 ms, a pre-exposure not finite and above 0 1.
+fn sanitize_inputs(jitter: [f32; 2], scale: [f32; 2], frame_ms: f32, pre_exposure: f32) -> Sanitized {
+    Sanitized {
+        jitter: jitter.map(|j| if j.is_finite() { j } else { 0.0 }),
+        scale: scale.map(|s| if s.is_finite() && s != 0.0 { s } else { 1.0 }),
+        frame_ms: if frame_ms.is_finite() && frame_ms >= 0.0 { frame_ms } else { 16.667 },
+        pre_exposure: sanitize_pre_exposure(pre_exposure),
+    }
 }
 
 /// The title's pre-exposure where DLSS can use it (finite and above 0),
@@ -2241,7 +2819,7 @@ pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -
     resolved_input(list, resource, crate::resource::alias_of(resource))
 }
 
-fn resolved_input<'a>(
+pub(crate) fn resolved_input<'a>(
     list: &crate::host::HostList,
     resource: This,
     source: Option<This>,
@@ -2262,6 +2840,44 @@ fn resolved_input<'a>(
     let _ = aliased;
     crate::list::uses(list, resource, NON_PIXEL_SHADER_RESOURCE);
     crate::resource::host_resource(resource)
+}
+
+/// Whether FSR and XeSS read cleaned inputs, as DLSS does (`LARP_UPSCALER_SANITIZE`, default on;
+/// `LARP_DLSS_SANITIZE=0` turns the cleaning off for all three).
+fn cleans_for_others() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::renderopt::enabled_by_default("LARP_UPSCALER_SANITIZE");
+        tracing::info!(on, "upscaler: FSR and XeSS read cleaned colour and motion vectors, as DLSS does (LARP_UPSCALER_SANITIZE)");
+        on
+    })
+}
+
+/// The area of the motion vectors an upscaler reads, by the title's context flags.
+fn vector_area(ctx_flags: u32, render: [u32; 2], upscale: [u32; 2]) -> [u32; 2] {
+    if ctx_flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render }
+}
+
+/// The colour and the motion vectors a dispatch hands FSR or XeSS, without
+/// their broken texels ([`sanitize`]): FSR makes a NaN black, and what either
+/// keeps in its history stays in the picture. `None` for one that is bound as
+/// it is. Both are in a layout compute shaders read, the copies as well.
+pub(crate) fn cleaned_inputs(
+    list: &crate::host::HostList,
+    state: &mut crate::draw::State,
+    ctx_flags: u32,
+    color: &ID3D12Resource,
+    vectors: &ID3D12Resource,
+    render: [u32; 2],
+    upscale: [u32; 2],
+) -> [Option<ID3D12Resource>; 2] {
+    if !cleans_for_others() {
+        return [None, None];
+    }
+    let area = vector_area(ctx_flags, render, upscale);
+    let (color, vectors) = sanitize::record_pair(list, state, color.as_raw(), render, vectors.as_raw(), area);
+    // SAFETY: a pooled copy, alive: the list holds it until it has run.
+    [color, vectors].map(|copy| copy.and_then(|raw| unsafe { ID3D12Resource::from_raw_borrowed(&raw) }.cloned()))
 }
 
 /// The output's host copy: the title hands its upscaler an output in the
@@ -2286,18 +2902,11 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
 const MASK_READ: u32 = 0x40; // D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
 const MASK_OFFSET: usize = 0xD8;
 const MASK_STATE: usize = MASK_OFFSET + std::mem::offset_of!(crate::ffx::Resource, state);
-const TRANSPARENCY_OFFSET: usize = MASK_OFFSET + std::mem::size_of::<crate::ffx::Resource>();
+const _: () = assert!(MASK_STATE == 0x100);
+// The title's transparency/composition mask (rain, particles, vehicle glass), as LMB v0.7.0 reads it.
+const TRANSPARENCY_OFFSET: usize = 0x108;
 const TRANSPARENCY_STATE: usize = TRANSPARENCY_OFFSET + std::mem::offset_of!(crate::ffx::Resource, state);
-const _: () = assert!(MASK_STATE == 0x100 && TRANSPARENCY_OFFSET == 0x108 && TRANSPARENCY_STATE == 0x130);
-
-fn combine_rr_masks() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        // Preserve the diagnostic modes that isolate each source.
-        bias_mask::use_title() && crate::enabled_by_default("LARP_DLSS_MASK_COMBINE")
-            && !std::env::var("LARP_DLSS_BIAS_MASK").is_ok_and(|s| s.trim().eq_ignore_ascii_case("title"))
-    })
-}
+const _: () = assert!(TRANSPARENCY_STATE == 0x130);
 
 fn rr_mask_format(
     desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
@@ -2353,6 +2962,31 @@ pub(crate) fn take_rr_masks() -> RrMasks {
     RR_MASKS.take()
 }
 
+pub(crate) use sanitize::{CLEAN_HLSL, Pair as CleanPair, fold as fold_clean};
+
+// The clean copies the guide conversion may write (`LARP_RR_FOLD_CLEAN`),
+// reached as the masks above are, and under the same limits.
+thread_local! {
+    static RR_CLEAN: std::cell::Cell<Option<CleanPair>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `gather` with `pair` for its conversion to take; also returns the pair if it was not taken.
+fn with_rr_clean<T>(pair: Option<CleanPair>, gather: impl FnOnce() -> T) -> (T, Option<CleanPair>) {
+    struct Restore(Option<CleanPair>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RR_CLEAN.set(self.0.take());
+        }
+    }
+    let _restore = Restore(RR_CLEAN.replace(pair));
+    let result = gather();
+    (result, RR_CLEAN.take())
+}
+
+pub(crate) fn take_rr_clean() -> Option<CleanPair> {
+    RR_CLEAN.take()
+}
+
 /// RR and its SR fallback borrow the same title texture. Restore the
 /// producer's layout once, including on a failed fallback's early return.
 struct RestoreMask<F: Fn(u32, u32)> {
@@ -2399,6 +3033,7 @@ fn reactive_input<T, F: Fn(u32, u32)>(
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
 /// title's list stands.
 pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
+    let _zone = larp_tracy::zone!("upscaler: evaluate");
     if context.is_null() || desc.is_null() {
         return FFX_PARAMETER;
     }
@@ -2411,128 +3046,28 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     if ctx.is_null() {
         return FFX_PARAMETER;
     }
-    let shared = ctx.cast::<Context>().cast_const();
     // SAFETY: made by `create_context`, alive until the title destroys it.
-    let ctx = unsafe { &*shared };
+    let ctx = unsafe { &*ctx.cast::<Context>() };
     let title_list = read::<usize>(desc, 0x10) as This;
-    let epoch = note_call(desc);
-    if beer_in_order(ctx) {
-        // SAFETY: the title's own share lives through this call; this is one more.
-        let owned = unsafe {
-            Arc::increment_strong_count(shared);
-            Arc::from_raw(shared)
-        };
-        // SAFETY: the description's last field is at 0x1AC.
-        let kept = unsafe { desc.cast::<[u8; 0x1B0]>().read_unaligned() };
-        let resources = [0x18, 0x48, 0x78, 0xA8, 0x138, MASK_OFFSET, TRANSPARENCY_OFFSET].map(|offset| {
-            let resource = read::<usize>(desc, offset) as This;
-            if crate::resource::host_side(resource).is_some() { resource } else { std::ptr::null() }
-        });
-        let inputs = crate::dlssfg::TitleFrameInputs::capture();
-        if crate::list::defer_rr_evaluate(title_list, &resources, move |back| {
-            if of_now(epoch) {
-                inputs.replay(|| dispatch_recorded(&owned, kept.as_ptr(), back, epoch));
-            } else {
-                crate::dlssfg::missed_upscale(Some(back));
-            }
-        }) {
-            return FFX_OK;
-        }
-    }
-    dispatch_recorded(ctx, desc, title_list, epoch)
-}
-
-/// Notes the sizes of a dispatch as the title calls it, in the title's order, and not where it is
-/// recorded later. What the raw reflections hold belongs to one render size: the epoch it is of.
-fn note_call(desc: *const u8) -> u64 {
-    let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
-    let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
-    note_render(render);
-    SIZES.store(pack_sizes([render[0], render[1], upscale[0], upscale[1]]), Relaxed);
-    if upscale[0] > 0 && render[0] > 0 {
-        crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
-    }
-    crate::rrraw::state::history_epoch()
-}
-
-/// Whether a dispatch called in `epoch` may still be recorded. The raw reflections of another
-/// render size, or those before their end, are nothing the title's targets of now are to get.
-fn of_now(epoch: u64) -> bool {
-    let now = crate::rrraw::state::history_epoch();
-    if epoch != now {
-        tracing::info!(epoch, now, "raw reflections: left out an upscale of before the render size or the mode changed");
-    }
-    epoch == now
-}
-
-/// Whether a dispatch is recorded where its list is submitted, behind the reflections of its own
-/// frame, as larp-more-better does for its raw reflections (`LARP_RR_IN_ORDER=0`: at the title's
-/// call, ahead of what the frame's lists still being translated leave).
-fn beer_in_order(ctx: &Context) -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    ctx.fsr.is_none()
-        && ctx.xess.is_none()
-        && crate::rrraw::state::boot_surfaces()
-        && crate::rr::ready()
-        && *ASKED.get_or_init(|| crate::enabled_by_default("LARP_RR_IN_ORDER"))
-}
-
-/// What the raw reflections' evaluates had of their own frame, for the log.
-#[derive(Default)]
-struct BeerOrder {
-    evaluates: u32,
-    /// Those with the reflections' own camera, and with this frame's normals and roughness.
-    own_camera: u32,
-    own_surfaces: u32,
-    /// How far the title's camera at its call was from the reflections' at most: metres, degrees.
-    off: [f32; 2],
-}
-
-fn note_beer_order(own: Option<&crate::rrraw::hit::Camera>, title: Option<crate::rrraw::hit::Camera>, render: [u32; 2]) {
-    static ORDER: Mutex<Option<BeerOrder>> = Mutex::new(None);
-    let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-    let o = order.get_or_insert_with(BeerOrder::default);
-    o.evaluates += 1;
-    o.own_camera += u32::from(own.is_some());
-    o.own_surfaces +=
-        u32::from(crate::rr::gbuffer::latest_for(render).is_some_and(|b| b.frame == crate::queue::presented() + 1));
-    if let (Some(own), Some(title)) = (own, title) {
-        let far = (0..3).map(|i| (own.position[i] - title.position[i]).powi(2)).sum::<f32>().sqrt();
-        let facing = (0..3).map(|i| own.view_to_world[2][i] * title.view_to_world[2][i]).sum::<f32>();
-        o.off = [o.off[0].max(far), o.off[1].max(facing.clamp(-1.0, 1.0).acos().to_degrees())];
-    }
-    if o.evaluates == 600 {
-        tracing::info!(
-            evaluates = o.evaluates,
-            own_camera = o.own_camera,
-            own_surfaces = o.own_surfaces,
-            title_camera_off_m = o.off[0],
-            title_camera_off_deg = o.off[1],
-            early = crate::list::rr_early(),
-            "raw reflections: what Ray Reconstruction had of its own frame"
-        );
-        *o = BeerOrder::default();
-    }
-}
-
-/// [`dispatch`] on `title_list`, or on the list of ours its calls are made on. `epoch`: the one the
-/// title called it in ([`note_call`]).
-fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u64) -> u32 {
-    let _zone = larp_tracy::zone!("upscaler: evaluate");
     // `FfxApiResource`: the resource first, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let title_mask = resource(MASK_OFFSET);
+    let title_transparency = resource(TRANSPARENCY_OFFSET);
     let jitter = signed_jitter(
         [read(desc, 0x168), read(desc, 0x16C)],
         dlss_negates(ctx.fsr.is_some(), ctx.xess.is_some(), NGX.get().map(|ngx| ngx.negate_jitter)),
     );
-    let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
+    let raw_scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
-    let frame_ms: f32 = read(desc, 0x190);
-    let pre_exposure: f32 = read(desc, 0x194);
+    let raw_frame_ms: f32 = read(desc, 0x190);
+    let raw_pre_exposure: f32 = read(desc, 0x194);
+    // Sanitize non-finite inputs before any evaluation so a single NaN or
+    // infinity cannot poison temporal history (pink/white blobs).
+    let Sanitized { jitter, scale, frame_ms, pre_exposure } =
+        sanitize_inputs(jitter, raw_scale, raw_frame_ms, raw_pre_exposure);
     let reset = read::<u8>(desc, 0x198) != 0;
     let dispatch_flags: u32 = read(desc, 0x1AC);
     if dispatch_flags != 0 && ctx.fsr.is_none() && ctx.xess.is_none() {
@@ -2540,6 +3075,11 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "DLSS: a dispatch has FidelityFX flags DLSS has no input for (said once)");
         }
+    }
+    SIZES.store(pack_sizes([render[0], render[1], upscale[0], upscale[1]]), Relaxed);
+    crate::cutlog::upscaling(reset, render, upscale);
+    if upscale[0] > 0 && render[0] > 0 {
+        crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
     }
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
@@ -2575,10 +3115,10 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
             resources: [color, depth, vectors, exposure, out].map(|r| r as usize),
             sizes: [render[0], render[1], upscale[0], upscale[1]],
             reset,
-            sound: [pre_exposure.is_finite() && pre_exposure > 0.0, frame_ms.is_finite() && frame_ms > 0.0],
+            sound: [raw_pre_exposure.is_finite() && raw_pre_exposure > 0.0, raw_frame_ms.is_finite() && raw_frame_ms > 0.0],
         },
-        pre_exposure,
-        frame_ms,
+        raw_pre_exposure,
+        raw_frame_ms,
     );
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
@@ -2641,20 +3181,36 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let mut evaluated_reset = None;
     let mut ran = false;
+    let mut idle_sr: Option<(Arc<Feature>, u32, bool)> = None;
+    let mut idle_rr: Option<Arc<Feature>> = None;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
-    let rr_frame = crate::rr::begin_upscale();
+    crate::rr::gbuffer::dispatching();
+    // Beer RR (`crate::rrraw`, off by default): the raw frame this evaluate answers for. A frame
+    // Ray Reconstruction does not evaluate with its raw hit distance is reported unevaluated on
+    // the way out, and the next raw evaluate restarts the history.
+    let boot_raw = if crate::rr::ready() { crate::rrraw::state::boot_frame() } else { None };
+    let mut raw_exit = RawExit(boot_raw);
+    let reset = reset || (boot_raw.is_some() && crate::rrraw::state::boot_eval_reset());
+    let title_jitter = [read::<f32>(desc, 0x168), read::<f32>(desc, 0x16C)].map(|j| if j.is_finite() { j } else { 0.0 });
+    // Under Beer RR a cut keeps the G-buffer addresses: recording runs ahead of the presents, so
+    // this frame's binding may carry the frame before, and dropping it sends the raw frame to
+    // DLSS SR undenoised. The guides' own age limit still applies.
     if reset {
-        crate::rr::gbuffer::camera_cut(crate::queue::presented() + 1, rr_frame);
+        if boot_raw.is_some() {
+            BEER_RESETS.fetch_add(1, Relaxed);
+        } else {
+            crate::rr::reset_guides(Some(crate::queue::presented() + 1));
+        }
+    }
+    if boot_raw.is_some() {
+        beer_report();
     }
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         // The colour's host copy once, for the upscaler and Ray Reconstruction both.
         let color_res = input_resource(list, title_color).cloned();
-        let depth_res = input_resource(list, depth).cloned();
-        let raw_of = |r: &Option<ID3D12Resource>| r.as_ref().map(Interface::as_raw);
-        let vector_res = input_resource(list, vectors);
-        let found = (raw_of(&color_res), raw_of(&depth_res), vector_res.map(Interface::as_raw), output(list, out));
+        let found = (color_res.as_ref().map(Interface::as_raw), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -2670,19 +3226,69 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
             }
             return;
         };
+        reap_completed_leases(crate::frame::current(), crate::host::submissions());
+        colour_check::record(list, state, color, render);
+        // Tequila 0.4.3: DLSS reads clean copies of the colour and the motion
+        // vectors; a NaN/Inf texel there spreads through DLSS's history into
+        // the black squares seen below Native and in the sky. Both are
+        // cleaned in one pass (one flush, one heap bind, one state reset).
+        let vector_area = if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render };
+        let title_inputs = (color, vectors);
+        let rr_ready = crate::rr::ready();
+        // Under `LARP_RR_FOLD_CLEAN` the guide conversion writes the copies; what it leaves is recorded below.
+        let mut to_fold = rr_ready.then(|| sanitize::plan_fold(list, color, vectors, vector_area, render)).flatten();
+        let (clean_color, clean_vectors) = match &to_fold {
+            Some(pair) => pair.copies(),
+            None => sanitize::record_pair(list, state, color, render, vectors, vector_area),
+        };
+        let mut color = clean_color.unwrap_or(color);
+        let mut vectors = clean_vectors.unwrap_or(vectors);
         let exposure = input(list, exposure);
         let mask_state = (bias_mask::use_title()
             && !title_mask.is_null()
             && crate::resource::host_side(title_mask).is_some())
             .then(|| read::<u32>(desc, MASK_STATE));
         let mask_alias = mask_state.and_then(|_| crate::resource::alias_of(title_mask));
-        let (title_reactive, restore_mask) = reactive_input(
+        let (reactive_tex, restore_mask) = reactive_input(
             mask_state,
             mask_alias.is_some(),
             |from, to| crate::barriers::title_transition(list, title_mask as usize, u32::MAX, from, to),
             || resolved_input(list, title_mask, mask_alias),
         );
-        let reactive = title_reactive.map(Interface::as_raw);
+        // LMB v0.7.0 `mask_combine`: with a distinct transparency/composition
+        // mask, bind the DLSS guide's binary `max(reactive, transparency) >= 0.5`.
+        let transparency_state = (bias_mask::combine_allowed()
+            && mask_combine::enabled()
+            && !title_transparency.is_null()
+            && title_transparency != title_mask
+            && crate::resource::host_side(title_transparency).is_some())
+        .then(|| read::<u32>(desc, TRANSPARENCY_STATE));
+        let transparency_alias = transparency_state.and_then(|_| crate::resource::alias_of(title_transparency));
+        let (transparency_tex, restore_transparency) = reactive_input(
+            transparency_state,
+            transparency_alias.is_some(),
+            |from, to| crate::barriers::title_transition(list, title_transparency as usize, u32::MAX, from, to),
+            || resolved_input(list, title_transparency, transparency_alias),
+        );
+        // Keep the standalone LMB combiner for SR-only runs. RR folds
+        // continuous mask weights into conversion, with no extra dispatch.
+        // A failed RR attempt falls back to SR with its original title mask.
+        let reactive = reactive_tex.map(Interface::as_raw);
+        let masks = if rr_ready {
+            rr_mask_pair(reactive_tex, transparency_tex, |texture| {
+                // SAFETY: live title inputs for this recording.
+                let format = rr_mask_format(&unsafe { texture.GetDesc() }, render)?;
+                Some((texture.clone(), format))
+            })
+        } else {
+            None
+        };
+        let combining = masks.is_some();
+        let sr_mask = if !rr_ready && transparency_tex.is_some() {
+            mask_combine::record(list, state, reactive_tex, transparency_tex, render, ctx.max_render).or(reactive)
+        } else {
+            reactive
+        };
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
@@ -2700,263 +3306,256 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
             r.as_raw()
         });
 
-        let combine = crate::rr::ready() && combine_rr_masks();
-        let transparency = resource(TRANSPARENCY_OFFSET);
-        // A repeated resource already has the reactive input's transition.
-        let need_glass = combine || (crate::rr::ready() && crate::rr::motion::enabled());
-        let state_glass = (need_glass && transparency != title_mask && !transparency.is_null()
-            && crate::resource::host_side(transparency).is_some())
-            .then(|| read::<u32>(desc, TRANSPARENCY_STATE));
-        let glass_alias = state_glass.and_then(|_| crate::resource::alias_of(transparency));
-        let (glass, mut restore_glass) = reactive_input(
-            state_glass,
-            glass_alias.is_some(),
-            |from, to| crate::barriers::title_transition(list, transparency as usize, u32::MAX, from, to),
-            || resolved_input(list, transparency, glass_alias),
-        );
-        let masks = rr_mask_pair(title_reactive, glass.filter(|_| combine), |texture| {
-            // SAFETY: the dispatch owns its title resources throughout recording.
-            let format = rr_mask_format(&unsafe { texture.GetDesc() }, render)?;
-            Some((texture.clone(), format))
-        });
-        let combining = masks.is_some();
-        // (Another generation's where it changed just now: this picture is dropped when it is sent.)
-        let raw_frame = crate::rr::ready().then(crate::rrraw::state::boot_frame).flatten()
-            .filter(|frame| frame.generation == epoch);
-        let title_jitter = [read(desc, 0x168), read(desc, 0x16C)];
-        let aspect = render[0] as f32 / render[1].max(1) as f32;
-        // The trace's own camera, or the title's where this is recorded ahead of the trace.
-        let raw_camera = raw_frame.and_then(|frame| {
-            let own = crate::resource::host_resource(title_depth)
-                .and_then(|depth| crate::rrraw::boot_trace_camera(frame, depth, render, title_jitter));
-            let title = crate::dlssfg::title_camera().and_then(|camera| {
-                crate::rrraw::hit::Camera::from_world(camera.matrix, view_to_clip(planes, fov, aspect, depth_inverted)?)
-            });
-            note_beer_order(own.as_ref(), title, render);
-            own.or(title)
-        });
-        let title = if crate::rr::ready() && crate::rr::title_mode() {
-            crate::dlssfg::title_camera().and_then(|c| crate::dlssfg::View::validated(&c, planes, fov, depth_inverted))
-        } else {
-            None
+        let keep = keep_sr_with_rr();
+        let idle_release_on = sr_idle_release_on();
+        let sr_release_enabled = idle_release_on && keep != Some(true);
+        let vram_tight = vram_tight_for(render, upscale, dedicated_mib());
+        let room = sr_room_now(render, upscale);
+        let handoff_sr = keep == Some(false)
+            || (sr_release_enabled && sr_hand_off_on_rr_create(&SR_BACKOFF, vram_tight, room));
+        let mut rr_draining = false;
+        let depth_res = crate::resource::host_resource(title_depth);
+        let rr_depth = crate::rr::DepthGuide::of(depth_res, planes, depth_inverted);
+        // Tequila 0.4.4: a refused RR request stays refused until the request
+        // changes (`ensure_rr_feature`), so its guides are not converted (five
+        // render-size passes) only to be dropped every frame.
+        let rr_refused = crate::rr::ready() && {
+            let rr_request = FeatureRequest { packed: crate::rr::packed(), ..request };
+            ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).refused == Some(rr_request)
         };
-        let vtc = if crate::rr::ready() {
-            title.filter(|_| raw_camera.is_none()).map(|v| crate::dlssfg::single(&v.to_clip))
-                .or_else(|| view_to_clip(planes, fov, aspect, depth_inverted))
+        if rr_refused {
+            crate::rr::refused_for_now();
+        }
+        let (guides, stale_gap) = if rr_refused {
+            (None, None)
         } else {
-            None
-        };
-        let raw_view = raw_camera.as_ref().map(crate::rr::View::from_raw);
-        let camera = crate::rr::Camera { frame: rr_frame, raw: raw_view, title, projection: vtc };
-        let guides = with_rr_masks(masks.unwrap_or_default(), || {
-            crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), depth_res.as_ref(), &camera)
-        });
-        if let Some(mut guides) = guides {
-            // Raw reflections: no exposure of its own over the title's picture, as larp-more-better's.
-            let request = FeatureRequest {
-                packed: Some(guides.packed),
-                auto_exposure: auto_exposure && raw_frame.is_none(),
-                ..request
-            };
-            let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
-            if let Some(feature) = feature {
-                crate::cardzones::own(list, "layer: DLSS Ray Reconstruction");
-                let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-                let mut wtv = guides.view.map(|v| v.world_to_view);
-                let mut vtc = vtc;
-                if raw_camera.is_some() && let (Some(to_view), Some(to_clip)) = (wtv, vtc) {
-                    [wtv, vtc] = forward_z([to_view, to_clip]).map(Some);
-                }
-                let color = guides.color.as_ref().map_or(color, Interface::as_raw);
-                let write = crate::rrraw::ever_armed()
-                    .then(|| ctx.output.enter(Writer::Rr { epoch, clean: false }));
-                if write.is_some() && !of_now(epoch) {
-                    // Whoever records the first picture of now did not count on this one.
-                    state.after_foreign(list);
-                    list.hold(Box::new(feature));
-                    return;
-                }
-                // (What is not sent yet first: once it was, the history says so.)
-                let mixed = write.as_ref().is_some_and(|write| write.mixed(epoch));
-                let rr_reset = reset || crate::rr::switching(true) || mixed || history_reset(&feature.history, epoch);
-                if guides.specular_mv.is_none() && guides.converted
-                    && ctx.flags & (FFX_DISPLAY_RESOLUTION_MV | FFX_MV_JITTERED) == 0
-                    && depth_inverted && crate::rr::motion::enabled()
-                    && let (Some(depth), Some(vectors)) = (depth_res.as_ref(), vector_res)
-                {
-                    let inputs = crate::rr::motion::Inputs {
-                        dispatch,
-                        reset: rr_reset || feature.last_evaluated.load(Relaxed).checked_add(1) != Some(dispatch),
-                        render,
-                        projection: vtc,
-                        scale: mv_scale(scale),
-                        depth,
-                        vectors,
-                        glass: glass.or_else(|| title_reactive.filter(|_| transparency == title_mask)).and_then(|g| {
-                            // SAFETY: still in its shader-readable scope.
-                            rr_mask_format(&unsafe { g.GetDesc() }, render).map(|format| (g, format))
-                        }),
-                    };
-                    guides.check.glass = inputs.glass.is_some();
-                    guides.specular_mv = feature.motion.lock().unwrap_or_else(|e| e.into_inner()).record(list, &guides, inputs);
-                }
-                drop(restore_glass.take());
-                let evaluate = raw_frame.map_or(0, |_| crate::rrraw::state::evaluate_id());
-                let mut hit_failure = None;
-                let raw_hit = raw_frame.and_then(|frame| {
-                    raw_guides(list, frame, evaluate, &guides, title_depth, render, title_jitter, raw_camera)
-                        .inspect_err(|why| {
-                            crate::rrraw::state::log_refused(why);
-                            hit_failure = Some(*why);
-                        })
-                        .ok()
-                });
-                let hit_guide = raw_hit.as_ref().or(guides.hit.as_ref()).map(Interface::as_raw);
-                let generated = guides.reactive.as_ref().map(Interface::as_raw);
-                let title = if combining { generated.or(reactive) } else { reactive };
-                let rr_reactive = bias_mask::for_dispatch(true, title, generated);
-                let result = {
-                    let _held = lock();
-                    evaluate_with_history(&feature.last_evaluated, dispatch, rr_reset, |reset| {
-                        set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, reset);
-                        map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
-                        map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
-                        map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
-                        map.set_resource(c"GBuffer.Roughness", guides.roughness.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                        map.set_resource(c"DLSSD.SpecularHitDistance", hit_guide.unwrap_or(std::ptr::null_mut()));
-                        map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", rr_reactive.unwrap_or(std::ptr::null_mut()));
-                        map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                        map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
-                        map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
-                        list.flush_pending_barriers();
-                        // SAFETY: open host list, live RR feature, guide textures and parameter map.
-                        unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
+            let (gathered, left) = with_rr_clean(to_fold.take(), || {
+                crate::rr::gbuffer::gather_with_gap(|| {
+                    let (masks, bias_color) = bias_mask::rr_inputs(masks.unwrap_or_default(), color_res.as_ref());
+                    with_rr_masks(masks, || {
+                        crate::rr::gather(list, render, ctx.flags, bias_color, rr_depth)
                     })
-                };
-                state.after_foreign(list);
-                let history = feature.history.clone();
-                list.hold(Box::new(feature));
-                guides.check.submitted(guides.hit.is_some(), guides.specular_mv.is_some());
-                evaluated_reset = result.map_err(crate::rr::eval_failed).ok();
-                let picture = evaluated_reset.is_some().then(|| RrPicture {
-                    dispatch,
-                    last_rr_present: crate::queue::presented(),
-                    output: out as usize,
-                    epoch,
-                    whole: true,
-                });
-                if let Some(write) = write {
-                    let hit = raw_hit.is_some();
-                    let clean = picture.is_some() && (hit || raw_frame.is_none());
-                    write.becomes(Writer::Rr { epoch, clean });
-                    let sent = RrSent {
-                        history,
-                        picture,
-                        epoch,
-                        clean,
-                        reset: evaluated_reset == Some(true),
-                        write,
-                    };
-                    list.after_signal(move |fence| {
-                        if fence.queue != crate::queues::GRAPHICS || fence.value == u64::MAX {
-                            return;
-                        }
-                        sent.note(crate::rrraw::state::history_epoch());
-                        // One that failed left no picture: what is made in its place says how that went.
-                        if let Some(frame) = raw_frame.filter(|_| picture.is_some()) {
-                            use crate::rrraw::state::{Picture, boot_evaluated};
-                            boot_evaluated(frame, upscale, Picture::cleaned(evaluate, hit, hit_failure));
-                        }
-                    });
-                }
-                if let Some(picture) = picture {
-                    if !crate::rrraw::ever_armed() {
-                        ctx.output.shown().last = Some(picture);
-                    }
-                    let keep = keep_sr_with_rr();
-                    if keep != Some(true) && release_idle(&ctx.feature, |idle| {
-                        idle.after_rr(dispatch, keep, Instant::now(), &SR_BACKOFF, SrMemory::fresh)
-                    }) {
-                        tracing::info!("DLSS: released idle SR while RR is active");
-                    } else if keep != Some(false) && made && crate::enabled_by_default("LARP_RR_PREWARM_SR") {
-                        let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(sr) = standby_request(FeatureRequest { auto_exposure, ..request }, slot.feature.is_some(), slot.refused)
-                            && should_prewarm_sr(SrMemory::fresh(), Instant::now(), &SR_BACKOFF)
-                        {
-                            let standby = {
-                                let _held = lock();
-                                make_feature(ngx, ctx, raw, sr).map(Arc::new)
-                            };
-                            // A speculative failure must not poison a real SR request.
-                            slot.install_standby(&standby);
-                            drop(slot);
+                })
+            });
+            to_fold = left;
+            gathered
+        };
+        drop(restore_transparency);
+        // No conversion ran: the copies' own pass, before anything reads them.
+        if let Some(pair) = to_fold
+            && !sanitize::record(list, state, &pair)
+        {
+            (color, vectors) = title_inputs;
+        }
+        let missed_guides = guides.is_none() && !rr_refused;
+        if let Some(guides) = guides {
+            let request = FeatureRequest { packed: Some(guides.packed), ..request };
+            'rr: {
+            match ensure_rr_feature(ngx, ctx, raw, render, request, dispatch, handoff_sr) {
+                RrEnsure::Ready { feature, made, handed_off_sr } => {
+                    // Beer RR: the raw hit distance written over the converted guide, and the trace
+                    // pose's camera; a refused frame takes DLSS SR.
+                    let raw_guides = boot_raw.map(|frame| {
+                        let stock = guides.view.map(|v| v.world_to_view).zip(view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted));
+                        let raw_guides = record_raw_guides(list, frame, &guides, title_depth, render, title_jitter, [planes, [fov, 0.0]], depth_inverted, stock);
+                        if let Err(why) = raw_guides {
+                            crate::rrraw::state::boot_refused(frame, why);
                             state.after_foreign(list);
-                            if let Some(feature) = standby {
-                                list.hold(Box::new(feature));
+                            // Tequila has no camera hook: a frame without any camera still goes to Ray
+                            // Reconstruction (stock hit distance) rather than to DLSS SR, which would show
+                            // the raw frame undenoised and restart RR's history on the way back.
+                            // So does any frame while no SR feature is at hand (its memory given back, or
+                            // never made): making one here, beside Ray Reconstruction, is a hitch. (Beer
+                            // refuses before it records anything: the stock guides are whole.)
+                            // The raw frame itself stays unevaluated, as on the SR path.
+                            let keep_rr = why == RR_NO_CAMERA
+                                || ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_none();
+                            raw_rr_failed(why, keep_rr);
+                            if keep_rr {
+                                if let Some(frame) = raw_exit.0.take() {
+                                    crate::rrraw::state::boot_evaluated(frame, false, false, false);
+                                }
+                                let n = RAW_REFUSED_KEPT_RR.fetch_add(1, Relaxed) + 1;
+                                if n.is_power_of_two() {
+                                    tracing::info!(n, why, "Beer RR: refused frames kept on Ray Reconstruction with the stock hit distance");
+                                }
+                                return Ok(None);
                             }
                         }
+                        raw_guides
+                    });
+                    if matches!(raw_guides, Some(Err(_))) {
+                        // Refused: DLSS SR below. This list may have recorded the feature's creation.
+                        hold_feature_on_list(list, feature);
+                        break 'rr;
                     }
-                    crate::rr::took(true);
-                    crate::rr::eval_succeeded();
-                }
-            } else {
-                if made || guides.converted {
+                    let raw_camera = raw_guides.and_then(Result::ok).flatten();
+                    crate::cardzones::own(list, "layer: DLSS Ray Reconstruction");
+                    let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+                    let wtv = raw_camera.map(|m| m[0]).or_else(|| guides.view.map(|v| v.world_to_view));
+                    let vtc = raw_camera.map(|m| m[1]).or_else(|| view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted));
+                    let rr_reset = reset || crate::rr::switching(true);
+                    let generated = guides.reactive.as_ref().map(Interface::as_raw);
+                    let title = if combining && guides.converted { generated.or(reactive) } else { reactive };
+                    let rr_reactive = bias_mask::for_dispatch(true, title, generated);
+                    let result = {
+                        let _held = lock();
+                        evaluate_with_history(&feature.last_evaluated, dispatch, rr_reset, |reset| {
+                            set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, reset);
+                            map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
+                            map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
+                            map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
+                            map.set_resource(c"GBuffer.Roughness", guides.roughness.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                            map.set_resource(c"DLSSD.SpecularHitDistance", guides.hit.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                            map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", rr_reactive.unwrap_or(std::ptr::null_mut()));
+                            map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                            map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
+                            map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
+                            // SAFETY: open host list, live RR feature, guide textures and parameter map.
+                            unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
+                        }).inspect(|_| feature.evaluated())
+                    };
                     state.after_foreign(list);
+                    hold_feature_on_list(list, feature);
+                    evaluated_reset = result.map_err(|code| {
+                        crate::raw_shadows::stopped();
+                        crate::rr::eval_failed(code)
+                    }).ok();
+                    if evaluated_reset.is_some() {
+                        *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()) = Some(RrPicture {
+                            dispatch,
+                            last_rr_present: crate::queue::presented(),
+                            output: out as usize,
+                        });
+                        idle_sr = if keep == Some(false) {
+                            detach_idle_sr(&ctx.feature, &SR_BACKOFF, true, SrRoom::Pressed, dispatch)
+                                .map(|(feature, idle_frames)| (feature, idle_frames, false))
+                        } else {
+                            detach_idle_sr(&ctx.feature, &SR_BACKOFF, sr_release_enabled, room, dispatch)
+                                .map(|(feature, idle_frames)| (feature, idle_frames, room == SrRoom::Pressed))
+                        };
+                        if idle_sr.is_none()
+                            && keep != Some(false)
+                            && !handed_off_sr
+                            && (keep == Some(true) || room == SrRoom::Resident)
+                            && made
+                            && crate::enabled_by_default("LARP_RR_PREWARM_SR")
+                        {
+                            let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(sr) = standby_request(request, slot.feature.is_some(), slot.refused)
+                                && crate::cardmem::fresh_figures().is_some_and(|m| {
+                                    should_prewarm_sr(m.budget, m.used, dispatch < FILLING, Instant::now(), &SR_BACKOFF)
+                                })
+                            {
+                                let standby = {
+                                    let _held = lock();
+                                    make_feature(ngx, ctx, raw, sr).map(Arc::new)
+                                };
+                                // A speculative failure must not poison a real SR request.
+                                slot.install_standby(&standby);
+                                drop(slot);
+                                state.after_foreign(list);
+                                if let Some(feature) = standby {
+                                    hold_feature_on_list(list, feature);
+                                }
+                            }
+                        }
+                        crate::raw_shadows::took(true);
+                        crate::rr::took(true);
+                        crate::rr::eval_succeeded();
+                        if let Some(frame) = raw_exit.0.take() {
+                            list.after_signal(move |fence| {
+                                let submitted = fence.queue == crate::queues::GRAPHICS && fence.value != u64::MAX;
+                                crate::rrraw::state::boot_evaluated(frame, submitted, submitted, submitted);
+                            });
+                        }
+                    } else {
+                        // A failed RR evaluation may have recorded partial UAV writes
+                        // to the same output that SR will use on this list.
+                        // SAFETY: query the live host device before recording the retry.
+                        if !crate::host::host().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_ok()) {
+                            return;
+                        }
+                        crate::barriers::compute_uav(list);
+                    }
                 }
-                crate::rr::creation_failed();
+                RrEnsure::Draining => {
+                    rr_draining = true;
+                    if guides.converted {
+                        state.after_foreign(list);
+                    }
+                }
+                RrEnsure::Failed { made } => {
+                    if made || guides.converted {
+                        state.after_foreign(list);
+                    }
+                    crate::raw_shadows::stopped();
+                    crate::rr::creation_failed();
+                }
+            }
             }
         }
 
-        // Creation and gather failures also end the optional glass read before SR.
-        drop(restore_glass);
-        if evaluated_reset.is_none() {
-            let last_rr = ctx.output.last(epoch);
-            if let Some(last) = last_rr {
-                let sr_resident = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_some();
+        // Only a guide miss leaves the previous output intact. A failed
+        // evaluation may have written part of it and must retry through SR.
+        if missed_guides && crate::rr::ready() && crate::rr::switching(false) {
+            let last_rr = *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(last) = last_rr
+                && ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_none()
+            {
                 let present = crate::queue::presented();
-                if last.can_hold(u64::from(rr_hold_frames()), dispatch, present, out as usize, epoch, crate::rr::ready(), sr_resident) {
-                    crate::rrraw::state::boot_shown(list, upscale, crate::rrraw::state::Outcome::Held);
+                if !reset && last.can_hold(u64::from(rr_hold_frames()), dispatch, present, out as usize, true, false) {
                     let held = RR_HELD.fetch_add(1, Relaxed) + 1;
                     if held <= 5 || held.is_multiple_of(100) {
-                        tracing::info!(
-                            held,
-                            presents_since_rr = present - last.last_rr_present,
-                            "DLSS: held the last Ray Reconstruction picture for a brief miss"
-                        );
+                        tracing::info!(held, presents_since_rr = present - last.last_rr_present, "DLSS: held the last RR picture");
                     }
-                    // No new motion inputs. Follow the missed-upscale path below.
                     return;
                 }
-            }
-            // A brief hold has first refusal. For longer menu gaps write a
-            // fresh picture into the same target as NGX, keeping RR history
-            // untouched and sharing sharpening and frame generation below.
-            if last_rr.is_some() && crate::rr::menu_frame()
-                && ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_none()
-                && let Some(color) = color_res.as_ref()
-            {
-                // SAFETY: the list holds the colour input throughout dispatch.
-                let own = unsafe { color.GetDesc() }.Format;
-                let format = if crate::rr::typeless(own.0 as u32) {
-                    crate::resource::view_format(title_color)
-                        .map_or(own, |f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32))
-                } else {
-                    own
-                };
-                if crate::sharpen::plain_upscale(list, color, format, dlss_out, render, upscale) {
-                    state.after_foreign(list);
-                    covered(ctx, list);
-                    crate::rrraw::state::boot_shown(list, upscale, crate::rrraw::state::Outcome::Menu);
-                    evaluated_reset = Some(reset);
+                let brief = last.missed_briefly(rr_brief_miss(), dispatch);
+                if (brief || !reset && menu::enabled(stale_gap)) && let Some(title) = color_res.as_ref() {
+                    // The clean copy, as DLSS reads it: this pass keeps no history, but the title's
+                    // bloom takes what an endless texel becomes here for light.
+                    let clean = (color != title_inputs.0).then_some(color);
+                    // SAFETY: a pooled copy, alive: the list holds it until it has run.
+                    let clean = clean.and_then(|raw| unsafe { ID3D12Resource::from_raw_borrowed(&raw) }.cloned());
+                    let color = clean.as_ref().unwrap_or(title);
+                    // SAFETY: the list holds either texture throughout dispatch.
+                    let own = unsafe { color.GetDesc() }.Format;
+                    let format = if crate::rr::typeless(own.0 as u32) {
+                        crate::resource::view_format(title_color).map_or(own, |f| DXGI_FORMAT(f as i32))
+                    } else {
+                        own
+                    };
+                    if menu::plain_upscale(list, color, format, dlss_out, render, upscale) {
+                        if brief {
+                            let plain = RR_PLAIN.fetch_add(1, Relaxed) + 1;
+                            if plain <= 5 || plain.is_multiple_of(100) {
+                                tracing::info!(plain, reset, "DLSS: a frame without Ray Reconstruction's guides went up plain");
+                            }
+                        }
+                        state.after_foreign(list);
+                        evaluated_reset = Some(reset);
+                    }
                 }
             }
         }
 
         if evaluated_reset.is_none() {
-            if !crate::rr::ready() && release_idle(&ctx.rr_feature, |_| true) {
-                crate::rr::release_guides();
+            if !rr_draining {
+                if let Some(rr_feat) = detach_idle_rr(&ctx.rr_feature, idle_release_on, !crate::rr::asked(), rr_idle_grace(vram_tight)) {
+                    idle_rr = Some(rr_feat);
+                    crate::raw_shadows::stopped();
+                    crate::rr::release_guides();
+                    if crate::rrraw::armed() {
+                        crate::rrraw::clear();
+                    }
+                } else if !crate::rr::ready()
+                    && ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_none()
+                {
+                    crate::rr::release_unused_targets();
+                }
             }
-            let (feature, made) = ensure_feature(ngx, ctx, &ctx.feature, raw, render, request);
+            let (feature, made) = ensure_sr_feature(ngx, ctx, raw, render, request, dispatch, sr_release_enabled);
             let Some(feature) = feature else {
                 if made {
                     state.after_foreign(list);
@@ -2966,24 +3565,22 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
             let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
             crate::cardzones::own(list, "layer: DLSS upscale");
             let sr_reset = reset || crate::rr::switching(false);
-            let sr_reactive = bias_mask::for_dispatch(false, reactive, None);
+            let sr_reactive = bias_mask::for_dispatch(false, sr_mask, None);
             let result = {
                 let _held = lock();
                 evaluate_with_history(&feature.last_evaluated, dispatch, sr_reset, |reset| {
                     set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, reset);
                     map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", sr_reactive.unwrap_or(std::ptr::null_mut()));
-                    list.flush_pending_barriers();
                     // SAFETY: an open host list, a live feature and its map.
                     unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
-                })
+                }).inspect(|_| feature.evaluated())
             };
             state.after_foreign(list);
-            list.hold(Box::new(feature));
+            hold_feature_on_list(list, feature);
             evaluated_reset = result.map_err(|result| once_failed("evaluating", result)).ok();
             if evaluated_reset.is_some() {
-                use crate::rrraw::state::{Outcome, boot_shown};
-                covered(ctx, list);
-                boot_shown(list, upscale, if crate::rr::menu() { Outcome::Menu } else { Outcome::Unfiltered });
+                *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                crate::raw_shadows::took(false);
                 crate::rr::took(false);
             }
         }
@@ -3025,6 +3622,17 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
             );
         }
     });
+    if let Some((feature, idle_frames, card_past_target)) = idle_sr {
+        retire_idle_sr(feature, idle_frames, card_past_target);
+    }
+    if let Some(rr_feat) = idle_rr {
+        tracing::info!(
+            render = format_args!("{}x{}", rr_feat.render[0], rr_feat.render[1]),
+            output = format_args!("{}x{}", rr_feat.output[0], rr_feat.output[1]),
+            "DLSS: Ray Reconstruction feature idle under Super Resolution; released after in-flight submissions finish"
+        );
+        retire_feature(rr_feat);
+    }
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -3036,6 +3644,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
             );
         }
     }
+    drop(raw_exit);
     if evaluated_reset.is_some() {
         FFX_OK
     } else {
@@ -3044,7 +3653,106 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
     }
 }
 
-// SAFETY: NGX objects are used under LOCK. Motion history has its own mutex.
+/// Beer RR: a raw frame this evaluate did not reconstruct with its raw hit distance, reported
+/// unevaluated when the evaluate returns.
+struct RawExit(Option<crate::rrraw::state::BootFrame>);
+
+impl Drop for RawExit {
+    fn drop(&mut self) {
+        if let Some(frame) = self.0.take() {
+            crate::rrraw::state::boot_evaluated(frame, false, false, false);
+        }
+    }
+}
+
+const RR_NO_CAMERA: &str = "no matching camera record (camera hook)";
+/// Beer RR frames refused (no camera, or no DLSS SR at hand) that Ray Reconstruction still denoised
+/// (stock hit distance).
+static RAW_REFUSED_KEPT_RR: AtomicU64 = AtomicU64::new(0);
+
+fn raw_rr_failed(why: &'static str, kept_rr: bool) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        let takes = if kept_rr { "Ray Reconstruction with the stock hit distance" } else { "DLSS SR" };
+        tracing::warn!("LARP_RR_RAW_RR_FAILED why=\"{why}\" (said once; the frame takes {takes})");
+    }
+}
+
+/// Beer RR: writes the raw hit distance of `frame` into the converted guides and gives the trace
+/// pose's camera matrices (none: the stock camera stays). `lens` is the planes and the field of view.
+#[allow(clippy::too_many_arguments)]
+fn record_raw_guides(
+    list: &crate::host::HostList,
+    frame: crate::rrraw::state::BootFrame,
+    guides: &crate::rr::Guides,
+    depth: This,
+    render: [u32; 2],
+    title_jitter: [f32; 2],
+    [planes, [fov, _]]: [[f32; 2]; 2],
+    depth_inverted: bool,
+    stock: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
+) -> Result<Option<[[[f32; 4]; 4]; 2]>, &'static str> {
+    if !guides.converted {
+        return Err("the raw evaluate needs the converted guides");
+    }
+    let hit = guides.hit.as_ref().ok_or("the raw evaluate has no hit distance target")?;
+    let depth = input_resource(list, depth).ok_or("the raw evaluate has no scene depth")?;
+    let trace_camera = crate::rrraw::boot_trace_camera(frame, depth, render, title_jitter);
+    let trace_matrices = trace_camera.and_then(|camera| raw_trace_camera_matrices(camera, render, planes, fov, depth_inverted));
+    // The pass Tequila reads the title's view from (`rrhit::RESOLVE`) does not run under Beer:
+    // without the trace's own pose, the viewport camera frame generation uses stands in, then the
+    // title's view. Both are given left-handed, as the trace's is.
+    let viewport = || {
+        let (rotation, position, scale) = crate::dlssfg::viewport_pose(planes, fov)?;
+        let camera = crate::rrhit::GpuCamera::from_rh_pose(rotation, position, scale)?;
+        gpu_camera_matrices(camera, render, planes, fov, depth_inverted)
+    };
+    let (matrices, source) = if trace_matrices.is_some() {
+        (trace_matrices, 0)
+    } else if let Some(matrices) = viewport() {
+        (Some(matrices), 1)
+    } else {
+        (stock.map(|(wtv, vtc)| left_handed([wtv, vtc])), 2)
+    };
+    let camera = trace_camera.or_else(|| matrices.map(crate::rrraw::hit::Camera::from_lh));
+    BEER_CAMERAS[if camera.is_some() { source } else { 3 }].fetch_add(1, Relaxed);
+    let camera = camera.ok_or(RR_NO_CAMERA)?;
+    let trace = crate::rrraw::boot_hit_trace(frame, depth, render, camera)?;
+    let targets = crate::rrraw::guides::Targets { specular: &guides.specular, normals: &guides.normals, hit };
+    crate::rrraw::record_surface_chain(list, &trace, depth, &guides.albedo, targets, title_jitter, frame.token, None)?;
+    Ok(matrices)
+}
+
+/// A right-handed row-vector `[world to view, view to clip]` pair as the equal left-handed one.
+fn left_handed([mut to_view, mut to_clip]: [[[f32; 4]; 4]; 2]) -> [[[f32; 4]; 4]; 2] {
+    for row in &mut to_view {
+        row[2] = -row[2];
+    }
+    for v in &mut to_clip[2] {
+        *v = -*v;
+    }
+    [to_view, to_clip]
+}
+
+/// Beer RR: resets asked, and where each raw frame's camera came from (the trace, the viewport,
+/// the title's view, none).
+static BEER_RESETS: AtomicU64 = AtomicU64::new(0);
+static BEER_CAMERAS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Beer RR's counts over the last 300 raw dispatches.
+fn beer_report() {
+    static DISPATCHES: AtomicU64 = AtomicU64::new(0);
+    if (DISPATCHES.fetch_add(1, Relaxed) + 1).is_multiple_of(300) {
+        let [trace, viewport, view, none] = [0, 1, 2, 3].map(|i: usize| BEER_CAMERAS[i].swap(0, Relaxed));
+        let (used, fell_back, switches) = crate::rr::totals();
+        tracing::info!(
+            resets = BEER_RESETS.swap(0, Relaxed), trace, viewport, view, none, used, fell_back, switches,
+            "Beer RR: last 300 raw dispatches (used, fell_back and switches since the start)"
+        );
+    }
+}
+
+// SAFETY: two integers that name NGX objects; they are used under `LOCK`.
 unsafe impl Send for Feature {}
 // SAFETY: as above.
 unsafe impl Sync for Feature {}
@@ -3099,6 +3807,14 @@ pub(crate) fn signed_jitter(jitter: [f32; 2], negate: bool) -> [f32; 2] {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn motion_vectors_are_cleaned_over_the_area_the_context_says() {
+        let (render, upscale) = ([1280, 720], [1920, 1080]);
+        assert_eq!(super::vector_area(super::FFX_HDR, render, upscale), render);
+        let at_output = super::FFX_HDR | super::FFX_DISPLAY_RESOLUTION_MV;
+        assert_eq!(super::vector_area(at_output, render, upscale), upscale);
+    }
+
+    #[test]
     fn jitter_overrides_apply_only_to_the_selected_backend() {
         let j = [0.25, -0.5];
         for ngx in [None, Some(false), Some(true)] {
@@ -3114,9 +3830,9 @@ mod tests {
     }
 
     use super::{
-        Arc, AtomicU64, Console, DLSS, Duration, FSR, Instant, Mutex, OWN, QUALITY, SR_HOLD_MOST, SrBackoff, SrIdle, SrMemory, XESS,
+        Console, DLSS, Duration, FSR, Instant, Mutex, OWN, QUALITY, SrBackoff, XESS,
         feature_request, scaled_size, native_allowed, perf_quality,
-        resolved_scale, sanitize_pre_exposure, mv_scale,
+        resolved_scale, sanitize_pre_exposure,
     };
 
     #[test]
@@ -3130,12 +3846,6 @@ mod tests {
             assert_eq!(unavailable(backend, "none", &errors), "Not there: none.");
         }
         assert_eq!(unavailable(DLSS, "no hooks", &[OnceLock::new()]), "Not there: no hooks.");
-    }
-
-    #[test]
-    fn motion_scale_preserves_signed_units_and_defaults_zero_to_pixels() {
-        assert_eq!(mv_scale([0., -960.]), [1., -960.]);
-        assert_eq!(mv_scale([-1920., 0.]), [-1920., 1.]);
     }
 
     #[test]
@@ -3184,53 +3894,6 @@ mod tests {
         let sr = AtomicU64::new(5);
         assert_eq!(evaluate_with_history(&sr, 6, false, |_| FAILED), Err(FAILED));
         assert_eq!(evaluate_with_history(&sr, 7, false, |_| 1), Ok(true));
-    }
-
-    #[test]
-    fn rr_mask_views_require_readable_single_sample_textures_covering_render() {
-        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: 1920, Height: 1080, DepthOrArraySize: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Format: DXGI_FORMAT_R8_TYPELESS,
-            ..Default::default()
-        };
-        let view = |d| super::rr_mask_format(&d, [1920, 1080]);
-        assert_eq!(view(desc), Some(DXGI_FORMAT_R8_UNORM));
-        for d in [
-            D3D12_RESOURCE_DESC { Width: 1919, ..desc },
-            D3D12_RESOURCE_DESC { Height: 720, ..desc },
-            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..desc },
-            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..desc },
-            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, ..desc },
-            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UINT, ..desc },
-        ] {
-            assert_eq!(view(d), None);
-        }
-    }
-
-    #[test]
-    fn rr_mask_pair_never_replaces_an_unreadable_title_mask_with_glass() {
-        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
-        let view = |format| {
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                Width: 1280, Height: 720, DepthOrArraySize: 1,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Format: format,
-                ..Default::default()
-            };
-            super::rr_mask_format(&desc, [1280, 720])
-        };
-        let title = Some(DXGI_FORMAT_R16_FLOAT);
-        let glass = Some(DXGI_FORMAT_R8_UNORM);
-        let invalid = Some(DXGI_FORMAT_R8_UINT);
-        assert_eq!(super::rr_mask_pair(invalid, glass, view), None);
-        assert_eq!(super::rr_mask_pair(title, invalid, view), None);
-        assert_eq!(super::rr_mask_pair(title, None, view), None);
-        assert_eq!(super::rr_mask_pair(title, glass, view), Some([title, glass]));
-        assert_eq!(super::rr_mask_pair(None, glass, view), Some([None, glass]));
     }
 
     #[test]
@@ -3345,11 +4008,11 @@ mod tests {
                     TAKEN.store(selection, Relaxed);
                     f32::from_bits(selection as u32)
                 };
-                assert_eq!(take(), if series_s { QUALITY } else { 0.5 });
+                assert_eq!(take(), QUALITY);
                 let (w, h, expected) = if series_s {
                     (1920, 1080, (1280, 720))
                 } else {
-                    (3840, 2160, (1920, 1088))
+                    (3840, 2160, (2560, 1440))
                 };
                 assert_eq!(render_size(w, h), expected);
                 for explicit in [0.77, 2.0 / 3.0, 0.58, 1.0 / 3.0, 0.5] {
@@ -3363,8 +4026,19 @@ mod tests {
                     assert_eq!(take(), 1.0);
                 }
                 ask_scale(None);
-                assert_eq!(take(), if series_s { QUALITY } else { 0.5 });
+                assert_eq!(take(), QUALITY);
                 assert_eq!(render_size(w, h), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn both_profiles_default_to_quality_not_performance() {
+        for console in [Console::SeriesS, Console::SeriesX] {
+            assert_eq!(super::default_scale(console), QUALITY);
+            for backend in [DLSS, FSR, XESS] {
+                let selection = super::request_for(console, backend, super::DEFAULT, Some((1920, 1080)));
+                assert_eq!(f32::from_bits(selection as u32), QUALITY, "{console:?} {backend}");
             }
         }
     }
@@ -3477,20 +4151,6 @@ mod tests {
     }
 
     #[test]
-    fn a_camera_turned_to_run_forward_puts_every_point_where_it_was() {
-        let (s, c) = 0.7f32.sin_cos();
-        let to_view = [[c, 0.0, s, 0.0], [0.0, 1.0, 0.0, 0.0], [-s, 0.0, c, 0.0], [3.0, -2.0, -40.0, 1.0]];
-        let to_clip = super::view_to_clip([0.1, 5000.0], 1.0, 16.0 / 9.0, true).unwrap();
-        let product = |[a, b]: [[[f32; 4]; 4]; 2]| -> [[f32; 4]; 4] {
-            std::array::from_fn(|r| std::array::from_fn(|k| (0..4).map(|i| a[r][i] * b[i][k]).sum()))
-        };
-        let turned = super::forward_z([to_view, to_clip]);
-        assert_eq!(product(turned), product([to_view, to_clip]));
-        assert_eq!((to_clip[2][3], turned[1][2][3]), (-1.0, 1.0));
-        assert_eq!(turned[0][3][2], 40.0, "what is ahead has a positive depth");
-    }
-
-    #[test]
     fn late_rr_creation_only_prepares_a_vacant_non_refused_sr_request() {
         let output = [1920, 1080];
         let sr = feature_request(Console::SeriesX, None, output, [1280, 720], output, true);
@@ -3511,268 +4171,465 @@ mod tests {
         }
     }
 
-    fn sr_memory(budget: u64, used: u64, pressure: u32) -> SrMemory {
-        SrMemory {
-            figures: Some(crate::cardmem::Figures { budget, system: budget.max(16 << 30), used }),
-            pressure,
+    #[test]
+    fn ray_reconstruction_has_at_least_32_jitter_positions() {
+        use super::jitter_phases;
+        // Quality, Ultra Quality, Native (DLAA).
+        for render in [1707, 1971, 2560] {
+            assert_eq!(jitter_phases(render, 2560, true), 32, "{render}");
+            assert!(jitter_phases(render, 2560, false) < 32, "{render}");
         }
+        assert_eq!(jitter_phases(2560, 2560, false), 8);
+        // Ultra Performance has more already.
+        assert_eq!(jitter_phases(853, 2560, true), jitter_phases(853, 2560, false));
+        assert!(jitter_phases(853, 2560, true) > 32);
     }
 
     #[test]
-    fn sr_on_8gb_requires_three_seconds_of_consecutive_rr_before_release() {
-        use super::{Arc, FeatureSlot, release_idle};
-        let in_flight = Arc::new(());
-        let slot = Mutex::new(FeatureSlot { feature: Some(in_flight.clone()), ..Default::default() });
-        let backoff = Mutex::new(SrBackoff::Armed);
-        let start = Instant::now();
-        let rr = |dispatch, ms| {
-            release_idle(&slot, |idle| {
-                idle.after_rr(dispatch, None, start + Duration::from_millis(ms), &backoff, || sr_memory(7 << 30, 5 << 30, 0))
-            })
+    fn ray_reconstruction_never_has_auto_exposure_and_sr_is_as_before() {
+        use super::{
+            DLSS_AUTO_EXPOSURE, FFX_DEPTH_INVERTED, FFX_HDR, FeatureRequest, creation_flags, feature_matches,
         };
-        assert!(!rr(1, 0));
-        assert!(!rr(2, 3000)); // A pause alone is not enough.
-        // Missing dispatches represent SR fallbacks or skipped evaluations.
-        assert!(!rr(4, 4000));
-        assert!(!rr(5, 4022));
-        assert!(!rr(6, 4044));
-        assert!(!rr(7, 4066));
-        assert!(!rr(8, 6999));
-        assert_eq!(Arc::strong_count(&in_flight), 2);
-        assert!(rr(9, 7000));
-        assert_eq!(Arc::strong_count(&in_flight), 1);
-        assert!(!rr(10, 7016));
+        let flags = FFX_HDR | FFX_DEPTH_INVERTED;
+        let without = creation_flags(flags, false, false);
+        assert_eq!(without & DLSS_AUTO_EXPOSURE, 0);
+        assert_eq!(creation_flags(flags, true, false), without | DLSS_AUTO_EXPOSURE);
+        assert_eq!([creation_flags(flags, true, true), creation_flags(flags, false, true)], [without; 2]);
+        // An SR feature without it is made again for a frame that needs it; an
+        // RR feature is not, or it would be at every frame.
+        let feature = dummy_feature(TEST_ASKED.render, TEST_ASKED.output);
+        let wanted = FeatureRequest { auto_exposure: true, ..TEST_ASKED };
+        assert!(!feature_matches(&feature, TEST_ASKED.render, wanted));
+        let mut rr = dummy_feature(TEST_ASKED.render, TEST_ASKED.output);
+        rr.packed = Some(true);
+        assert!(feature_matches(&rr, TEST_ASKED.render, FeatureRequest { packed: Some(true), ..wanted }));
+        assert!(!feature_matches(&rr, TEST_ASKED.render, wanted), "not for SR");
     }
 
     #[test]
-    fn sr_on_12gb_stays_until_headroom_changes() {
-        use super::{keep_sr_room, prewarm_room};
-        let gb = 1u64 << 30;
-        let (budget, used) = (101 * gb / 10, 88 * gb / 10);
-        assert!(keep_sr_room(budget, used));
-        assert!(!prewarm_room(budget, used));
-        assert!(keep_sr_room(10 * gb, 9 * gb));
-        assert!(!keep_sr_room(10 * gb - 1, 0));
-        assert!(!keep_sr_room(budget, budget + 1));
-        let mut idle = SrIdle::default();
-        let backoff = Mutex::new(SrBackoff::Armed);
+    fn a_feature_made_ahead_is_the_one_the_dispatch_asks_for() {
+        use super::{FFX_AUTO_EXPOSURE, FeatureRequest, feature_matches, request_ahead};
+        let made = |r: FeatureRequest| {
+            let mut feature = dummy_feature(r.render, r.output);
+            (feature.quality, feature.auto_exposure, feature.packed) = (r.quality, r.auto_exposure, r.packed);
+            feature
+        };
+        let output = [3840, 2160];
+        for (console, native) in [(Console::SeriesX, None), (Console::SeriesS, None), (Console::SeriesS, Some((3840, 2160)))] {
+            for render in [[3840, 2160], [2960, 1664], [2560, 1440], [2240, 1264], [1920, 1080], [1280, 720]] {
+                for flags in [0, FFX_AUTO_EXPOSURE] {
+                    let ahead = request_ahead(console, native, flags, render, output);
+                    let asked = |auto_exposure| feature_request(console, native, render, render, output, auto_exposure);
+                    let first = asked(flags != 0);
+                    assert!(ahead == first, "{render:?}");
+                    for packed in [None, Some(false), Some(true)] {
+                        let (ahead, first) = (FeatureRequest { packed, ..ahead }, FeatureRequest { packed, ..first });
+                        assert!(feature_matches(&made(ahead), render, first));
+                    }
+                    // No flag and no exposure texture: made again at the dispatch.
+                    assert_eq!(feature_matches(&made(ahead), render, asked(true)), flags != 0);
+                }
+            }
+        }
+        // The title renders smaller than it said, of another mode.
+        let ahead = request_ahead(Console::SeriesX, None, FFX_AUTO_EXPOSURE, [2560, 1440], output);
+        let smaller = feature_request(Console::SeriesX, None, [2560, 1440], [1920, 1080], output, true);
+        assert!(!feature_matches(&made(ahead), [1920, 1080], smaller));
+    }
+
+    #[test]
+    fn a_context_that_goes_leaves_a_feature_being_made_ahead_to_its_maker() {
+        use std::sync::Arc;
+        let slot = Mutex::new(super::FeatureSlot::<u32>::default());
+        assert!(super::take_feature(&slot).is_none());
+        {
+            let mut making = slot.lock().unwrap();
+            making.feature = Some(Arc::new(7));
+            assert!(super::take_feature(&slot).is_none());
+        }
+        assert_eq!(super::take_feature(&slot).as_deref(), Some(&7));
+        assert!(slot.lock().unwrap().feature.is_none());
+    }
+
+    #[test]
+    fn a_feature_is_made_ahead_only_with_room_on_the_card() {
+        use super::{AHEAD_ROOM, room_ahead};
+        let figures = |budget, used| Some(crate::cardmem::Figures { budget, system: budget, used });
+        let budget = 14 << 30;
+        assert!(room_ahead(figures(budget, budget - AHEAD_ROOM)));
+        assert!(!room_ahead(figures(budget, budget - AHEAD_ROOM + 1)));
+        assert!(!room_ahead(figures(budget, budget + 1)));
+        assert!(!room_ahead(figures(0, 0)) && !room_ahead(None));
+    }
+
+    fn dummy_feature(render: [u32; 2], output: [u32; 2]) -> super::Feature {
+        super::Feature {
+            handle: 0,
+            params: 0,
+            render,
+            output,
+            quality: 2,
+            auto_exposure: false,
+            packed: None,
+            preset: 0,
+            last_evaluated: super::AtomicU64::new(0),
+            idle_release: super::AtomicBool::new(false),
+        }
+    }
+
+    const TEST_ASKED: super::FeatureRequest = super::FeatureRequest {
+        render: [2560, 1440],
+        output: [3840, 2160],
+        quality: 2,
+        auto_exposure: false,
+        packed: None,
+    };
+
+    const TEST_RESIZED: super::FeatureRequest = super::FeatureRequest {
+        render: [1920, 1080],
+        ..TEST_ASKED
+    };
+
+    struct TestCtx<'a> {
+        slot: Mutex<super::FeatureSlot>,
+        backoff: &'a Mutex<SrBackoff>,
+        dispatches: std::cell::Cell<u64>,
+    }
+
+    impl<'a> TestCtx<'a> {
+        fn empty(backoff: &'a Mutex<SrBackoff>) -> Self {
+            Self { slot: Mutex::new(super::FeatureSlot::default()), backoff, dispatches: std::cell::Cell::new(0) }
+        }
+
+        fn resident(backoff: &'a Mutex<SrBackoff>) -> Self {
+            Self {
+                slot: Mutex::new(super::FeatureSlot {
+                    feature: Some(std::sync::Arc::new(dummy_feature(TEST_ASKED.render, TEST_ASKED.output))),
+                    refused: None,
+                    idle: super::SrIdle::default(),
+                }),
+                backoff,
+                dispatches: std::cell::Cell::new(0),
+            }
+        }
+
+        fn next(&self) -> u64 {
+            self.dispatches.set(self.dispatches.get() + 1);
+            self.dispatches.get()
+        }
+
+        fn rr(&self, enabled: bool) -> Option<(std::sync::Arc<super::Feature>, u32)> {
+            self.rr_in(enabled, super::SrRoom::Release)
+        }
+
+        fn rr_in(&self, enabled: bool, room: super::SrRoom) -> Option<(std::sync::Arc<super::Feature>, u32)> {
+            super::detach_idle_sr(&self.slot, self.backoff, enabled, room, self.next())
+        }
+
+        fn rr_frames(&self, enabled: bool, frames: u32) -> u32 {
+            self.rr_frames_in(super::SrRoom::Release, enabled, frames)
+        }
+
+        fn rr_frames_in(&self, room: super::SrRoom, enabled: bool, frames: u32) -> u32 {
+            (0..frames).map(|_| u32::from(self.rr_in(enabled, room).is_some())).sum()
+        }
+
+        fn until_release(&self, limit: u32) -> Option<u32> {
+            (1..=limit).find(|_| self.rr(true).is_some())
+        }
+
+        fn sr_at(&self, dispatch: u64, now: Instant, asked: super::FeatureRequest, made: bool) -> Option<super::SrRecreate> {
+            let mut slot = self.slot.lock().unwrap();
+            super::sr_dispatched(&mut slot, dispatch);
+            if slot.feature.is_some() || slot.refused == Some(asked) {
+                return None;
+            }
+            let made = made.then(|| std::sync::Arc::new(dummy_feature(asked.render, asked.output)));
+            super::install(&mut slot, false, asked, made, self.backoff, || now).1
+        }
+
+        fn sr(&self, now: Instant, asked: super::FeatureRequest, made: bool) -> Option<super::SrRecreate> {
+            let dispatch = self.next();
+            self.sr_at(dispatch, now, asked, made)
+        }
+
+        fn resident_now(&self) -> bool {
+            self.slot.lock().unwrap().feature.is_some()
+        }
+    }
+
+    #[test]
+    fn an_idle_sr_is_released_before_rr_is_made_and_an_in_flight_sr_defers_rr() {
+        use std::sync::Arc;
+        use super::{SR_DRAIN_MOST_DISPATCHES, SrHandoff, hand_off_sr, sr_still_draining};
+        let mut feature = Some(Arc::new(7u32));
+        let mut draining = None;
+        let SrHandoff::Clear(Some(idle)) = hand_off_sr(&mut feature, &mut draining, 1) else {
+            panic!("an idle SR is handed back to release before RR is made");
+        };
+        assert_eq!(Arc::strong_count(&idle), 1);
+        assert!(feature.is_none() && draining.is_none());
+
+        let sr = Arc::new(8u32);
+        let held_by_submitted_list = Arc::clone(&sr);
+        let mut feature = Some(sr);
+        let SrHandoff::Draining(Some(retiring)) = hand_off_sr(&mut feature, &mut draining, 10) else {
+            panic!("an SR a submitted list holds defers RR");
+        };
+        assert!(feature.is_none());
+        drop(retiring);
+        assert!(matches!(hand_off_sr(&mut feature, &mut draining, 11), SrHandoff::Draining(None)));
+        assert!(sr_still_draining(&draining, 11), "no SR is made again while the old one drains");
+        assert_eq!(Arc::strong_count(&held_by_submitted_list), 1);
+        drop(held_by_submitted_list);
+        assert!(!sr_still_draining(&draining, 12));
+        assert!(matches!(hand_off_sr(&mut feature, &mut draining, 12), SrHandoff::Clear(None)));
+        assert!(draining.is_none());
+
+        let sr = Arc::new(9u32);
+        let _held_forever = Arc::clone(&sr);
+        let mut feature = Some(sr);
+        let mut draining = None;
+        assert!(matches!(hand_off_sr(&mut feature, &mut draining, 100), SrHandoff::Draining(Some(_))));
+        assert!(sr_still_draining(&draining, 100 + SR_DRAIN_MOST_DISPATCHES - 1));
+        assert!(!sr_still_draining(&draining, 100 + SR_DRAIN_MOST_DISPATCHES));
+        assert!(matches!(hand_off_sr(&mut feature, &mut draining, 100 + SR_DRAIN_MOST_DISPATCHES), SrHandoff::Clear(None)));
+    }
+
+    #[test]
+    fn rr_idle_grace_keeps_rr_resident_except_on_tight_vram_at_native() {
+        assert_eq!(super::rr_idle_grace(false), 300);
+        assert_eq!(super::rr_idle_grace(true), 8);
+        assert!(super::vram_tight_for([3840, 2160], [3840, 2160], 16_303));
+        assert!(super::vram_tight_for([3456, 1944], [3840, 2160], 12_282));
+        assert!(!super::vram_tight_for([3840, 2160], [3840, 2160], 32_607), "a 32 GiB card is never tight");
+        assert!(!super::vram_tight_for([2560, 1440], [3840, 2160], 16_303), "Quality mode is not near native");
+        assert!(!super::vram_tight_for([3840, 2160], [3840, 2160], 0), "unknown VRAM keeps the long grace");
+    }
+
+    #[test]
+    fn idle_rr_detaches_on_mode_switch_or_after_sr_fallback_grace() {
+        use std::sync::Arc;
+        use super::{Relaxed, detach_idle_rr, rr_idle_grace};
+        let slot = Mutex::new(super::FeatureSlot {
+            feature: Some(Arc::new(dummy_feature([2560, 1440], [3840, 2160]))),
+            refused: None,
+            idle: super::SrIdle::default(),
+        });
+        let grace = rr_idle_grace(false);
+        for _ in 1..grace {
+            assert!(detach_idle_rr(&slot, true, false, grace).is_none());
+        }
+        let detached = detach_idle_rr(&slot, true, false, grace).expect("RR detached at grace");
+        assert!(detached.idle_release.load(Relaxed));
+        assert!(slot.lock().unwrap().feature.is_none());
+
+        slot.lock().unwrap().feature = Some(detached);
+        assert!(detach_idle_rr(&slot, false, true, grace).is_some());
+        assert!(slot.lock().unwrap().feature.is_none());
+    }
+
+    #[test]
+    fn rr_creation_keeps_pinned_or_roomy_sr_resident_unless_tight_or_pressed() {
+        use super::{SrRoom, sr_hand_off_on_rr_create};
+        let backoff = Mutex::new(SrBackoff::new());
+        assert!(!sr_hand_off_on_rr_create(&backoff, false, SrRoom::Resident));
+        assert!(sr_hand_off_on_rr_create(&backoff, false, SrRoom::Release));
+        assert!(sr_hand_off_on_rr_create(&backoff, true, SrRoom::Resident));
+        backoff.lock().unwrap().pinned = true;
+        assert!(!sr_hand_off_on_rr_create(&backoff, false, SrRoom::Release));
+        assert!(sr_hand_off_on_rr_create(&backoff, true, SrRoom::Release));
+        assert!(sr_hand_off_on_rr_create(&backoff, false, SrRoom::Pressed));
+    }
+
+    #[test]
+    fn rr_frames_release_idle_sr_at_escalating_grace_and_pin_within_60s() {
+        let backoff = Mutex::new(SrBackoff::new());
+        let ctx = TestCtx::resident(&backoff);
         let start = Instant::now();
-        let mut queries = 0;
-        for dispatch in 0..=60 {
-            let now = start + Duration::from_millis(dispatch * 100);
-            assert!(!idle.after_rr(dispatch + 1, None, now, &backoff, || {
-                queries += 1;
-                sr_memory(budget, used, 0)
-            }));
-        }
-        assert_eq!(queries, 1);
-        assert!(idle.after_rr(62, None, start + Duration::from_millis(6100), &backoff, || {
-            sr_memory(budget, budget - gb + 1, 0)
-        }));
-    }
-
-    /// Four clean RR dispatches, with the release decision at `now` + 3 s.
-    fn sr_run(now: Instant, backoff: &Mutex<SrBackoff>, memory: SrMemory) -> bool {
-        let mut idle = SrIdle::default();
-        (1..=4).any(|n| idle.after_rr(n, None, now + Duration::from_secs(n - 1), backoff, || memory))
+        assert_eq!(ctx.rr_frames(true, 179), 0);
+        let (feature, grace) = ctx.rr(true).unwrap();
+        assert_eq!(grace, 180);
+        assert!(feature.idle_release.load(super::Relaxed));
+        assert!(!ctx.resident_now());
+        assert!(ctx.slot.lock().unwrap().idle.released);
+        // Failed creation keeps the released marker and does not step grace.
+        assert_eq!(ctx.sr(start, TEST_ASKED, false), None);
+        assert_eq!(backoff.lock().unwrap().grace(), 180);
+        assert_eq!(ctx.sr(start + Duration::from_secs(1), TEST_RESIZED, true), Some(super::SrRecreate::Stepped { grace: 600 }));
+        assert_eq!(ctx.until_release(10_000), Some(600));
+        assert_eq!(ctx.sr(start + Duration::from_secs(20), TEST_ASKED, true), Some(super::SrRecreate::Stepped { grace: 1800 }));
+        assert_eq!(ctx.until_release(10_000), Some(1800));
+        assert_eq!(ctx.sr(start + Duration::from_secs(40), TEST_ASKED, true), Some(super::SrRecreate::Pinned));
+        assert!(backoff.lock().unwrap().pinned);
+        assert_eq!(ctx.rr_frames(true, 100_000), 0);
+        assert!(ctx.resident_now());
+        assert!(ctx.rr_in(true, super::SrRoom::Pressed).is_some(), "pressure overrides the session pin");
+        assert!(!ctx.resident_now());
     }
 
     #[test]
-    fn quick_sr_recreation_holds_sr_for_a_while_not_the_session() {
+    fn sr_recreates_more_than_60s_apart_never_pin_and_step_stops_at_1800() {
+        let backoff = Mutex::new(SrBackoff::new());
+        let ctx = TestCtx::resident(&backoff);
         let start = Instant::now();
-        let tight = sr_memory(11 << 30, (10 << 30) + 1, 0);
-        for (delay_ms, held) in [(14_999, true), (15_000, false)] {
-            let mut backoff = Mutex::new(SrBackoff::Armed);
-            assert!(sr_run(start, &backoff, tight));
-            let made = start + Duration::from_secs(3) + Duration::from_millis(delay_ms);
-            backoff.get_mut().unwrap().created(made);
-            assert_eq!(sr_run(made + Duration::from_secs(10), &backoff, tight), !held);
+        for at in [0, 61, 122, 183, 244] {
+            assert!(ctx.until_release(10_000).is_some());
+            assert!(matches!(ctx.sr(start + Duration::from_secs(at), TEST_ASKED, true), Some(super::SrRecreate::Stepped { .. })));
         }
-        // Each quick return doubles the hold up to ten minutes, and SR is
-        // released once a hold has passed with the card short of room.
-        let mut backoff = Mutex::new(SrBackoff::Armed);
-        let mut now = start;
-        assert!(sr_run(now, &backoff, tight));
-        for hold in [60, 120, 240, 480, 600, 600] {
-            let made = now + Duration::from_secs(4);
-            backoff.get_mut().unwrap().created(made);
-            assert!(!sr_run(made + Duration::from_secs(hold - 4), &backoff, tight), "hold {hold} s ended early");
-            now = made + Duration::from_secs(hold);
-            assert!(sr_run(now, &backoff, tight), "hold {hold} s never ended");
-        }
-        // With room, a passed hold still keeps SR.
-        let made = now + Duration::from_secs(4);
-        backoff.get_mut().unwrap().created(made);
-        assert!(!sr_run(made + Duration::from_secs(700), &backoff, sr_memory(11 << 30, 9 << 30, 0)));
-        assert!(sr_run(made + Duration::from_secs(710), &backoff, tight));
+        assert!(!backoff.lock().unwrap().pinned);
+        assert_eq!(ctx.until_release(10_000), Some(1800));
+
+        let mut edge = SrBackoff::new();
+        edge.recreated(start);
+        edge.recreated(start + Duration::from_secs(30));
+        assert_eq!(edge.recreated(start + Duration::from_secs(60)), Some(super::SrRecreate::Pinned));
+        let mut past = SrBackoff::new();
+        past.recreated(start);
+        past.recreated(start + Duration::from_secs(30));
+        assert!(matches!(past.recreated(start + Duration::from_secs(61)), Some(super::SrRecreate::Stepped { .. })));
+        assert!(!past.pinned);
     }
 
     #[test]
-    fn sr_pressure_breaks_a_hold_only_after_the_recreation_window() {
-        let released = Instant::now();
-        // #4575: real fallback 10.64 s after releasing SR during RR.
-        let made = released + Duration::from_millis(10_640);
-        let budget = 15 << 30;
-        let target = sr_memory(budget, 0, 0).valid().unwrap().target();
-        for memory in [
-            sr_memory(budget, target + 1, 2),
-            sr_memory(budget, target + 1, 0),
-            sr_memory(budget, target + 1, 4),
-            sr_memory(40 << 30, 39 << 30, 4), // Over target with a full GiB free.
-            sr_memory(budget, (14 << 30) + 1, 4), // Below target, but less than 1 GiB free.
-            SrMemory { figures: None, pressure: 4 },
-            sr_memory(0, 0, 4),
+    fn sr_evaluation_and_earlier_rr_dispatch_never_advance_idle_count() {
+        let backoff = Mutex::new(SrBackoff::new());
+        let ctx = TestCtx::empty(&backoff);
+        let earlier = ctx.next();
+        let later = ctx.next();
+        assert_eq!(ctx.sr_at(later, Instant::now(), TEST_ASKED, true), None);
+        assert!(super::detach_idle_sr(&ctx.slot, &backoff, true, super::SrRoom::Release, earlier).is_none());
+        assert!(super::detach_idle_sr(&ctx.slot, &backoff, true, super::SrRoom::Release, later).is_none());
+        assert_eq!(ctx.slot.lock().unwrap().idle.frames, 0);
+        assert_eq!(ctx.rr_frames_in(super::SrRoom::Resident, true, 10_000), 0);
+        assert_eq!(ctx.rr_frames_in(super::SrRoom::Release, true, 179), 0);
+        assert_eq!(ctx.sr(Instant::now(), TEST_ASKED, true), None);
+        assert_eq!(ctx.slot.lock().unwrap().idle.frames, 0);
+        assert_eq!(ctx.until_release(10_000), Some(180));
+    }
+
+    #[test]
+    fn sr_room_requires_over_14_gib_verified_headroom_and_no_low_memory_or_tight_dlaa() {
+        use super::{Headroom, SrRoom, sr_room, vram_tight_for};
+        use crate::cardmem::Figures;
+        const GIB: u64 = 1 << 30;
+        let card = |budget: u64, used: u64| Figures { budget, system: budget, used };
+        let roomy = card(32 * GIB, 16 * GIB);
+        assert_eq!(Headroom::of(None), Headroom::Unreported);
+        assert_eq!(Headroom::of(Some(card(0, 16 * GIB))), Headroom::Unreported);
+        assert_eq!(Headroom::of(Some(card(32 * GIB, 0))), Headroom::Unreported);
+        assert_eq!(Headroom::of(Some(roomy)), Headroom::Clear);
+        assert_eq!(Headroom::of(Some(card(32 * GIB, roomy.target() - roomy.reserve() - 1))), Headroom::Clear);
+        assert_eq!(Headroom::of(Some(card(32 * GIB, roomy.target() - roomy.reserve()))), Headroom::NearTarget);
+        assert_eq!(Headroom::of(Some(card(32 * GIB, roomy.target() + 1))), Headroom::PastTarget);
+
+        for (low_memory, dedicated_mib, headroom, tight, room) in [
+            (false, 32_187, Headroom::Clear, false, SrRoom::Resident),
+            (false, 16_303, Headroom::Clear, false, SrRoom::Resident),
+            (false, 14_337, Headroom::Clear, false, SrRoom::Resident),
+            (false, 14_336, Headroom::Clear, false, SrRoom::Release),
+            (false, 12_282, Headroom::Clear, false, SrRoom::Release),
+            (false, 8_188, Headroom::Clear, false, SrRoom::Release),
+            (false, 0, Headroom::Clear, false, SrRoom::Release),
+            (true, 32_187, Headroom::Clear, false, SrRoom::Release),
+            (false, 32_187, Headroom::NearTarget, false, SrRoom::Release),
+            (false, 32_187, Headroom::Unreported, false, SrRoom::Release),
+            (false, 16_303, Headroom::Clear, true, SrRoom::Release),
+            (false, 32_187, Headroom::PastTarget, false, SrRoom::Pressed),
+            (true, 32_187, Headroom::PastTarget, false, SrRoom::Pressed),
+            (false, 12_282, Headroom::PastTarget, false, SrRoom::Pressed),
+            (false, 16_303, Headroom::PastTarget, true, SrRoom::Pressed),
         ] {
-            let mut backoff = Mutex::new(SrBackoff::Released { at: released, hold: SR_HOLD_MOST });
-            backoff.get_mut().unwrap().created(made);
-            let earliest = made + SrBackoff::RECREATE_WINDOW;
-            let held = backoff.get_mut().unwrap();
-            assert!(matches!(held, SrBackoff::Held { hold: SR_HOLD_MOST, .. }));
-            assert_eq!(held.next_hold(earliest - Duration::from_millis(1), memory), None);
-            assert_eq!(held.next_hold(earliest, sr_memory(budget, target, 2)), None);
-            assert!(sr_run(made + Duration::from_secs(12), &backoff, memory));
-            let state = backoff.get_mut().unwrap();
-            assert!(matches!(state, SrBackoff::Released { hold: super::SR_HOLD_LEAST, .. }));
-            state.created(earliest + Duration::from_secs(1));
-            assert!(matches!(state, SrBackoff::Held { hold: super::SR_HOLD_LEAST, .. }));
+            assert_eq!(sr_room(low_memory, dedicated_mib, headroom, tight), room);
+        }
+        assert_eq!(sr_room(false, 16_303, Headroom::Clear, vram_tight_for([3840, 2160], [3840, 2160], 16_303)), SrRoom::Release);
+        assert_eq!(sr_room(false, 16_303, Headroom::Clear, vram_tight_for([2560, 1440], [3840, 2160], 16_303)), SrRoom::Resident);
+    }
+
+    #[test]
+    fn idle_release_and_low_memory_flags_match_lmb_defaults() {
+        use std::ffi::OsStr;
+        for value in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes"), Some("maybe")] {
+            assert!(super::sr_idle_release_flag(value.map(OsStr::new)), "{value:?}");
+        }
+        for value in ["0", "off", "false", "no", " OFF ", "No"] {
+            assert!(!super::sr_idle_release_flag(Some(OsStr::new(value))), "{value:?}");
+        }
+        for value in ["1", "on", "true", "yes", " ON ", "Yes"] {
+            assert!(super::low_memory_flag(Some(OsStr::new(value))), "{value:?}");
+        }
+        for value in [None, Some(""), Some("0"), Some("off"), Some("auto"), Some("maybe")] {
+            assert!(!super::low_memory_flag(value.map(OsStr::new)), "{value:?}");
         }
     }
 
     #[test]
-    fn sr_pool_pressure_respects_card_headroom_and_the_normal_hold() {
-        let since = Instant::now();
-        let held = SrBackoff::Held { since, hold: SR_HOLD_MOST };
-        let roomy = sr_memory(15 << 30, 10 << 30, 4);
-        assert_eq!(SrBackoff::Armed.next_hold(since, roomy), None);
-        assert_eq!(held.next_hold(since + SR_HOLD_MOST, roomy), None);
+    fn reap_completed_leases_releases_only_after_two_frames_and_submission_completion() {
+        use std::sync::Arc;
+        use super::{FeatureLeaseEntry, reap_completed_leases_in};
+        let feature = Arc::new(42u32);
+        let weak = Arc::downgrade(&feature);
+        let lease = Arc::new(Mutex::new(Some(feature)));
+        let list_holder = Arc::clone(&lease);
+        let mut leases = vec![FeatureLeaseEntry { frame: 10, started_after: u64::MAX, lease }];
 
-        // Level 3 below target cannot shorten a hold even with little room.
-        let tight = sr_memory(15 << 30, (14 << 30) + 1, 3);
-        assert_eq!(held.next_hold(since + SrBackoff::RECREATE_WINDOW, tight), None);
-        assert_eq!(held.next_hold(since + SR_HOLD_MOST, tight), Some(SR_HOLD_MOST));
+        // Before frame 12, started_after stays unstamped and lease stays alive.
+        assert!(reap_completed_leases_in(&mut leases, 11, (5, 5)).is_empty());
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].started_after, u64::MAX);
+
+        // At frame 12, started_after is stamped to 7; not yet finished at 6.
+        assert!(reap_completed_leases_in(&mut leases, 12, (7, 6)).is_empty());
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].started_after, 7);
+
+        // At finished == 7, the lease is reaped and the feature handed back to retire.
+        let released = reap_completed_leases_in(&mut leases, 12, (8, 7));
+        assert!(leases.is_empty());
+        assert_eq!(released.len(), 1);
+        assert!(list_holder.lock().unwrap().is_none());
+        drop(released);
+        assert!(weak.upgrade().is_none());
+
+        // Dropped list holders are pruned cleanly even before completion.
+        let dropped_lease = Arc::new(Mutex::new(Some(Arc::new(99u32))));
+        let mut leases = vec![FeatureLeaseEntry { frame: 20, started_after: 50, lease: dropped_lease }];
+        assert!(reap_completed_leases_in(&mut leases, 20, (50, 49)).is_empty());
+        assert!(leases.is_empty());
     }
 
     #[test]
-    fn sr_pressure_resets_the_next_hold_outside_a_quick_recreation() {
-        let now = Instant::now();
-        let tight = sr_memory(15 << 30, (14 << 30) + 1, 4);
-        let released = SrBackoff::Released { at: now, hold: SR_HOLD_MOST };
-        for state in [SrBackoff::Armed, released] {
-            assert_eq!(state.next_hold(now, tight), Some(super::SR_HOLD_LEAST));
-        }
-    }
-
-    #[test]
-    fn sr_samples_during_a_hold_and_defers_eviction_without_a_budget() {
-        let start = Instant::now();
-        let backoff = Mutex::new(SrBackoff::Held { since: start, hold: SR_HOLD_MOST });
-        let mut idle = SrIdle::default();
-        let mut queries = 0;
-        for n in 0..=7 {
-            assert!(!idle.after_rr(n + 1, None, start + Duration::from_secs(n), &backoff, || {
-                queries += 1;
-                sr_memory(15 << 30, 10 << 30, 0)
-            }));
-        }
-        assert_eq!(queries, 2);
-        let expired = start + SR_HOLD_MOST;
-        assert!(!sr_run(expired, &backoff, SrMemory { figures: None, pressure: 0 }));
-        assert!(!sr_run(expired + Duration::from_secs(4), &backoff, sr_memory(0, 1, 2)));
-        assert!(sr_run(expired + Duration::from_secs(8), &backoff, sr_memory(11 << 30, (10 << 30) + 1, 0)));
-    }
-
-    #[test]
-    fn sr_prewarm_requires_calm_streaming_and_usage_within_target() {
-        let now = Instant::now();
-        let backoff = Mutex::new(SrBackoff::Armed);
-        assert!(!super::should_prewarm_sr(SrMemory { figures: None, pressure: 0 }, now, &backoff));
-        assert!(!super::should_prewarm_sr(sr_memory(0, 0, 0), now, &backoff));
-        for level in 1..=4 {
-            assert!(!super::should_prewarm_sr(sr_memory(15 << 30, 10 << 30, level), now, &backoff));
-        }
-        // On a large budget the target margin can exceed the 2 GiB prewarm threshold.
-        let budget = 96 << 30;
-        assert!(super::should_prewarm_sr(sr_memory(budget, 93 << 30, 0), now, &backoff));
-        assert!(!super::should_prewarm_sr(sr_memory(budget, 94 << 30, 0), now, &backoff));
-    }
-
-    #[test]
-    fn sr_standby_after_rr_reset_does_not_disarm_idle_release() {
+    fn sr_standby_resumes_after_flip_window_and_keeps_budget_checks() {
         let start = Instant::now();
         let gb = 1u64 << 30;
-        let mut backoff = Mutex::new(SrBackoff::Armed);
-        let mut idle = SrIdle::default();
-        // 12 GiB card, 11 GiB budget. RR stays active and room runs low.
-        for n in 1..=4 {
-            let now = start + Duration::from_secs(n - 1);
-            let released = idle.after_rr(n, None, now, &backoff, || {
-                sr_memory(11 * gb, 10 * gb + 1, 0)
-            });
-            assert_eq!(released, n == 4);
-        }
-        let released = start + Duration::from_secs(3);
-        // Replacing the RR context briefly restores 2 GiB of headroom.
-        // No frame has actually needed SR since the release.
-        let reset = released + Duration::from_secs(1);
-        if super::should_prewarm_sr(sr_memory(11 * gb, 9 * gb, 0), reset, &backoff) {
-            backoff.get_mut().unwrap().created(reset);
-        }
-        assert!(matches!(backoff.get_mut().unwrap(), SrBackoff::Released { .. }));
-    }
-
-    #[test]
-    fn sr_standby_resumes_at_the_recreation_boundary_and_keeps_budget_checks() {
-        let start = Instant::now();
-        let gb = 1u64 << 30;
-        let allowed = |state, ms, used| {
-            super::should_prewarm_sr(sr_memory(11 * gb, used, 0), start + Duration::from_millis(ms), &Mutex::new(state))
+        let allowed = |released_at, ms, used| {
+            let mut backoff = SrBackoff::new();
+            backoff.released_at = released_at;
+            super::should_prewarm_sr(11 * gb, used, false, start + Duration::from_millis(ms), &Mutex::new(backoff))
         };
-        assert!(allowed(SrBackoff::Armed, 0, 9 * gb));
-        assert!(allowed(SrBackoff::Held { since: start, hold: super::SR_HOLD_LEAST }, 0, 9 * gb));
-        assert!(!allowed(SrBackoff::Released { at: start, hold: super::SR_HOLD_LEAST }, 14_999, 9 * gb));
-        assert!(allowed(SrBackoff::Released { at: start, hold: super::SR_HOLD_LEAST }, 15_000, 9 * gb));
-        assert!(!allowed(SrBackoff::Released { at: start, hold: super::SR_HOLD_LEAST }, 15_000, 9 * gb + 1));
+        assert!(allowed(None, 0, 9 * gb));
+        assert!(!allowed(Some(start), 59_999, 9 * gb));
+        assert!(allowed(Some(start), 60_000, 9 * gb));
+        assert!(!allowed(Some(start), 60_000, 9 * gb + 1));
     }
 
     #[test]
-    fn real_sr_fallback_still_holds_sr_and_respects_explicit_keep() {
-        let released = Instant::now();
-        let mut backoff = Mutex::new(SrBackoff::Released { at: released, hold: super::SR_HOLD_LEAST });
-        let now = released + Duration::from_millis(14_999);
-        assert!(!super::should_prewarm_sr(sr_memory(11 << 30, 9 << 30, 0), now, &backoff));
-        // A successful real SR request still reports creation directly: a
-        // quick return holds SR (for a while, not the session).
-        backoff.get_mut().unwrap().created(now);
-        assert!(matches!(backoff.get_mut().unwrap(), SrBackoff::Held { hold: super::SR_HOLD_LEAST, .. }));
-        for keep in [true, false] {
-            assert_eq!(SrIdle::default().after_rr(1, Some(keep), now, &backoff, || unreachable!()), !keep);
-        }
-    }
-
-    #[test]
-    fn sr_explicit_overrides_bypass_the_budget_and_grace_period() {
-        let backoff = Mutex::new(SrBackoff::Held { since: Instant::now(), hold: SR_HOLD_MOST });
+    fn sr_explicit_overrides_parse_and_standby_room_holds() {
         for (value, keep) in [
             ("1", true), (" true ", true), ("ON", true), ("Yes", true),
             ("0", false), ("False", false), ("off", false), (" no ", false),
         ] {
-            let mut idle = SrIdle::default();
-            let setting = super::sr_override(value);
-            assert_eq!(setting, Some(keep));
-            for dispatch in 1..=5 {
-                assert_eq!(idle.after_rr(dispatch, setting, Instant::now(), &backoff, || panic!("unexpected query")), !keep);
-            }
+            assert_eq!(super::sr_override(value), Some(keep));
         }
         assert_eq!(super::sr_override(""), None);
         assert_eq!(super::sr_override("auto"), None);
-    }
-
-    #[test]
-    fn sr_prewarm_respects_budget_and_available_room() {
-        assert!(!super::prewarm_room(8 << 30, 1 << 30));
-        assert!(!super::prewarm_room(11 << 30, 10 << 30));
-        assert!(!super::prewarm_room(11 << 30, 12 << 30));
-        assert!(super::prewarm_room(11 << 30, 9 << 30));
+        assert!(!super::prewarm_room(8 << 30, 1 << 30, false));
+        assert!(!super::prewarm_room(11 << 30, 10 << 30, false));
+        assert!(!super::prewarm_room(11 << 30, 12 << 30, false));
+        assert!(super::prewarm_room(11 << 30, 9 << 30, false));
+        // A 16 GB card at the world's first frame: 4 GB free, and spoken for.
+        assert!(!super::prewarm_room(14 << 30, 10 << 30, true));
+        assert!(super::prewarm_room(22 << 30, 10 << 30, true));
     }
 
     #[test]
@@ -3803,235 +4660,169 @@ mod tests {
     }
 
     #[test]
-    fn the_default_preset_follows_the_mode_and_the_card() {
-        let name = |asked: Option<&str>, without_fp8, scale| {
-            super::preset_name(super::sr_preset(super::asked_preset(asked), without_fp8, perf_quality(scale)))
-        };
-        for (scale, newer) in [(1.0, "K"), (2.0 / 3.0, "K"), (0.58, "K"), (0.5, "M"), (1.0 / 3.0, "L")] {
-            assert_eq!(name(None, false, scale), newer, "{scale}");
-            assert_eq!(name(None, true, scale), "K", "{scale} without FP8");
-            // One asked for holds in every mode and on every card.
-            for (asked, preset) in [("M", "M"), (" l ", "L"), ("5", "E")] {
-                assert_eq!((name(Some(asked), false, scale), name(Some(asked), true, scale)), (preset.into(), preset.into()));
-            }
-            assert_eq!(name(Some("default"), false, scale), newer, "not a preset: as if unset");
+    fn default_sr_preset_is_m_with_k_fallback_and_explicit_choices_stand() {
+        use super::{PRESET_K, PRESET_M, parse_preset, preset_name, sr_presets};
+        assert_eq!(PRESET_M, 13);
+        assert_eq!(preset_name(PRESET_M), "M");
+        assert_eq!(parse_preset(None), None);
+        assert_eq!(parse_preset(Some(" m ")), Some(13));
+        assert_eq!(parse_preset(Some("k")), Some(11));
+        assert_eq!(parse_preset(Some("11")), Some(11));
+        assert_eq!(parse_preset(Some("??")), None);
+        // Unset: M, then K for a runtime without M. Explicit: only what was asked.
+        assert_eq!(sr_presets(PRESET_M, false), vec![PRESET_M, PRESET_K]);
+        assert_eq!(sr_presets(PRESET_M, true), vec![PRESET_M]);
+        assert_eq!(sr_presets(PRESET_K, true), vec![PRESET_K]);
+        assert_eq!(sr_presets(6, false), vec![6]);
+    }
+
+    #[test]
+    fn active_preset_prefers_last_evaluated_over_sr_preset() {
+        use super::{ACTIVE_RR, ACTIVE_SR, PRESET_K, PRESET_M, RR_PRESET_E, RR_PRESET_F, preset_name, resolve_active_preset};
+        let last = |kind, preset| preset_name(resolve_active_preset(kind | u64::from(preset), PRESET_M, PRESET_K));
+        assert_eq!(last(ACTIVE_RR, RR_PRESET_E), "E");
+        assert_eq!(last(ACTIVE_RR, RR_PRESET_F), "F");
+        assert_eq!(last(ACTIVE_SR, PRESET_K), "K");
+        assert_eq!(last(ACTIVE_SR, 0), "default");
+        assert_eq!(preset_name(resolve_active_preset(0, PRESET_M, PRESET_K)), "M");
+        assert_eq!(preset_name(resolve_active_preset(0, 0, PRESET_K)), "K");
+    }
+
+    #[test]
+    fn an_rtx_20_or_30_gets_k_unless_the_int8_kernels_are_there() {
+        use super::{PRESET_K, PRESET_M, preset_by_card};
+        assert_eq!(preset_by_card(false, false), PRESET_M);
+        assert_eq!(preset_by_card(false, true), PRESET_M);
+        assert_eq!(preset_by_card(true, false), PRESET_K);
+        assert_eq!(preset_by_card(true, true), PRESET_M);
+    }
+
+    #[test]
+    fn ray_reconstruction_runs_e_from_balanced_up_and_f_below_unless_asked_otherwise() {
+        use super::{RR_PRESET_E, RR_PRESET_F, performance_mode, perf_quality, rr_preset_hints, rr_render_preset};
+        for (ratio, expected) in [(1.0, RR_PRESET_E), (0.667, RR_PRESET_E), (0.58, RR_PRESET_E), (0.5, RR_PRESET_F), (0.333, RR_PRESET_F)] {
+            assert_eq!(rr_render_preset(0, performance_mode(perf_quality(ratio)), false), expected, "{ratio}");
+            assert_eq!(rr_render_preset(0, performance_mode(perf_quality(ratio)), true), RR_PRESET_E, "{ratio}");
         }
+        for asked in [4u32, 5, 6] {
+            for performance in [false, true] {
+                assert_eq!(rr_render_preset(asked, performance, false), asked);
+                assert_eq!(rr_render_preset(asked, performance, true), asked.min(RR_PRESET_E));
+            }
+        }
+        let hints = rr_preset_hints(0, false);
+        assert_eq!(hints.iter().filter(|&&(_, v)| v == RR_PRESET_E).count(), 4);
+        assert_eq!(hints.iter().filter(|&&(_, v)| v == RR_PRESET_F).count(), 2);
+        assert!(rr_preset_hints(RR_PRESET_F, false).iter().all(|&(_, v)| v == RR_PRESET_F));
+        assert_eq!(hints.iter().map(|&(mode, _)| mode).collect::<std::collections::HashSet<_>>().len(), 6);
+    }
+
+    #[test]
+    fn non_finite_dispatch_inputs_are_sanitized_before_evaluation() {
+        use super::{Sanitized, sanitize_inputs};
+        let sound = sanitize_inputs([0.25, -0.5], [2.0, -3.0], 8.3, 0.7);
+        assert_eq!(sound, Sanitized { jitter: [0.25, -0.5], scale: [2.0, -3.0], frame_ms: 8.3, pre_exposure: 0.7 });
+        let bad = sanitize_inputs([f32::NAN, f32::INFINITY], [f32::NAN, 0.0], f32::NAN, f32::NAN);
+        assert_eq!(bad, Sanitized { jitter: [0.0, 0.0], scale: [1.0, 1.0], frame_ms: 16.667, pre_exposure: 1.0 });
+        let worse = sanitize_inputs([f32::NEG_INFINITY, 0.0], [f32::INFINITY, f32::NEG_INFINITY], -1.0, 0.0);
+        assert_eq!(worse, Sanitized { jitter: [0.0, 0.0], scale: [1.0, 1.0], frame_ms: 16.667, pre_exposure: 1.0 });
+        assert_eq!(sanitize_inputs([0.0; 2], [1.0; 2], 0.0, -2.0).frame_ms, 0.0, "a 0 ms step is sound");
+        assert_eq!(sanitize_inputs([0.0; 2], [1.0; 2], 0.0, f32::INFINITY).pre_exposure, 1.0);
+    }
+
+    #[test]
+    fn native_render_sizes_cap_the_long_side_at_4096() {
+        use super::{DLSS, FSR, lit_scale, scaled_size};
+        let rendered = |w: i32, h: i32, scale: f32, backend: u32| scaled_size(w, h, lit_scale(w, h, scale), backend);
+        for (width, height, expected) in [
+            (5120, 1440, (4096, 1152)),
+            (5120, 2160, (4096, 1728)),
+            (1440, 5120, (1152, 4096)),
+            (5120, 5120, (4096, 4096)),
+            (4096, 1440, (4096, 1440)),
+        ] {
+            let got = rendered(width, height, 1.0, FSR);
+            assert_eq!(got, expected, "{width}x{height}");
+            assert!(rendered(width, height, 1.0, DLSS).0 <= 4096 && rendered(width, height, 1.0, DLSS).1 <= 4096);
+        }
+        assert_eq!(rendered(7680, 2160, 2.0 / 3.0, FSR), (4096, 1152));
+        // Below the cap nothing changes.
+        assert_eq!(lit_scale(3840, 2160, 1.0), 1.0);
+        assert_eq!(lit_scale(3840, 2160, 0.667), 0.667);
+    }
+
+    #[test]
+    fn jitter_guard_only_yields_to_explicit_taa_off_for_external_backends() {
+        assert!(!super::jitter_required(false, None));
+        assert!(super::jitter_required(true, None));
+        assert!(super::jitter_required(true, Some("0")));
+        assert!(!super::jitter_required(true, Some(" 1 ")));
+    }
+
+    #[test]
+    fn rr_mask_views_require_readable_single_sample_textures_covering_render() {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1920, Height: 1080, DepthOrArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Format: DXGI_FORMAT_R8_TYPELESS,
+            ..Default::default()
+        };
+        let view = |d| super::rr_mask_format(&d, [1920, 1080]);
+        assert_eq!(view(desc), Some(DXGI_FORMAT_R8_UNORM));
+        for d in [
+            D3D12_RESOURCE_DESC { Width: 1919, ..desc },
+            D3D12_RESOURCE_DESC { Height: 720, ..desc },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..desc },
+            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..desc },
+            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, ..desc },
+            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UINT, ..desc },
+        ] {
+            assert_eq!(view(d), None);
+        }
+    }
+
+    #[test]
+    fn rr_mask_pair_never_replaces_an_unreadable_title_mask_with_glass() {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+        let view = |format| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 1280, Height: 720, DepthOrArraySize: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Format: format,
+                ..Default::default()
+            };
+            super::rr_mask_format(&desc, [1280, 720])
+        };
+        let title = Some(DXGI_FORMAT_R16_FLOAT);
+        let glass = Some(DXGI_FORMAT_R8_UNORM);
+        let invalid = Some(DXGI_FORMAT_R8_UINT);
+        assert_eq!(super::rr_mask_pair(invalid, glass, view), None);
+        assert_eq!(super::rr_mask_pair(title, invalid, view), None);
+        assert_eq!(super::rr_mask_pair(title, None, view), None);
+        assert_eq!(super::rr_mask_pair(title, glass, view), Some([title, glass]));
+        assert_eq!(super::rr_mask_pair(None, glass, view), Some([None, glass]));
     }
 
     #[test]
     fn rr_miss_hold_only_takes_short_misses_while_sr_is_released() {
-        let last = super::RrPicture { dispatch: 100, last_rr_present: 200, output: 1, epoch: 3, whole: true };
-        assert!(last.can_hold(8, 101, 201, 1, 3, true, false));
-        assert!(last.can_hold(8, 102, 202, 1, 3, true, false));
-        assert!(!last.can_hold(8, 103, 203, 1, 3, true, false));
+        let last = super::RrPicture { dispatch: 100, last_rr_present: 200, output: 1 };
+        assert!(last.can_hold(8, 101, 201, 1, true, false));
+        assert!(last.can_hold(8, 102, 202, 1, true, false));
+        assert!(!last.can_hold(8, 103, 203, 1, true, false));
         // The next dispatch after 210 black/2D presents is still only one dispatch later.
-        assert!(!last.can_hold(60, 101, 410, 1, 3, true, false));
-        assert!(!last.can_hold(8, 109, 201, 1, 3, true, false));
-        assert!(!last.can_hold(8, 101, 201, 2, 3, true, false));
-        assert!(!last.can_hold(8, 101, 201, 1, 3, true, true));
-        assert!(!last.can_hold(0, 101, 201, 1, 3, true, false));
-        assert!(!last.can_hold(8, 101, 201, 1, 3, false, false));
-        assert!(!last.can_hold(8, 101, 199, 1, 3, true, false));
-        assert!(!last.can_hold(8, 101, 201, 1, 4, true, false), "made before raw reflections started over or ended");
-        assert!(!super::RrPicture { whole: false, ..last }.can_hold(8, 101, 201, 1, 3, true, false));
-    }
-
-    #[test]
-    fn rr_history_is_dropped_until_the_card_was_sent_a_picture_of_its_kind() {
-        use super::{history_reset, history_sent};
-        use std::sync::atomic::AtomicU64;
-        let history = AtomicU64::default();
-        assert!(!history_reset(&history, 0), "a run without raw reflections never does");
-        // Raw reflections start: the first evaluates are recorded before one is sent.
-        assert!(history_reset(&history, 1) && history_reset(&history, 1));
-        history_sent(&history, 1, true, true);
-        assert!(!history_reset(&history, 1));
-        // A frame without its distances, sent after the next one was recorded without a reset.
-        history_sent(&history, 1, false, false);
-        history_sent(&history, 1, true, false);
-        assert!(history_reset(&history, 1));
-        history_sent(&history, 1, true, true);
-        assert!(!history_reset(&history, 1));
-        // They end while a worker still holds a raw evaluate back: it is sent last.
-        assert!(history_reset(&history, 2));
-        history_sent(&history, 1, true, false);
-        assert!(history_reset(&history, 2), "the raw one does not count");
-        // The first of the title's own is recorded, but its list is never sent.
-        assert!(history_reset(&history, 2));
-        history_sent(&history, 2, true, true);
-        assert!(!history_reset(&history, 2));
-        history_sent(&history, 1, true, false);
-        assert!(history_reset(&history, 2), "a raw one behind it gets into its history");
-        // A resize with an evaluate of the size before it under way.
-        history_sent(&history, 2, true, true);
-        assert!(history_reset(&history, 3));
-    }
-
-    /// An evaluate of `dispatch` in `epoch`, into output 1.
-    fn sent(history: &Arc<AtomicU64>, output: &Arc<super::Output>, dispatch: u64, epoch: u64, reset: bool) -> super::RrSent {
-        super::RrSent {
-            history: history.clone(),
-            picture: Some(super::RrPicture { dispatch, last_rr_present: dispatch, output: 1, epoch, whole: true }),
-            epoch,
-            clean: true,
-            reset,
-            write: output.enter(super::Writer::Rr { epoch, clean: true }),
-        }
-    }
-
-    /// Whether a list of `epoch` that is recorded now may show the last picture again.
-    fn holds(output: &super::Output, dispatch: u64, epoch: u64) -> bool {
-        output.last(epoch).is_some_and(|last| last.can_hold(8, dispatch, dispatch, 1, epoch, true, false))
-    }
-
-    #[test]
-    fn a_picture_may_be_held_only_once_its_list_was_sent_and_nothing_older_lies_over_it() {
-        let (history, last) = (Arc::new(AtomicU64::new(1)), Arc::<super::Output>::default());
-        let held = |dispatch, epoch| holds(&last, dispatch, epoch);
-        sent(&history, &last, 10, 1, false).note(1);
-        assert!(held(11, 1));
-        // The run ends (epoch 2). The first evaluate of the title's own frames is recorded, and its
-        // list is thrown away.
-        assert!(!held(12, 2));
-        drop(sent(&history, &last, 12, 2, true));
-        assert!(!held(13, 2) && super::history_reset(&history, 2), "nothing was made: the next one resets too");
-        sent(&history, &last, 13, 2, true).note(2);
-        assert!(held(14, 2) && !super::history_reset(&history, 2));
-        // A raw one that was held back goes to the card between two of the title's own.
-        sent(&history, &last, 11, 1, false).note(2);
-        assert!(!held(14, 2), "its picture lies over the one of 13 in the same output");
-        assert!(super::history_reset(&history, 2), "and is in the history");
-        sent(&history, &last, 15, 2, true).note(2);
-        assert!(held(16, 2) && !super::history_reset(&history, 2));
-        // Lists sent out of their order: an older picture lies in the output, over what followed it.
-        sent(&history, &last, 14, 2, false).note(2);
-        assert!(!held(15, 2) && !held(16, 2));
-        sent(&history, &last, 16, 2, false).note(2);
-        assert!(held(17, 2));
-        // One that failed makes none, and leaves the one before it where it is.
-        super::RrSent { picture: None, clean: false, ..sent(&history, &last, 17, 2, false) }.note(2);
-        assert!(held(18, 2) && super::history_reset(&history, 2));
-        // One recorded before that, without a reset: its history is not whole, nor is its picture.
-        sent(&history, &last, 18, 2, false).note(2);
-        assert!(!held(19, 2) && super::history_reset(&history, 2));
-        sent(&history, &last, 19, 2, true).note(2);
-        assert!(held(20, 2));
-        let menu = last.enter(super::Writer::Other);
-        assert!(!held(20, 2), "a menu's picture may come to lie over it");
-        menu.cover();
-        drop(menu);
-        assert!(!held(20, 2), "and does");
-    }
-
-    /// The title's own frames begin (epoch 2) with a raw list of before still unsent. A drops the
-    /// history and is sent; B is recorded next, and the raw list reaches the card ahead of it.
-    #[test]
-    fn a_late_raw_evaluate_between_two_of_the_titles_own_leaves_nothing_to_hold() {
-        let (history, last) = (Arc::new(AtomicU64::new(1)), Arc::<super::Output>::default());
-        let held = |dispatch| holds(&last, dispatch, 2);
-        let raw = sent(&history, &last, 10, 1, false);
-        sent(&history, &last, 11, 2, true).note(2);
-        assert!(last.shown().last.unwrap().whole && !super::history_reset(&history, 2));
-        assert!(!held(12), "the raw one may still come to lie over it");
-        let b = sent(&history, &last, 12, 2, false);
-        raw.note(2);
-        assert!(!held(12) && super::history_reset(&history, 2));
-        b.note(2);
-        assert!(super::history_reset(&history, 2), "it built on the raw one's history");
-        assert!(!held(13), "and is nothing to show again");
-        sent(&history, &last, 13, 2, true).note(2);
-        assert!(held(14) && !super::history_reset(&history, 2));
-    }
-
-    #[test]
-    fn an_evaluate_starts_over_while_one_of_another_kind_may_still_go_ahead_of_it() {
-        use super::Writer::{Other, Rr};
-        let unsent = Arc::<super::Output>::default();
-        let picture = super::RrPicture { dispatch: 1, last_rr_present: 1, output: 1, epoch: 2, whole: true };
-        unsent.shown().last = Some(picture);
-        let covers = || !unsent.last(2).unwrap().whole;
-        assert!(!covers());
-        let raw = unsent.enter(Rr { epoch: 1, clean: true });
-        let own = |clean| unsent.enter(Rr { epoch: 2, clean });
-        let (a, b) = (own(true), own(false));
-        assert!(a.mixed(2) && b.mixed(2) && covers(), "so B drops the history the raw list leaves");
-        // The raw list is sent, or thrown away.
-        drop(raw);
-        assert!(!b.mixed(2), "itself is not in its way");
-        assert!(a.mixed(2) && covers(), "what B leaves is not known");
-        b.becomes(Rr { epoch: 2, clean: true });
-        assert!(!a.mixed(2) && !covers());
-        // What a menu writes lies over the picture, and leaves the history alone.
-        let menu = unsent.enter(Other);
-        assert!(!a.mixed(2) && covers());
-        drop((menu, a, b));
-        assert!(!covers() && unsent.shown().unsent.is_empty());
-    }
-
-    /// A lies in the output, and what covers it is recorded. It is sent while a hold of A is looked
-    /// into: whichever of the two comes first, A is not to be shown.
-    #[test]
-    fn a_picture_that_is_being_covered_is_never_found_whole() {
-        let (history, output) = (Arc::new(AtomicU64::new(2)), Arc::<super::Output>::default());
-        for round in 0..4000u64 {
-            let dispatch = 2 * round + 1;
-            sent(&history, &output, dispatch, 2, true).note(2);
-            assert!(holds(&output, dispatch + 1, 2));
-            // By turns a menu's picture and a late one of raw reflections.
-            let (menu, raw) = if round % 2 == 0 {
-                (Some(output.enter(super::Writer::Other)), None)
-            } else {
-                (None, Some(sent(&history, &output, dispatch, 1, false)))
-            };
-            let start = std::sync::Barrier::new(2);
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    start.wait();
-                    if let Some(menu) = menu {
-                        menu.cover();
-                    }
-                    if let Some(raw) = raw {
-                        raw.note(2);
-                    }
-                });
-                start.wait();
-                while !output.shown().unsent.is_empty() {
-                    assert!(!holds(&output, dispatch + 1, 2), "{round}");
-                }
-            });
-            assert!(!holds(&output, dispatch + 1, 2), "{round}");
-        }
-    }
-
-    #[test]
-    fn a_deferred_upscale_of_before_a_resize_is_left_out_and_changes_nothing() {
-        use super::{SIZES, note_call, of_now, raw_render};
-        use crate::rrraw::state;
-        if !state::tests::alone("LARP_TEST_RR_RAW_DEFERRED", &[]) {
-            return;
-        }
-        state::tests::arm_beer();
-        let call = |render: [u32; 2]| {
-            let mut desc = [0u32; 0x68];
-            desc[0x178 / 4..0x188 / 4].copy_from_slice(&[render[0], render[1], 2560, 1440]);
-            note_call(desc.as_ptr().cast())
-        };
-        let quality = call([1706, 960]);
-        assert_eq!(call([1706, 960]), quality);
-        assert!(of_now(quality));
-        // Its list is written down later. Meanwhile the title goes to another size.
-        let performance = call([1280, 720]);
-        let sizes = SIZES.load(std::sync::atomic::Ordering::Relaxed);
-        assert_ne!(performance, quality);
-        let history = AtomicU64::new(quality);
-        assert!(super::history_reset(&history, performance));
-        assert!(!of_now(quality) && of_now(performance));
-        assert_eq!((raw_render(), SIZES.load(std::sync::atomic::Ordering::Relaxed)), (Some([1280, 720]), sizes), "the size of now stays");
-        assert_eq!(state::history_epoch(), performance);
-        assert!(super::history_reset(&history, performance), "and the reset waits for a picture of now");
-        // The end of raw reflections is such a change too.
-        state::stand_down("a pass");
-        assert!(of_now(performance) && state::frame_begins(true) && state::frame_reset());
-        assert!(!of_now(performance));
+        assert!(!last.can_hold(60, 101, 410, 1, true, false));
+        assert!(!last.can_hold(8, 109, 201, 1, true, false));
+        assert!(!last.can_hold(8, 101, 201, 2, true, false));
+        assert!(!last.can_hold(8, 101, 201, 1, true, true));
+        assert!(!last.can_hold(0, 101, 201, 1, true, false));
+        assert!(!last.can_hold(8, 101, 201, 1, false, false));
+        assert!(!last.can_hold(8, 101, 199, 1, true, false));
+        // The first frames of a miss, whatever was presented meanwhile.
+        assert!(last.missed_briefly(3, 101) && last.missed_briefly(3, 103));
+        assert!(!last.missed_briefly(3, 104) && !last.missed_briefly(3, 100) && !last.missed_briefly(3, 99));
+        assert!(!last.missed_briefly(0, 101));
     }
 }

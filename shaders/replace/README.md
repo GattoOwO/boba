@@ -64,7 +64,7 @@ the program reads, the title's root parameter, its type and the dword within it:
 | `Other(256)` | the view-heap slot of the copies of title memory (`t254`) |
 | `Other(257)`, `Other(258)` | low and high 32 bits of the title address of the buffer view at that dword of that table |
 | `Other(259)` | the bytes (0 to 15) the raw view bound for that root view begins before the title's address: add it to every byte offset through that view |
-| `Other(260)` | the first thread group in x of this part of a dispatch: a 1-D dispatch of more than 65,535 groups runs in parts; add it to `SV_GroupID.x` |
+| `Other(260)` | the first thread group in x of this part of a dispatch: a 1-D dispatch of more than 65,535 groups runs in parts; add it to `SV_GroupID.x`. A program in `PAIRED` (`crates/larp-gpu/src/shader_replace.rs`) finds its top bit set when each of its groups, counted with this base, does the console's groups 2g and 2g + 1 |
 | `Other(261)` + k | not read: names the structure view whose host top level is bound at `t<248+k>` (a substituted walk's, or a declared one: "Ray tracing") |
 
 A dword not in the list is not filled. Constant numbers: `larp_shader::emit::USER_*`,
@@ -141,14 +141,14 @@ samplers from the console's sampler words. One the translation uses for comparis
 - **Compute.** The host dispatches one group per console group, as many as the console asks (`SV_GroupID`
   is the console's group, plus `Other(260)` in x where listed). Keep the console's group size
   (`[numthreads]` of the translated program) unless the program is written to do one console group's work
-  with another. Host waves are 32 lanes on this card; `[WaveSize(64)]` needs a host that supports it.
+  with another. A program whose group does several console groups' work goes into `MERGED`
+  (`crates/larp-gpu/src/shader_replace.rs`), and the host then dispatches that many times fewer: without it
+  the groups past the work are started only to leave. Host waves are 32 lanes on this card; `[WaveSize(64)]` needs a host that supports it.
 - **Vertex, pixel, mesh.** The signatures must be the translated program's: the same semantics, indices,
   registers, masks and component types (the input layout and the other stage are the title's and the
   translator's). Pixel outputs are plain 32-bit values. A mesh program keeps the console's lanes per group,
   its vertex and primitive maxima, triangles; the host draws `DispatchMesh(x, 1, 1)`. A mismatch shows as
   "host pipeline refused" after the "shader replaced" line.
-  A pixel program's draws with a quad sample mask (the title fades one detail level into the next with it) run
-  the translation's quad mask variant, not the replacement.
 
 ## Ray tracing
 

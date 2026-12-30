@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::*};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use smallvec::SmallVec;
 
@@ -30,12 +30,66 @@ pub(crate) struct Bound {
 
 const MAX_CACHED_SIZES: usize = 8;
 
+/// Frames a G-buffer binding stays in the cache: older ones (a menu, a load,
+/// a size the title stopped binding) are dropped as the next is recorded.
+/// The guides' own age limit (`crate::rr`, at most 4 frames) is tighter.
+pub(crate) const FRESH_FRAMES: u64 = 8;
+
+/// Frames the largest G-buffer seen is kept over smaller ones of the same
+/// layout ([`SizeCache::record_guarded`]).
+const REPLACED_AFTER: u64 = 2;
+
+/// Smaller G-buffer binds passed over for the scene's own.
+static SMALLER_PASSED: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_RR_CUT_GUIDES=1` (off): the frame of a camera cut, and the first one
+/// after presents without the upscaler (a menu, a film, a loading screen),
+/// take the G-buffer of the frame before where their own is not bound yet.
+///
+/// The title's threads record a frame's passes out of order, the upscaler
+/// often ahead of the G-buffer of its own frame. Any other frame goes on with
+/// the targets last bound then: they are the same ones each frame, and hold
+/// this frame's G-buffer by the time the card gets to the upscaler. These two
+/// kinds of frames dropped them and went up without a denoiser, its history
+/// begun one frame late.
+fn over_cuts() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::renderopt::enabled("LARP_RR_CUT_GUIDES"))
+}
+
 #[derive(Default)]
 struct SizeCache {
     entries: Vec<Bound>,
+    /// The frame of the last cut ([`over_cuts`]): what was bound before it
+    /// serves the dispatch of the cut and none after.
+    cut: u64,
+    /// The frame the upscaler was last recorded in, and the frames presented
+    /// without it before that one.
+    dispatched: u64,
+    paused: u64,
 }
 
 impl SizeCache {
+    /// The upscaler is being recorded in frame `now` ([`over_cuts`]).
+    fn dispatching(&mut self, now: u64) {
+        // Not bound again since the cut: the scene behind it has no G-buffer.
+        let cut = self.cut;
+        self.entries.retain(|bound| bound.frame >= cut);
+        let before = std::mem::replace(&mut self.dispatched, now);
+        self.paused = if before == 0 { 0 } else { now.saturating_sub(before + 1) };
+    }
+
+    /// [`SizeCache::latest_for`] for the dispatch being recorded. The title
+    /// drew no scene in the frames presented without the upscaler: they do
+    /// not age a binding.
+    fn serving(&self, render: [u32; 2]) -> Option<Bound> {
+        let mut bound = self.latest_for(render)?;
+        if self.paused != 0 {
+            bound.frame = self.dispatched.min(bound.frame + self.paused);
+        }
+        Some(bound)
+    }
+
     fn record(&mut self, bound: Bound) {
         if let Some(existing) = self.entries.iter_mut().find(|e| e.size == bound.size) {
             *existing = bound;
@@ -49,16 +103,32 @@ impl SizeCache {
         self.entries.push(bound);
     }
 
-    fn reset(&mut self, keep_frame: Option<u64>) {
-        self.entries.retain(|bound| Some(bound.frame) == keep_frame);
+    /// Records `bound` unless it is an auxiliary pass: a smaller set of the
+    /// same formats bound while a larger one was bound in the last
+    /// [`REPLACED_AFTER`] frames, and not of the render size the upscaler
+    /// runs at (`render`). Such a pass (a lower-resolution pass of its own)
+    /// would evict the scene's G-buffer from the cache and churn it each
+    /// frame; once the larger one is no longer bound (a smaller scene after
+    /// a mode change) any size is taken. Entries older than
+    /// [`FRESH_FRAMES`] are dropped first. Ported from larp-more-better
+    /// v0.6.3 (GPL-3.0-or-later, `gbuffer.rs`).
+    fn record_guarded(&mut self, bound: Bound, render: Option<[u32; 2]>) -> bool {
+        self.entries.retain(|e| bound.frame.saturating_sub(e.frame) <= FRESH_FRAMES);
+        let auxiliary = Some(bound.size) != render
+            && self.entries.iter().any(|kept| {
+                (bound.size[0] < kept.size[0] || bound.size[1] < kept.size[1])
+                    && bound.frame.saturating_sub(kept.frame) < REPLACED_AFTER
+            });
+        if auxiliary {
+            SMALLER_PASSED.fetch_add(1, Relaxed);
+            return false;
+        }
+        self.record(bound);
+        true
     }
 
-    // Present can advance between binding and dispatch. Keep all sizes
-    // stamped with the newest fresh frame, never an older scene's sizes.
-    fn camera_cut(&mut self, now: u64, limit: u64) -> Option<u64> {
-        let newest = self.entries.iter().map(|b| b.frame).max().filter(|&frame| frame >= now.saturating_sub(limit));
-        self.reset(newest);
-        newest
+    fn reset(&mut self, keep_frame: Option<u64>) {
+        self.entries.retain(|bound| Some(bound.frame) == keep_frame);
     }
 
     fn latest_for(&self, render: [u32; 2]) -> Option<Bound> {
@@ -70,29 +140,79 @@ impl SizeCache {
     }
 }
 
-static LATEST: Mutex<SizeCache> = Mutex::new(SizeCache { entries: Vec::new() });
+/// Textures by the title's address of each, as last bound. A binding holds
+/// addresses only: over a pause of any length the title can have let its
+/// targets go and made other textures there ([`over_cuts`]).
+struct Targets<T>(Vec<(usize, Weak<T>)>);
 
-pub(super) fn reset(keep_frame: Option<u64>) {
-    LATEST.lock().unwrap_or_else(|e| e.into_inner()).reset(keep_frame);
+impl<T> Targets<T> {
+    fn note(&mut self, at: usize, texture: &Arc<T>) {
+        if self.still(at, texture) {
+            return;
+        }
+        // Those let go leave the list here.
+        self.0.retain(|(known, was)| *known != at && was.strong_count() != 0);
+        self.0.push((at, Arc::downgrade(texture)));
+    }
+
+    /// Whether `texture`, now at `at`, is the one last bound there.
+    fn still(&self, at: usize, texture: &Arc<T>) -> bool {
+        self.0.iter().any(|(known, was)| *known == at && std::ptr::eq(was.as_ptr(), Arc::as_ptr(texture)))
+    }
 }
 
-/// Unlike a target rebuild, a dispatch reset follows the current scene's
-/// bindings. Keep hit distance and camera data recorded with them or later.
-pub(crate) fn camera_cut(now: u64, upscale: u64) {
-    super::hit::cut(upscale);
-    let kept = LATEST.lock().unwrap_or_else(|e| e.into_inner()).camera_cut(now, super::fresh_frames());
-    let stale = |frame: u64| kept.is_none_or(|first| frame < first);
-    let _ = super::HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| *frame < upscale);
-    let _ = super::VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| *frame < upscale);
-    super::water::forget(stale);
+static TARGETS: Mutex<Targets<crate::resource::HostTexture>> = Mutex::new(Targets(Vec::new()));
+
+fn still_bound(at: usize) -> bool {
+    let Some(held) = crate::resource::held_texture(at) else { return false };
+    let Some(texture) = crate::resource::host_copy_made(held.get()) else { return false };
+    TARGETS.lock().unwrap_or_else(|e| e.into_inner()).still(at, &texture)
+}
+
+static LATEST: Mutex<SizeCache> = Mutex::new(SizeCache { entries: Vec::new(), cut: 0, dispatched: 0, paused: 0 });
+
+pub(super) fn reset(keep_frame: Option<u64>) {
+    let mut cache = LATEST.lock().unwrap_or_else(|e| e.into_inner());
+    match keep_frame.filter(|_| over_cuts()) {
+        Some(now) => cache.cut = now,
+        None => cache.reset(keep_frame),
+    }
+}
+
+/// The upscaler is being recorded, before a cut's [`reset`].
+pub(crate) fn dispatching() {
+    if over_cuts() {
+        LATEST.lock().unwrap_or_else(|e| e.into_inner()).dispatching(crate::queue::presented() + 1);
+    }
 }
 
 pub(crate) fn latest() -> Option<Bound> {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).latest()
 }
 
+// Capture the exact binding inspected by gather on this recording thread.
+// A concurrent bind after the miss must not change the menu decision.
+thread_local! {
+    static STALE_GAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn gather_with_gap<T>(gather: impl FnOnce() -> T) -> (T, Option<u64>) {
+    let previous = STALE_GAP.take();
+    let result = gather();
+    (result, STALE_GAP.replace(previous))
+}
+
 pub(crate) fn latest_for(render: [u32; 2]) -> Option<Bound> {
-    LATEST.lock().unwrap_or_else(|e| e.into_inner()).latest_for(render)
+    let (bound, over_pause) = {
+        let cache = LATEST.lock().unwrap_or_else(|e| e.into_inner());
+        (cache.latest_for(render)?, cache.serving(render)?)
+    };
+    // With other textures at its addresses it is as old as it is.
+    let same = over_pause.frame != bound.frame && bound.slots.iter().all(|&at| at == 0 || still_bound(at));
+    let bound = if same { over_pause } else { bound };
+    let gap = (crate::queue::presented() + 1).checked_sub(bound.frame);
+    STALE_GAP.set(gap.filter(|&age| age > super::fresh_frames()));
+    Some(bound)
 }
 
 pub(crate) fn pass_key(formats: &[u32]) -> String {
@@ -299,6 +419,9 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
             let Some(host_tex) = crate::resource::host_copy_made(held.get()) else {
                 return Slot { resource: 0, view_format: 0, format: 0, width: 0, height: 0 };
             };
+            if map.is_some() && over_cuts() {
+                TARGETS.lock().unwrap_or_else(|e| e.into_inner()).note(resource, &host_tex);
+            }
             // SAFETY: live host texture while `held` keeps the title resource referenced.
             let desc = unsafe { host_tex.texture.GetDesc() };
             Slot {
@@ -327,11 +450,23 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
                 .collect();
             tracing::info!(pass = %key, ?size, slots = ?slot_desc, "Ray Reconstruction: G-buffer pass matched");
         }
-        LATEST.lock().unwrap_or_else(|e| e.into_inner()).record(Bound {
-            frame,
-            slots: resolved.iter().map(|s| s.resource).collect(),
-            size,
-        });
+        let render = crate::dlss::dispatch_sizes().map(|[w, h, _, _]| [w, h]);
+        let kept = LATEST.lock().unwrap_or_else(|e| e.into_inner()).record_guarded(
+            Bound { frame, slots: resolved.iter().map(|s| s.resource).collect(), size },
+            render,
+        );
+        if kept {
+            crate::cutlog::gbuffer(resolved.iter().map(|s| s.resource));
+        }
+        if !kept {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::info!(
+                    ?size,
+                    "Ray Reconstruction: a smaller G-buffer pass passed over for the scene's own (said once; counted)"
+                );
+            }
+        }
     }
     if let (Some(frames), Some(key)) = (want_probe, &key) {
         record_probe(frame, &resolved, depth_resource, depth_format, key, frames);
@@ -436,20 +571,74 @@ mod tests {
         assert!(cache.latest().is_none());
     }
 
+    const MAIN: [u32; 2] = [2560, 1440];
+
+    fn bind(frame: u64) -> Bound {
+        Bound { frame, slots: smallvec::smallvec![1], size: MAIN }
+    }
+
+    fn frame_served(cache: &SizeCache) -> Option<u64> {
+        cache.serving(MAIN).map(|bound| bound.frame)
+    }
+
     #[test]
-    fn cut_keeps_all_newest_sizes_across_present_but_never_extends_freshness() {
+    fn over_a_cut_the_frame_before_serves_one_dispatch() {
         let mut cache = SizeCache::default();
-        assert_eq!(cache.camera_cut(10, 4), None);
-        for (frame, width) in [(11, 900), (12, 1920), (12, 1280)] {
-            cache.record(Bound { frame, size: [width, 720], slots: smallvec::smallvec![1] });
-        }
-        assert_eq!(cache.camera_cut(13, 4), Some(12));
-        assert!(cache.latest_for([900, 720]).is_none());
-        assert!(cache.latest_for([1920, 720]).is_some());
-        assert!(cache.latest_for([1280, 720]).is_some());
-        assert_eq!(cache.camera_cut(16, 4), Some(12));
-        assert_eq!(cache.camera_cut(17, 4), None);
-        assert!(cache.latest().is_none());
+        cache.record(bind(10));
+        // The upscaler of the cut is recorded ahead of its frame's G-buffer.
+        cache.dispatching(11);
+        cache.cut = 11;
+        assert_eq!(frame_served(&cache), Some(10));
+        cache.record(bind(11));
+        cache.dispatching(12);
+        assert_eq!(frame_served(&cache), Some(11), "bound again since: the next frame goes on");
+        // A cut to a scene without a G-buffer, and another cut right after.
+        cache.cut = 12;
+        assert_eq!(frame_served(&cache), Some(11));
+        cache.dispatching(13);
+        cache.cut = 13;
+        assert_eq!(frame_served(&cache), None);
+    }
+
+    #[test]
+    fn presents_without_the_upscaler_do_not_age_a_binding() {
+        let mut cache = SizeCache::default();
+        cache.record(bind(10));
+        cache.dispatching(11);
+        assert_eq!(frame_served(&cache), Some(10));
+        // A menu of 300 presents: as old as it was at the dispatch before.
+        cache.dispatching(312);
+        assert_eq!(frame_served(&cache), Some(310));
+        // This frame's own binding stays this frame's.
+        cache.record(bind(312));
+        assert_eq!(frame_served(&cache), Some(312));
+        // The upscaler runs on without a G-buffer: stale as before.
+        cache.dispatching(320);
+        cache.dispatching(321);
+        assert_eq!(frame_served(&cache), Some(312));
+        // Stale before the pause, stale after it.
+        cache.dispatching(421);
+        assert_eq!(frame_served(&cache), Some(411));
+    }
+
+    #[test]
+    fn another_texture_at_the_address_of_a_target_is_told_from_it() {
+        let mut targets = Targets(Vec::new());
+        let bound = Arc::new(1);
+        targets.note(0x10, &bound);
+        targets.note(0x10, &bound);
+        assert!(targets.still(0x10, &bound));
+        assert!(!targets.still(0x20, &bound));
+        // Let go in a pause, and another one made at its address.
+        drop(bound);
+        let other = Arc::new(1);
+        assert!(!targets.still(0x10, &other));
+        targets.note(0x10, &other);
+        assert!(targets.still(0x10, &other));
+        assert_eq!(targets.0.len(), 1);
+        drop(other);
+        targets.note(0x30, &Arc::new(1));
+        assert_eq!(targets.0.len(), 1, "one let go does not stay in the list");
     }
 
     #[test]
@@ -484,6 +673,38 @@ mod tests {
             cache.record(Bound { frame: 20 + i as u64, slots: smallvec::smallvec![i], size: [640 + i as u32, 480] });
         }
         assert!(cache.latest_for([2560, 1440]).is_none(), "oldest size must be evicted when cap is exceeded");
+    }
+
+    #[test]
+    fn a_smaller_auxiliary_pass_never_displaces_the_scenes_gbuffer() {
+        let main = [2560, 1440];
+        let aux = [1024, 576];
+        let mut cache = SizeCache::default();
+        assert!(cache.record_guarded(Bound { frame: 100, slots: smallvec::smallvec![1], size: main }, Some(main)));
+        // Same frame and the next: passed over.
+        assert!(!cache.record_guarded(Bound { frame: 100, slots: smallvec::smallvec![9], size: aux }, Some(main)));
+        assert!(!cache.record_guarded(Bound { frame: 101, slots: smallvec::smallvec![9], size: aux }, Some(main)));
+        assert!(cache.latest_for(aux).is_none());
+        assert_eq!(cache.latest().map(|b| b.size), Some(main), "the fallback message names the scene's size");
+        // The render size itself is never passed over (a smaller scene after a mode change).
+        assert!(cache.record_guarded(Bound { frame: 101, slots: smallvec::smallvec![5], size: aux }, Some(aux)));
+        // REPLACED_AFTER frames without the larger one: any size is taken.
+        let other = [1280, 720];
+        assert!(cache.record_guarded(Bound { frame: 100 + REPLACED_AFTER, slots: smallvec::smallvec![6], size: other }, None));
+        // A larger set is always taken.
+        assert!(cache.record_guarded(Bound { frame: 103, slots: smallvec::smallvec![7], size: [3840, 2160] }, None));
+    }
+
+    #[test]
+    fn stale_bindings_leave_the_cache_after_fresh_frames() {
+        let mut cache = SizeCache::default();
+        cache.record(Bound { frame: 10, slots: smallvec::smallvec![1], size: [1920, 1080] });
+        assert!(cache.record_guarded(Bound { frame: 10 + FRESH_FRAMES, slots: smallvec::smallvec![2], size: [3840, 2160] }, None));
+        assert!(cache.latest_for([1920, 1080]).is_some(), "still within FRESH_FRAMES");
+        assert!(cache.record_guarded(Bound { frame: 11 + FRESH_FRAMES, slots: smallvec::smallvec![3], size: [3840, 2160] }, None));
+        assert!(cache.latest_for([1920, 1080]).is_none(), "older than FRESH_FRAMES");
+        assert_eq!(FRESH_FRAMES, 8);
+        assert_eq!(REPLACED_AFTER, 2);
     }
 
     #[test]

@@ -62,7 +62,7 @@ fn cache_identity_matches_the_reference() {
     );
     assert_eq!(IDENTITY, reference::IDENTITY);
     assert_eq!(old_bc7_reading(), reference::old_bc7_reading());
-    assert_eq!(fast_bcpack::VERSION, "0.2.0");
+    assert_eq!(fast_bcpack::VERSION, "0.2.1");
     assert!(Tables::builtin().is_ok());
 }
 

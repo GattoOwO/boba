@@ -1,4 +1,4 @@
-//! Adapted from `larp-more-better` v0.8.1 (commit `82a3657af3`, GPL-3.0-or-later).
+// Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later).
 //! `LARP_WIDE_SMALL` (on by default, `0` turns it off): a call of
 //! [`super::wide`] priced by its work.
 //!
@@ -94,13 +94,12 @@ pub(crate) fn plan(small: bool, work: Work, jobs: usize, threads: usize) -> Plan
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_WIDE_SMALL")
-            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
+        let on = !std::env::var("LARP_WIDE_SMALL").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
         tracing::info!(
             on,
             threshold_us = THRESHOLD_NS / 1000,
             share_us = SHARE_NS / 1000,
-            helpers = super::wide_threads(),
+            helpers = super::wide_worker_count(),
             "work spread over threads priced by its estimate: small work runs on the calling thread, a helper is woken \
              for each share (LARP_WIDE_SMALL=0 wakes every helper for every call)"
         );
@@ -136,57 +135,25 @@ mod tests {
         let threads = 3;
         let plan = |work: Work, jobs: usize| plan(true, work, jobs, threads);
         // A flush of four small copies runs here; of sixty, on every helper.
-        assert_eq!(
-            plan(Work::refreshes(4, 4 * 4096), 4),
-            Plan::Here,
-            "4 small refreshes"
-        );
-        assert_eq!(
-            plan(Work::refreshes(5, 5 * 256), 5),
-            Plan::Here,
-            "5 small refreshes"
-        );
+        assert_eq!(plan(Work::refreshes(4, 4 * 4096), 4), Plan::Here, "4 small refreshes");
+        assert_eq!(plan(Work::refreshes(5, 5 * 256), 5), Plan::Here, "5 small refreshes");
         assert_eq!(
             plan(Work::refreshes(60, 60 << 12), 60),
             Plan::Wake(threads),
             "60 refreshes"
         );
-        assert_ne!(
-            plan(Work::refreshes(4, 8 << 20), 4),
-            Plan::Here,
-            "4 refreshes of 2 MiB"
-        );
+        assert_ne!(plan(Work::refreshes(4, 8 << 20), 4), Plan::Here, "4 refreshes of 2 MiB");
         // Snapshots and compares come in jobs of about 1 MiB: two are never
         // run here.
-        assert_ne!(
-            plan(Work::bytes(2, 1 << 20), 2),
-            Plan::Here,
-            "1 MiB copied in 2 jobs"
-        );
-        assert_eq!(
-            plan(Work::bytes(2, 256 << 10), 2),
-            Plan::Here,
-            "256 KiB copied"
-        );
+        assert_ne!(plan(Work::bytes(2, 1 << 20), 2), Plan::Here, "1 MiB copied in 2 jobs");
+        assert_eq!(plan(Work::bytes(2, 256 << 10), 2), Plan::Here, "256 KiB copied");
         // In proportion.
         assert_eq!(plan(priced(1), 100), Plan::Wake(1), "at the price: one");
         assert_eq!(plan(Work(THRESHOLD_NS + 1), 100), Plan::Wake(1));
         assert_eq!(plan(priced(2), 100), Plan::Wake(2));
-        assert_eq!(
-            plan(priced(1000), 100),
-            Plan::Wake(threads),
-            "at most the threads"
-        );
-        assert_eq!(
-            plan(priced(1000), 2),
-            Plan::Wake(1),
-            "one fewer than the jobs"
-        );
-        assert_eq!(
-            plan(priced(1000), 1),
-            Plan::Here,
-            "one job: here, as before"
-        );
+        assert_eq!(plan(priced(1000), 100), Plan::Wake(threads), "at most the threads");
+        assert_eq!(plan(priced(1000), 2), Plan::Wake(1), "one fewer than the jobs");
+        assert_eq!(plan(priced(1000), 1), Plan::Here, "one job: here, as before");
         assert_eq!(plan(priced(1000), 0), Plan::Here, "none: here");
         // Off: as before.
         assert_eq!(
@@ -197,10 +164,7 @@ mod tests {
         assert_eq!(super::plan(false, small(), 2, threads), Plan::Wake(1));
         assert_eq!(super::plan(false, priced(1000), 1, threads), Plan::Here);
         // No overflow at the ends.
-        assert_eq!(
-            plan(Work::bytes(usize::MAX, usize::MAX), 100),
-            Plan::Wake(threads)
-        );
+        assert_eq!(plan(Work::bytes(usize::MAX, usize::MAX), 100), Plan::Wake(threads));
     }
 
     /// `n` jobs, each noting the thread it ran on.
@@ -238,8 +202,7 @@ mod tests {
             (true, priced(100)),
         ] {
             for n in [0usize, 1, 2, 3, 4, 9, 370] {
-                let runs: Arc<Vec<AtomicUsize>> =
-                    Arc::new((0..n).map(|_| AtomicUsize::new(0)).collect());
+                let runs: Arc<Vec<AtomicUsize>> = Arc::new((0..n).map(|_| AtomicUsize::new(0)).collect());
                 let jobs: Vec<Job> = (0..n)
                     .map(|i| {
                         let r = runs.clone();
@@ -265,18 +228,11 @@ mod tests {
         for _ in 0..50 {
             let second_done = Arc::new(AtomicBool::new(false));
             let all = Arc::new(AtomicUsize::new(0));
-            let (s1, s2, a1, a2) = (
-                second_done.clone(),
-                second_done.clone(),
-                all.clone(),
-                all.clone(),
-            );
+            let (s1, s2, a1, a2) = (second_done.clone(), second_done.clone(), all.clone(), all.clone());
             let jobs: Vec<Job> = vec![
                 Box::new(move || {
                     let began = Instant::now();
-                    while !s1.load(Ordering::Acquire)
-                        && began.elapsed() < Duration::from_millis(200)
-                    {
+                    while !s1.load(Ordering::Acquire) && began.elapsed() < Duration::from_millis(200) {
                         std::hint::spin_loop();
                     }
                     std::thread::sleep(Duration::from_micros(200));
@@ -288,11 +244,7 @@ mod tests {
                 }),
             ];
             wide_with(true, priced(1), jobs);
-            assert_eq!(
-                all.load(Ordering::Acquire),
-                2,
-                "returned before every job had run"
-            );
+            assert_eq!(all.load(Ordering::Acquire), 2, "returned before every job had run");
         }
     }
 
@@ -309,11 +261,7 @@ mod tests {
                     if call % 100 == 0 {
                         std::thread::sleep(Duration::from_millis(2));
                     }
-                    let work = if call % 2 == 0 {
-                        small()
-                    } else {
-                        priced(1 + call % 9)
-                    };
+                    let work = if call % 2 == 0 { small() } else { priced(1 + call % 9) };
                     let total = Arc::new(AtomicUsize::new(0));
                     let nested = call % 7 == 0;
                     let jobs: Vec<Job> = (0..12)

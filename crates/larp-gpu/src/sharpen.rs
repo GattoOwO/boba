@@ -1,6 +1,7 @@
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
 //! Sharpening of the upscaled picture, selectable live via [`ask_mode`].
 //! DLSS uses AMD FidelityFX RCAS (default), AMD FidelityFX CAS or NVIDIA NIS.
-//! FSR keeps its built-in RCAS unless NIS is selected and ready. The title's
+//! FSR uses its built-in RCAS. The title's
 //! own upscaler is unchanged.
 //!
 //! # HDR-safe math (`SHARPEN_HDR`)
@@ -75,9 +76,6 @@ static TRIM_DISABLED: AtomicBool = AtomicBool::new(false);
 
 /// Which sharpening filter is selected (`Mode::Rcas` by default).
 static MODE: AtomicU32 = AtomicU32::new(Mode::Rcas as u32);
-/// Set when an upscaler or sharpening mode change may leave `PASS.copy`
-/// unused while `ASKED` stays non-zero (e.g. DLSS -> FSR RCAS / XeSS / Native).
-static TRIM_SCRATCH: AtomicBool = AtomicBool::new(false);
 
 /// Asks for a strength, 0 (off) to 1; taken at the next dispatch.
 pub fn ask(strength: f64) {
@@ -88,28 +86,46 @@ pub fn ask(strength: f64) {
     }
 }
 
-/// Schedules releasing the cached scratch texture on the next present even
-/// while sharpening strength stays non-zero (for example after switching away
-/// from DLSS or FSR+NIS). If external sharpening runs again, `Pass::copy`
-/// recreates the texture on demand.
-pub(crate) fn schedule_trim() {
-    TRIM_SCRATCH.store(true, Release);
-}
-
-/// Retire the cache owner on present, keeping driver work out of settings
+/// Retire the cache owner at frame origin, keeping driver work out of settings
 /// callbacks. Recorded lists hold their own references (@NebulaeTUT, PR #3741).
 pub(crate) fn trim_disabled() {
-    let disabled = TRIM_DISABLED.load(Relaxed) && TRIM_DISABLED.swap(false, AcqRel);
-    let scheduled = TRIM_SCRATCH.load(Relaxed) && TRIM_SCRATCH.swap(false, AcqRel);
-    if !disabled && !scheduled {
+    if TRIM_DISABLED.load(Relaxed)
+        && TRIM_DISABLED.swap(false, AcqRel)
+        && let Some(Some(pass)) = PASS.get()
+    {
+        drop(take_disabled_copy(&ASKED, &pass.copy));
+    }
+    trim_idle();
+}
+
+/// Frames without a request after which the scratch target goes back: the
+/// upscaler switched to the title's own, or its context went, with
+/// sharpening still on (an output-size texture otherwise held for the run).
+const IDLE_FRAMES: u64 = 240;
+/// The request frame ([`LAST_REQUEST`]) whose idle target was last let go.
+static TRIMMED_AT: AtomicU64 = AtomicU64::new(0);
+
+fn idle_since(last: u64, now: u64) -> bool {
+    last != 0 && now.saturating_sub(last) > IDLE_FRAMES
+}
+
+/// At frame origin: a load and a compare, unless a target went idle.
+fn trim_idle() {
+    let last = LAST_REQUEST.load(Relaxed);
+    if TRIMMED_AT.load(Relaxed) == last || !idle_since(last, crate::frame::current()) {
         return;
     }
-    if let Some(Some(pass)) = PASS.get() {
-        if scheduled {
-            drop(take_scheduled_copy(&pass.copy));
-        } else if disabled {
-            drop(take_disabled_copy(&ASKED, &pass.copy));
-        }
+    TRIMMED_AT.store(last, Relaxed);
+    let Some(Some(pass)) = PASS.get() else { return };
+    let mut copy = pass.copy.lock().unwrap_or_else(|e| e.into_inner());
+    // A request stores its frame before taking the lock: one under way keeps it.
+    if idle_since(LAST_REQUEST.load(Relaxed), crate::frame::current())
+        && let Some(target) = copy.take()
+    {
+        drop(copy);
+        // Recorded lists hold their own references.
+        drop(target);
+        tracing::debug!("sharpening: no request for {IDLE_FRAMES} frames; scratch target released");
     }
 }
 
@@ -117,10 +133,6 @@ fn take_disabled_copy<T>(asked: &AtomicU32, copy: &Mutex<Option<T>>) -> Option<T
     let mut copy = copy.lock().unwrap_or_else(|e| e.into_inner());
     // Sharpening may have been re-enabled while the request was pending.
     if asked.load(Acquire) == 0 { copy.take() } else { None }
-}
-
-fn take_scheduled_copy<T>(copy: &Mutex<Option<T>>) -> Option<T> {
-    copy.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 /// The strength asked for, 0 (off) to 1.
@@ -131,10 +143,7 @@ pub fn strength() -> f32 {
 /// Selects the sharpening filter used on upscaled output (`0` = RCAS, `1` = CAS, `2` = NIS);
 /// taken at the next dispatch.
 pub fn ask_mode(mode: u32) {
-    let next = Mode::from_u32(mode) as u32;
-    if MODE.swap(next, AcqRel) != next {
-        schedule_trim();
-    }
+    MODE.store(Mode::from_u32(mode) as u32, Relaxed);
 }
 
 /// The currently selected sharpening filter.
@@ -219,7 +228,6 @@ const NIS_SCALER: &str = include_str!("nis/NIS_Scaler.h");
 /// (read by the shader alone, from the bytes).
 #[repr(C)]
 #[derive(Clone, Copy)]
-#[allow(dead_code)]
 struct NisConfig {
     detect_ratio: f32,
     detect_thres: f32,
@@ -538,121 +546,12 @@ fn source(mode: Mode, hdr: bool, tile_opt_in: bool) -> String {
     )
 }
 
-/// Bilinear menu upscale using the sharpening pass's root signature and view ring.
-const UPSCALE_SOURCE: &str = r#"
-cbuffer Params : register(b0) {
-    uint g_width;
-    uint g_height;
-    uint g_src_width;
-    uint g_src_height;
-};
-
-Texture2D<float4> g_src : register(t0);
-RWTexture2D<float4> g_dst : register(u0);
-
-float4 at(int2 p) {
-    int2 q = clamp(p, int2(0, 0), int2((int)g_src_width - 1, (int)g_src_height - 1));
-    float4 c = g_src.Load(int3(q, 0));
-    // A NaN or infinity stays out of the picture.
-    return float4(
-        (c.r > 0.0) ? min(c.r, 65000.0) : 0.0,
-        (c.g > 0.0) ? min(c.g, 65000.0) : 0.0,
-        (c.b > 0.0) ? min(c.b, 65000.0) : 0.0,
-        saturate(c.a));
-}
-
-[numthreads(8, 8, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
-    if (tid.x >= g_width || tid.y >= g_height) {
-        return;
-    }
-    float2 p = (float2(tid.xy) + 0.5) * float2(g_src_width, g_src_height) / float2(g_width, g_height) - 0.5;
-    int2 i = int2(floor(p));
-    float2 f = p - float2(i);
-    float4 top = lerp(at(i), at(i + int2(1, 0)), f.x);
-    float4 bottom = lerp(at(i + int2(0, 1)), at(i + int2(1, 1)), f.x);
-    g_dst[tid.xy] = lerp(top, bottom, f.y);
-}
-"#;
-
-/// Records [`UPSCALE_SOURCE`] from `color`'s `render` corner (viewed as
-/// `color_format`) into `output`'s `upscale` corner. Whether it was
-/// recorded; the caller restores the title's bindings after it.
-pub(crate) fn plain_upscale(
-    list: &HostList,
-    color: &ID3D12Resource,
-    color_format: DXGI_FORMAT,
-    output: *mut c_void,
-    render: [u32; 2],
-    upscale: [u32; 2],
-) -> bool {
-    static PIPELINE: OnceLock<Option<ID3D12PipelineState>> = OnceLock::new();
-    if render.contains(&0) || upscale.contains(&0) {
-        return false;
-    }
-    // SAFETY: the host texture of the title's output, alive through this call.
-    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return false };
-    let Some(host) = crate::host::host() else { return false };
-    let Some(pass) = pass(&host.device) else { return false };
-    let pipeline = PIPELINE.get_or_init(|| {
-        use windows::core::s;
-        crate::host::compile(UPSCALE_SOURCE, s!("main"), s!("cs_5_1"))
-            .and_then(|code| Pass::pipeline_from_code(&pass.root, &host.device, &code))
-            .map_err(|error| tracing::warn!(%error, "plain upscale: no pipeline; SR upscales such frames"))
-            .ok()
-    });
-    let Some(pipeline) = pipeline else { return false };
-    // SAFETY: a live resource.
-    let (src, dst) = unsafe { (color.GetDesc(), output.GetDesc()) };
-    let out_format = dst.Format;
-    let fits = |desc: &D3D12_RESOURCE_DESC, size: [u32; 2]| {
-        desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1
-            && desc.SampleDesc.Count == 1 && desc.Width >= u64::from(size[0]) && desc.Height >= size[1]
-    };
-    if !fits(&src, render) || !fits(&dst, upscale)
-        || src.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
-        || !dst.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-        || crate::rr::typeless(out_format.0 as u32) || crate::rr::typeless(color_format.0 as u32)
-        || !usable(&host.device, out_format, Mode::Rcas)
-        || !usable(&host.device, color_format, Mode::Rcas)
-    {
-        return false;
-    }
-    let params: [u32; 4] = [upscale[0], upscale[1], render[0], render[1]];
-    let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
-    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
-    let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: color_format,
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
-        },
-    };
-    let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: out_format,
-        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
-    };
-    list.flush_pending_barriers();
-    crate::cardzones::own(list, "layer: plain upscale of a frame Ray Reconstruction cannot take");
-    let l = &list.list;
-    // SAFETY: an open list; slots of our heap; the title's colour and output
-    // live through the list, in the states the upscalers read and write them
-    // in; our heap, root signature and pipeline live for the process.
-    unsafe {
-        host.device.CreateShaderResourceView(color, Some(&read), cpu(0));
-        crate::shows::wrote(cpu(0), Some(color), "as the plain upscale's view of the colour");
-        host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
-        crate::shows::wrote(cpu(1), Some(output), "as the plain upscale's view of the upscaled picture");
-        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-        l.SetComputeRootSignature(&pass.root);
-        l.SetPipelineState(pipeline);
-        l.SetComputeRoot32BitConstants(0, CONSTANTS, params.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
-        l.Dispatch(upscale[0].div_ceil(GROUP_DIM), upscale[1].div_ceil(GROUP_DIM), 1);
-    }
-    true
+// The scratch texture's dimensions and format are immutable. Keep them with
+// the owning reference so a cache hit needs no GetDesc under the mutex.
+struct Scratch {
+    texture: ID3D12Resource,
+    shape: (u64, u32, DXGI_FORMAT),
+    checked: Mode,
 }
 
 /// What the pass records with: the heap of its views, the root signature,
@@ -669,7 +568,7 @@ struct Pass {
     // Lazy so a sampler/signature failure affects only NIS, never RCAS replay.
     nis_root: OnceLock<windows::core::Result<ID3D12RootSignature>>,
     pipelines: [OnceLock<Option<ID3D12PipelineState>>; 6],
-    copy: Mutex<Option<(ID3D12Resource, Mode)>>,
+    copy: Mutex<Option<Scratch>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -758,6 +657,7 @@ impl Pass {
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
+            crate::hostmem::descriptor_heap(device, &views);
             Ok(Pass {
                 #[cfg(feature = "replay")]
                 signature: bytes,
@@ -807,7 +707,7 @@ impl Pass {
         } else {
             &self.root
         };
-        let pipeline = Self::pipeline_from_code(root, device, &code)?;
+        let pipeline = Self::pipeline_for_root(root, device, &code)?;
         #[cfg(feature = "replay")]
         if mode == Mode::Rcas && hdr && !tile_opt_in {
             replay::remember_pipeline(&self.signature, &code);
@@ -816,7 +716,12 @@ impl Pass {
     }
 
     #[inline]
-    fn pipeline_from_code(
+    #[cfg(feature = "replay")]
+    fn pipeline_from_code(&self, device: &ID3D12Device, code: &[u8]) -> windows::core::Result<ID3D12PipelineState> {
+        Self::pipeline_for_root(&self.root, device, code)
+    }
+
+    fn pipeline_for_root(
         root: &ID3D12RootSignature,
         device: &ID3D12Device,
         code: &[u8],
@@ -843,20 +748,19 @@ impl Pass {
             give_up(mode, format!("the output is no plain 2D texture ({desc:?})"));
             return None;
         }
-        if let Some((c, checked)) = copy.as_mut() {
-            // SAFETY: a live resource.
-            let d = unsafe { c.GetDesc() };
-            if (d.Width, d.Height, d.Format) == (desc.Width, desc.Height, desc.Format) {
+        let shape = (desc.Width, desc.Height, desc.Format);
+        if let Some(c) = copy.as_mut() {
+            if c.shape == shape {
                 // Revalidate on live filter changes without reallocating the scratch texture.
-                if *checked != mode && !usable(device, desc.Format, mode) {
+                if c.checked != mode && !usable_for(device, desc.Format, mode) {
                     give_up(mode, format!("unsupported output format {}", desc.Format.0));
                     return None;
                 }
-                *checked = mode;
-                return Some(c.clone());
+                c.checked = mode;
+                return Some(c.texture.clone());
             }
         }
-        if !usable(device, desc.Format, mode) {
+        if !usable_for(device, desc.Format, mode) {
             give_up(mode, format!("unsupported output format {}", desc.Format.0));
             return None;
         }
@@ -899,14 +803,22 @@ impl Pass {
             "sharpening: {} on the upscaled picture; scratch target made",
             mode.label(),
         );
-        *copy = Some((made.clone(), mode));
+        let old = copy.replace(Scratch { texture: made.clone(), shape, checked: mode });
+        drop(copy);
+        drop(old);
         Some(made)
     }
 }
 
+// The replay format is always the original RCAS layout.
+#[cfg(feature = "replay")]
+fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+    usable_for(device, format, Mode::Rcas)
+}
+
 /// Whether shaders on the host can sample or load from `format` and store to it through
 /// a typed unordered access view.
-fn usable(device: &ID3D12Device, format: DXGI_FORMAT, mode: Mode) -> bool {
+fn usable_for(device: &ID3D12Device, format: DXGI_FORMAT, mode: Mode) -> bool {
     let read = if mode == Mode::Nis { D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE } else { D3D12_FORMAT_SUPPORT1_SHADER_LOAD };
     let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
     // SAFETY: a plain query into a struct of its size.
@@ -928,6 +840,19 @@ pub(crate) fn prepare_dlss_target(output: *mut c_void, hdr: bool) -> Option<(ID3
     prepare_target(output, hdr, strength(), mode())
 }
 
+/// Makes the filter asked for ahead of the first dispatch (`crate::dlss`);
+/// its scratch target waits for that dispatch's output.
+pub(crate) fn make_ahead(device: &ID3D12Device, hdr: bool) {
+    let mode = mode();
+    if strength() > 0.0
+        && GIVEN_UP[mode as usize].get().is_none()
+        && let Some(pass) = pass(device)
+    {
+        _ = pass.pipeline(device, mode, hdr);
+    }
+}
+
+// Coordinator: FSR may redirect to prepare_target for NIS only, disabling native RCAS on success.
 /// Validate the pass before redirecting an upscaler away from its real output.
 /// Keep the captured settings paired with the texture through dispatch.
 pub(crate) fn prepare_target(
@@ -1018,7 +943,7 @@ pub(crate) fn record_from(
         if let Some((_, label)) = live {
             crate::cardzones::own(list, label);
         }
-        pass.dispatch(
+        pass.dispatch_filter(
             &host.device, l, pipeline, src, output, desc.Format, slot, &params, nis,
             #[cfg(feature = "replay")]
             None,
@@ -1044,7 +969,28 @@ impl Pass {
     /// must be live in SRV and UAV state, with the indicated format and extent.
     #[inline]
     #[allow(clippy::too_many_arguments)]
+    #[cfg(feature = "replay")]
     unsafe fn dispatch(
+        &self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        pipeline: &ID3D12PipelineState,
+        src: &ID3D12Resource,
+        output: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        slot: u32,
+        params: &Params,
+        timestamps: Option<&ID3D12QueryHeap>,
+    ) {
+        // SAFETY: same contract, replay only records RCAS.
+        unsafe { self.dispatch_filter(device, list, pipeline, src, output, format, slot, params, None, timestamps) }
+    }
+
+    /// # Safety
+    /// Both slots and resources must remain live in the requested states through GPU completion.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn dispatch_filter(
         &self,
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList,
@@ -1114,13 +1060,11 @@ pub fn status() -> String {
     }
     let backend = match crate::dlss::upscaler() {
         crate::dlss::DLSS => "DLSS",
-        crate::dlss::FSR if mode == Mode::Nis => "FSR",
         crate::dlss::FSR => return "FSR's own sharpening (RCAS).".to_owned(),
         _ => return "The title's own upscaler is not sharpened.".to_owned(),
     };
     if let Some(why) = GIVEN_UP[mode as usize].get() {
-        let fallback = if backend == "FSR" { " Using FSR's own RCAS." } else { "" };
-        return format!("{} failed: {why}.{fallback}", mode.label());
+        return format!("{} failed: {why}.", mode.label());
     }
     if LAST_REQUEST.load(Relaxed) != 0 {
         let space = if HDR.load(Relaxed) { "linear HDR" } else { "SDR" };
@@ -1153,15 +1097,6 @@ mod tests {
     use std::ffi::OsStr;
 
     #[test]
-    fn the_plain_upscale_shader_compiles_and_reads_four_constants() {
-        use windows::core::s;
-        let bytecode = crate::host::compile(UPSCALE_SOURCE, s!("main"), s!("cs_5_1"))
-            .unwrap_or_else(|e| panic!("plain upscale failed to compile: {e}"));
-        assert!(bytecode.len() > 64);
-        assert_eq!(CONSTANTS, 4, "the plain upscale passes four u32 constants");
-    }
-
-    #[test]
     fn all_sharpening_shader_variants_compile_cleanly() {
         use windows::core::s;
         for filter in [Mode::Rcas, Mode::Cas, Mode::Nis] {
@@ -1190,6 +1125,14 @@ mod tests {
         assert_eq!(source(Mode::Rcas, false, true), source(Mode::Rcas, false, false));
         assert_eq!(source(Mode::Cas, false, true), source(Mode::Cas, false, false));
         assert_eq!(source(Mode::Cas, true, true), source(Mode::Cas, true, false));
+    }
+
+    #[test]
+    fn an_idle_scratch_target_goes_only_after_the_idle_frames() {
+        assert!(!idle_since(0, 10_000), "never requested: nothing to trim");
+        assert!(!idle_since(100, 100 + IDLE_FRAMES), "still within the idle frames");
+        assert!(idle_since(100, 101 + IDLE_FRAMES));
+        assert!(!idle_since(500, 100), "a request newer than the frame read keeps it");
     }
 
     #[test]
@@ -1262,24 +1205,6 @@ mod tests {
         assert!(take_disabled_copy(&asked, &cache).is_none());
         asked.store(0, Release);
         drop(take_disabled_copy(&asked, &cache));
-        assert!(cache.lock().unwrap().is_none());
-        assert!(weak.upgrade().is_some());
-        drop(recorded);
-        assert!(weak.upgrade().is_none());
-    }
-
-    #[test]
-    fn scheduled_trim_drops_cached_scratch_even_while_strength_is_nonzero() {
-        use std::sync::Arc;
-
-        let recorded = Arc::new(1);
-        let weak = Arc::downgrade(&recorded);
-        let cache = Mutex::new(Some((recorded.clone(), Mode::Nis)));
-        schedule_trim();
-        assert!(TRIM_SCRATCH.load(Acquire));
-        trim_disabled();
-        assert!(!TRIM_SCRATCH.load(Relaxed));
-        drop(take_scheduled_copy(&cache));
         assert!(cache.lock().unwrap().is_none());
         assert!(weak.upgrade().is_some());
         drop(recorded);
@@ -1779,7 +1704,8 @@ mod tests {
                         s ^= s << 5;
                         s
                     };
-                    let sent_px: [u16; 4] = [0x3A00, 0x3400, 0x3800, 0x3C00];
+                    // Also used as a bright, flat NIS input (1000, 0.25, 0.5, 1).
+                    let sent_px: [u16; 4] = [0x63D0, 0x3400, 0x3800, 0x3C00];
                     for y in 0..tex_h {
                         for x in 0..tex_w {
                             let idx = y * tex_w + x;
@@ -1915,7 +1841,7 @@ mod tests {
             let mut ran_hdr_f16 = false;
 
             for (case_i, c) in cases.iter().enumerate() {
-                if !usable(&device, c.format, Mode::Rcas) {
+                if !usable_for(&device, c.format, Mode::Rcas) {
                     continue;
                 }
                 if c.format == DXGI_FORMAT_R32G32B32A32_FLOAT {
@@ -2022,6 +1948,39 @@ mod tests {
                 ]);
                 list.CopyTextureRegion(&copy_loc(&readback_ref, Some(footprint)), 0, 0, 0, &copy_loc(&dst_ref, None), None);
                 list.CopyTextureRegion(&copy_loc(&readback_tiled, Some(footprint)), 0, 0, 0, &copy_loc(&dst_tiled, None), None);
+
+                // Exercise the actual NIS bindings, tile count and clamp sampler
+                // on a flat field. Include the last partial tiles of a 65x33 HDR
+                // texture. Reuse the resources after the two RCAS copies above.
+                let nis_readback = if (c.format == DXGI_FORMAT_R16G16B16A16_FLOAT && c.tex_w == 65)
+                    || c.format == DXGI_FORMAT_R8G8B8A8_UNORM
+                {
+                    let pipeline = pass.pipeline(&device, Mode::Nis, c.hdr).expect("NIS pipeline");
+                    let root = pass.nis_root.get().unwrap().as_ref().unwrap();
+                    let config = nis_config(0.5, c.tex_w, c.tex_h, c.hdr);
+                    let full = Params { width: c.tex_w, height: c.tex_h, strength: 0.5, _pad: 0 };
+                    let readback = make_buffer(&device, D3D12_HEAP_TYPE_READBACK, buf_bytes as u64, D3D12_RESOURCE_STATE_COPY_DEST);
+                    let srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    let dst = D3D12_RESOURCE_STATE_COPY_DEST;
+                    let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    list.ResourceBarrier(&[
+                        crate::host::transition(&src_tex, srv, dst),
+                        crate::host::transition(&dst_ref, src, uav),
+                    ]);
+                    list.CopyTextureRegion(&copy_loc(&src_tex, None), 0, 0, 0, &copy_loc(&upload_sent, Some(footprint)), None);
+                    list.ResourceBarrier(&[crate::host::transition(&src_tex, dst, srv)]);
+                    pass.dispatch_filter(
+                        &device, &list, pipeline, &src_tex, &dst_ref, c.format, 4, &full, Some((root, &config)),
+                        #[cfg(feature = "replay")]
+                        None,
+                    );
+                    list.ResourceBarrier(&[crate::host::transition(&dst_ref, uav, src)]);
+                    list.CopyTextureRegion(&copy_loc(&readback, Some(footprint)), 0, 0, 0, &copy_loc(&dst_ref, None), None);
+                    Some(readback)
+                } else {
+                    None
+                };
                 list.Close().expect("close list");
 
                 queue.ExecuteCommandLists(&[Some(list.cast().expect("command list"))]);
@@ -2078,6 +2037,16 @@ mod tests {
 
                 readback_ref.Unmap(0, None);
                 readback_tiled.Unmap(0, None);
+                if let Some(readback) = nis_readback {
+                    let mut ptr = std::ptr::null_mut();
+                    readback.Map(0, None, Some(&mut ptr)).expect("map NIS readback");
+                    let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), buf_bytes);
+                    for y in 0..c.tex_h as usize {
+                        let row = y * row_pitch..y * row_pitch + row_bytes;
+                        assert_eq!(bytes[row.clone()], sentinel_bytes[row], "NIS flat field, row {y}, HDR {}", c.hdr);
+                    }
+                    readback.Unmap(0, None);
+                }
 
                 if let Some(messages) = &messages {
                     let mut errors = Vec::new();

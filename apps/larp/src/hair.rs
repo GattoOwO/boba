@@ -1,32 +1,20 @@
-//! Hair shadowed in the sun with the title's own `rt_local_shadows` at Low
-//! (`LARP_HAIR_SUN_SHADOW=1`, opt-in, off by default).
+//! Hair shadowed in the sun while the title's own ray-traced local shadows are at Low.
 //!
-//! Ported from VIctory Bogdy V2.7.0 (`apps/bogdy/src/hair.rs`, commit
-//! `2318db039f`, ByBogdy, GPL-3.0), originally from a GPL-3.0-or-later fork
-//! of `larp-frontier` (CuddlyBlanket, engine source v0.6.3, `e605cbd`).
-//! Adapted for VODKA to allow all GPU vendors when opted in; the title's
-//! build hash and exact 35-byte block are verified first so any other build
-//! is left untouched.
+//! The title sends a tile of the sun's shadows to its four hair programs
+//! (`CS_ShadowRenderTiledMiscHair*`) only where a box of type 4 lies, and the one box of that
+//! type is made around a character's hair (+0x3b14b9) when bit 28 of the hair's draw flags is
+//! set. The bit is put together at +0x3b10a5 from three bytes that +0x5b28110 sets once, at
+//! the start, and only where `rt_local_shadows` is above Low. At Low (the title's own)
+//! no box is made, the hair's tiles go through `CS_ShadowRenderTiledMiscAlpha`, and hair lit
+//! by the sun from behind or from the side glows through its whole volume.
 //!
-//! What the title does (image offsets). The sun's tiled shadows send a tile
-//! to the four hair programs (`CS_ShadowRenderTiledMiscHair*`) only when the
-//! tile classifier (`9991e29feaa26e3e`) gives it bit 0x8000, and it does so
-//! only for pixels inside a box of type 4 in the list the CPU hands it
-//! (`t1+2` boxes, `t1+3` types). The only box of type 4 is the one the
-//! strand-hair submit (+0x3b0180) adds around a character's hair
-//! (+0x3b14b9, `AddAABB(.., 2)`), when bit 28 of the hair's draw flags is
-//! set. That bit is composed at +0x3b10a5 from three bytes (+0x8d59c28,
-//! +0x8d59c29, +0x8d7aae0) that +0x5b28110 sets once, at boot, only when the
-//! settings' `rt_local_shadows` (+0x58c) is above Low. At Low no hair box
-//! is made, the hair's tiles go through `CS_ShadowRenderTiledMiscAlpha`, and
-//! hair lit by the sun from behind or beside glows through its whole volume.
+//! Here bit 28 is set whatever the three bytes say. The bytes stay as the title made them, so
+//! the ray-traced shadows of the local lights, which the same bytes turn on, are as they were.
+//! The list of boxes is bounded (+0x516e2d0 drops a box when it is full), so more boxes cannot
+//! run past its end. The title's bytes are compared first; another build is left alone.
+//! `LARP_HAIR_TILE_SHADOWS=0` leaves the title as it is.
 //!
-//! The patch: bit 28 is set whatever those bytes say. The three bytes stay
-//! as the title made them, so local lights' ray-traced shadows (which the
-//! same bytes turn on) are untouched. The box list is bounded (+0x516e2d0
-//! drops a box when the list is full), so more boxes cannot overrun it. Above
-//! Low at the start the title already makes the boxes and the patch changes
-//! nothing visible.
+//! From larp-more-better v0.8.1 (`apps/larp/src/hair.rs`, GPL-3.0-or-later).
 
 /// `cmp byte [rip+...], 0 ; je ; mov cl, [..c29] ; or cl, [..c28] ; mov eax, [rbp-10h] ;
 /// movzx ecx, cl ; and ecx, 1 ; shl ecx, 1Ch ; jmp +5`: bit 28 of the hair's draw flags from
@@ -38,7 +26,6 @@ const BIT28: [u8; 35] = [
     0x0d, 0x6e, 0x8b, 0x9a, 0x08, 0x8b, 0x45, 0xf0, 0x0f, 0xb6, 0xc9, 0x83, 0xe1, 0x01, 0xc1, 0xe1,
     0x1c, 0xeb, 0x05,
 ];
-
 /// `mov eax, [rbp-10h] ; mov ecx, 10000000h ; jmp +3b10cd ; nop5`: over the first fifteen
 /// bytes, the `cmp`, `je` and `mov cl` they replace, so whole instructions give way to whole
 /// instructions. The rest of the block is left in place, never reached.
@@ -46,14 +33,8 @@ const SET_BIT28: [u8; 15] = [
     0x8b, 0x45, 0xf0, 0xb9, 0x00, 0x00, 0x00, 0x10, 0xeb, 0x1e, 0x0f, 0x1f, 0x44, 0x00, 0x00,
 ];
 
-const SWITCH: &str = "LARP_HAIR_SUN_SHADOW";
-
-fn opt_in(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-}
-
-/// The image's bytes at `at`, if they match `bytes`.
-fn matches_bytes(base: usize, size: usize, at: usize, bytes: &[u8]) -> bool {
+/// The image's bytes at `at`, if they are `bytes`.
+fn matches(base: usize, size: usize, at: usize, bytes: &[u8]) -> bool {
     if at.checked_add(bytes.len()).is_none_or(|end| end > size) {
         return false;
     }
@@ -61,24 +42,31 @@ fn matches_bytes(base: usize, size: usize, at: usize, bytes: &[u8]) -> bool {
     unsafe { std::slice::from_raw_parts((base + at) as *const u8, bytes.len()) == bytes }
 }
 
-/// Applies the patch to the title image of `size` bytes at `base` when
-/// `LARP_HAIR_SUN_SHADOW` is `1`/`on`/`true`/`yes` and the retail build hash
-/// and bytes match. Call before the title runs.
-pub fn install(hash: &str, base: usize, size: usize) {
-    let asked = std::env::var(SWITCH).ok();
-    if !opt_in(asked.as_deref()) {
-        return;
+/// Applies the patch to the title image of `size` bytes at `base`, unless
+/// `LARP_HAIR_TILE_SHADOWS=off`. Call before the title runs.
+pub fn install(base: usize, size: usize) {
+    let mode = std::env::var("LARP_HAIR_TILE_SHADOWS").unwrap_or_default();
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "off" | "0" => tracing::info!(
+            "title patch: hair tile shadows left as the title has them (LARP_HAIR_TILE_SHADOWS=off)"
+        ),
+        "" | "on" | "1" => {
+            let msg = hair_tile_shadows(base, size);
+            tracing::info!("title patch: {msg}");
+        }
+        other => {
+            tracing::warn!(
+                "title patch: LARP_HAIR_TILE_SHADOWS={other} is not known (on, off); on"
+            );
+            let msg = hair_tile_shadows(base, size);
+            tracing::info!("title patch: {msg}");
+        }
     }
-    if larp_game::identify(hash).is_none() {
-        tracing::info!("title patch: hair sun shadows left out: unrecognized title build ({SWITCH})");
-        return;
-    }
-    tracing::info!("title patch: {}", hair_tile_shadows(base, size));
 }
 
 fn hair_tile_shadows(base: usize, size: usize) -> String {
-    if !matches_bytes(base, size, BIT28_AT, &BIT28) {
-        return "hair sun shadows left out: the title's bytes are not the ones expected (another build?)".into();
+    if !matches(base, size, BIT28_AT, &BIT28) {
+        return "hair tile shadows left out: the title's bytes are not the ones expected (another build?)".into();
     }
     // SAFETY: the start of a block of this image, compared above, that the title enters only at
     // its first byte (a `jmp` from +0x3b10a1 and the fall-through; nothing else in the image
@@ -88,24 +76,14 @@ fn hair_tile_shadows(base: usize, size: usize) -> String {
     if let Err(e) =
         unsafe { larp_loader::patch(base + BIT28_AT, &BIT28[..SET_BIT28.len()], &SET_BIT28) }
     {
-        return format!("hair sun shadows: title+{BIT28_AT:#x} not patched: {e}");
+        return format!("hair tile shadows: title+{BIT28_AT:#x} not patched: {e}");
     }
-    format!("hair in the sun's tiled shadows whatever rt_local_shadows is ({SWITCH})")
+    "hair in the hair tile shadows whatever rt_local_shadows is (LARP_HAIR_TILE_SHADOWS=off leaves it out)".into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn opt_in_is_off_unless_asked() {
-        for v in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("2")] {
-            assert!(!opt_in(v), "{v:?}");
-        }
-        for v in ["1", "on", "ON", " true ", "Yes"] {
-            assert!(opt_in(Some(v)), "{v:?}");
-        }
-    }
 
     #[test]
     fn the_jump_lands_where_the_block_ends() {

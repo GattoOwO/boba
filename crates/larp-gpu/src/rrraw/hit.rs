@@ -1,4 +1,3 @@
-// Ported from larp-more-better v0.8.1 (GPL-3.0-or-later); the raw reflections are Beer by Foxhound's.
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -39,30 +38,6 @@ impl Camera {
             *element = -*element;
         }
         Self { world_to_view, view_to_world, position, projection, jitter: [0.0; 2] }
-    }
-
-    /// From the title's camera matrix (rows right, up, back and position in the world) and a
-    /// projection without jitter that looks along -Z: for a frame whose evaluate is recorded
-    /// before its trace.
-    pub(crate) fn from_world(matrix: [[f32; 4]; 4], projection: [[f32; 4]; 4]) -> Option<Self> {
-        let axes: [[f32; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| matrix[r][c]));
-        let upright = (0..3).all(|r| (0..3).all(|s| {
-            let dot = (0..3).map(|c| axes[r][c] * axes[s][c]).sum::<f32>();
-            (dot - f32::from(u8::from(r == s))).abs() < 1e-3
-        }));
-        let position = [matrix[3][0], matrix[3][1], matrix[3][2]];
-        if !upright || !position.iter().chain(projection.iter().flatten()).all(|x| x.is_finite()) {
-            return None;
-        }
-        let whole = |at: &dyn Fn(usize, usize) -> f32| -> [[f32; 4]; 4] {
-            std::array::from_fn(|r| std::array::from_fn(|c| {
-                if r < 3 && c < 3 { at(r, c) } else { f32::from(u8::from(r == c)) }
-            }))
-        };
-        Some(Self {
-            world_to_view: whole(&|r, c| axes[c][r]), view_to_world: whole(&|r, c| axes[r][c]),
-            position, projection, jitter: [0.0; 2],
-        })
     }
 
     pub(in crate::rrraw) fn of_bytes(bytes: &[u8; 480]) -> Option<Self> {
@@ -263,15 +238,6 @@ enum Slot {
     Lost(u64),
 }
 
-fn reserve_mismatch_slot(slots: &mut [Slot]) -> Option<usize> {
-    let (index, state) = slots
-        .iter_mut()
-        .enumerate()
-        .find(|(_, slot)| matches!(slot, Slot::Free))?;
-    *state = Slot::Recording(None);
-    Some(index)
-}
-
 pub(super) struct MismatchRing {
     output: ID3D12Resource,
     readback: ID3D12Resource,
@@ -304,16 +270,15 @@ impl MismatchRing {
         })
     }
 
-    #[cfg(test)]
     pub(super) fn acquire(&self) -> Result<MismatchSlot<'_>, &'static str> {
-        self.try_acquire()
-            .ok_or("raw reflection stamp readback ring is full")
-    }
-
-    pub(super) fn try_acquire(&self) -> Option<MismatchSlot<'_>> {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let index = reserve_mismatch_slot(&mut slots[..])?;
-        Some(MismatchSlot {
+        let (index, state) = slots
+            .iter_mut()
+            .enumerate()
+            .find(|(_, s)| matches!(s, Slot::Free))
+            .ok_or("raw reflection stamp readback ring is full")?;
+        *state = Slot::Recording(None);
+        Ok(MismatchSlot {
             ring: self,
             index,
             submitted: false,
@@ -422,7 +387,7 @@ impl<'a> MismatchSlot<'a> {
         self.copy(list);
         self.ring.slots.lock().unwrap_or_else(|e| e.into_inner())[self.index] =
             Slot::Recording(Some(serial));
-        move |fence| self.submitted(serial, fence)
+        move |fence| self.submitted(super::state::submitted_stamp_serial(serial), fence)
     }
 }
 
@@ -543,10 +508,8 @@ pub(super) fn make_buffer(
             &mut resource,
         )
     }
-    .map_err(|_| "raw reflection buffer creation failed")?;
-    let resource: ID3D12Resource = resource.ok_or("raw reflection buffer creation returned no resource")?;
-    crate::hostmem::committed(crate::hostmem::Pool::RayReconstruction, &heap, &resource);
-    Ok(resource)
+    .map_err(|_| "raw reflection stamp buffer creation failed")?;
+    resource.ok_or("raw reflection stamp buffer creation returned no resource")
 }
 
 fn write<const N: usize>(
@@ -772,35 +735,6 @@ pub(crate) fn clear() {
 pub(super) mod tests {
     use super::*;
     use crate::rrraw::energy::tests::Fixture;
-
-    #[test]
-    fn the_title_camera_gives_the_camera_the_trace_does() {
-        // A quarter turn, so a transposed matrix would show.
-        let rows = [[0.0f32, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
-        let eye = [12.5f32, -34.25, 7.75];
-        let mut words = [0u32; 120];
-        for r in 0..3 {
-            for c in 0..3 {
-                words[r * 4 + c] = rows[c][r].to_bits();
-                words[32 + r * 4 + c] = rows[r][c].to_bits();
-            }
-            words[48 + r] = (-eye[r]).to_bits();
-        }
-        let projection = [[1.5, 0.0, 0.0, 0.0], [0.0, 2.5, 0.0, 0.0], [0.0, 0.0, 0.01, -1.0], [0.0, 0.0, 0.15, 0.0]];
-        for (at, value) in projection.iter().flatten().enumerate() {
-            words[16 + at] = f32::to_bits(*value);
-        }
-        (words[15], words[47]) = (1.0f32.to_bits(), 1.0f32.to_bits());
-        let mut bytes = [0u8; 480];
-        for (to, word) in bytes.chunks_exact_mut(4).zip(words) {
-            to.copy_from_slice(&word.to_le_bytes());
-        }
-        let row = |r: [f32; 3]| [r[0], r[1], r[2], 0.0];
-        let title = Camera::from_world([row(rows[0]), row(rows[1]), row(rows[2]), row(eye)], projection);
-        assert_eq!(title, Camera::of_bytes(&bytes));
-        assert!(title.is_some());
-        assert!(Camera::from_world([[0.0; 4]; 4], projection).is_none());
-    }
 
     pub(in crate::rrraw) fn camera_fixture() -> [u8; 480] {
         let mut words = [0u32; 120];
@@ -1110,17 +1044,5 @@ pub(super) mod tests {
             Some("raw reflection trace stamp is stale")
         );
         assert_eq!(mismatches.load(Ordering::Relaxed), 5);
-    }
-
-    #[test]
-    fn rrraw_stamp_ring_pressure_preserves_owned_slots() {
-        let mut slots = [Slot::Free; MISMATCH_SLOTS];
-        for index in 0..MISMATCH_SLOTS {
-            assert_eq!(reserve_mismatch_slot(&mut slots), Some(index));
-        }
-        assert_eq!(reserve_mismatch_slot(&mut slots), None);
-        assert!(slots.iter().all(|slot| matches!(slot, Slot::Recording(None))));
-        slots[3] = Slot::Free;
-        assert_eq!(reserve_mismatch_slot(&mut slots), Some(3));
     }
 }

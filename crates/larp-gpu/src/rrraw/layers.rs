@@ -1,4 +1,3 @@
-// Ported from larp-more-better v0.8.1 (GPL-3.0-or-later); the raw reflections are Beer by Foxhound's.
 use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_SHADER_RESOURCE_VIEW_DESC, ID3D12Resource};
@@ -176,7 +175,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (word == 0xffffffffu || (filled && count == 0u && (flags & 1u) != 0u)) return;
 
     float3 color = samples[id.xy].rgb;
-    if (!all(color > -65000.0 && color < 48.0)) color = 0.0;
+    // Only infinities and NaN are dropped: a daytime sky is brighter than 48 and has to stay lit.
+    if (!all(color > -65000.0 && color <= 65504.0)) color = 0.0;
     float scale = 1.0;
     if ((word & (1u << 31u)) != 0u) {
         uint tag = (word >> 24u) & 3u;
@@ -298,6 +298,51 @@ mod tests {
                 [sentinel, four_times_own, 0, own, sentinel]
             );
             assert_eq!(control.u32_words()[4], four_times_own);
+        }
+    }
+
+    #[test]
+    fn rrraw_layers_keep_a_bright_sky_and_drop_only_non_finite_samples() {
+        let size = [4, 1];
+        let mut f = Fixture::new();
+        let pass = f.pass(ROOT, PACKING, SOURCE);
+        // 32, 64, 32768 and infinity.
+        let samples = f.texture(
+            size,
+            DXGI_FORMAT_R11G11B10_FLOAT,
+            4,
+            &bytes_u32([5, 6, 15, 16].map(r11g11b10_power)),
+            READ,
+            false,
+        );
+        let owners = f.texture(
+            size,
+            DXGI_FORMAT_R32_UINT,
+            4,
+            &bytes_u32([0x80000000; 4]),
+            READ,
+            false,
+        );
+        let targets = std::array::from_fn(|_| {
+            f.texture(size, DXGI_FORMAT_R32_UINT, 4, &bytes_u32([u32::MAX; 4]), UAV, true)
+        });
+        let mut results = Vec::new();
+        for layer in [Layer::Water, Layer::Alpha] {
+            let inputs = Inputs {
+                samples: &samples,
+                sample_format: DXGI_FORMAT_R11G11B10_FLOAT,
+                sample_srv: None,
+                owners: &owners,
+                owner_srv: None,
+            };
+            let (reads, writes, words) =
+                bindings(layer, inputs, targets.each_ref().map(packed), size, 0x444, 1.0).unwrap();
+            f.dispatch(&pass, &reads, &writes, &words, [1, 1], OutputState::Uav);
+            results.push(targets.each_ref().map(|out| f.read(out, 4, UAV)));
+        }
+        f.run();
+        for read in results.iter().flatten() {
+            assert_eq!(read.u32_words(), [0xac020100, 0xb4020100, 0xfc020100, 0]);
         }
     }
 

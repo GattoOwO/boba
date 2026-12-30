@@ -9,7 +9,8 @@
 //!
 //! ```text
 //! <when> <what>
-//! <when>: <seconds>s since the process started | f<frame> (frames begun)
+//! <when>: <seconds>s since the process started | f<frame> (frames begun) |
+//!         +<seconds>s since the line was read
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
@@ -21,6 +22,10 @@
 //! RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK (any case). Each step happens
 //! once, at the first poll at or after its moment; steps due at the same
 //! poll happen in file order. A bad line refuses the whole script.
+//!
+//! Lines appended while the title runs are played too (whole lines only;
+//! an appended part with a bad line is left out), so a harness can start
+//! its `+` steps once it has seen the world loaded, however long that took.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -48,6 +53,9 @@ const BUTTONS: [(&str, u32); 14] = [
 ];
 
 const PRESS: Duration = Duration::from_millis(150);
+
+/// How often the script's file is looked at for appended lines.
+const LOOK: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum When {
@@ -91,8 +99,14 @@ impl fmt::Display for What {
     }
 }
 
-fn when(word: &str) -> Result<When, String> {
-    if let Some(frame) = word.strip_prefix('f') {
+/// `read` is when the line was read, from the process's start.
+fn when(word: &str, read: Duration) -> Result<When, String> {
+    if let Some(later) = word.strip_prefix('+') {
+        match when(later, Duration::ZERO)? {
+            When::Seconds(at) if !later.starts_with('+') => Ok(When::Seconds(read.saturating_add(at))),
+            _ => Err(format!("bad time `{word}`")),
+        }
+    } else if let Some(frame) = word.strip_prefix('f') {
         frame
             .parse()
             .map(When::Frame)
@@ -106,7 +120,7 @@ fn when(word: &str) -> Result<When, String> {
             .map(When::Seconds)
             .ok_or_else(|| format!("bad time `{word}`"))
     } else {
-        Err(format!("`{word}` is no time (`<seconds>s` or `f<frame>`)"))
+        Err(format!("`{word}` is no time (`<seconds>s`, `+<seconds>s` or `f<frame>`)"))
     }
 }
 
@@ -152,8 +166,9 @@ fn what(words: &[&str]) -> Result<What, String> {
     })
 }
 
-/// The steps of a script, or the first bad line (from 1) and what is wrong.
-fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
+/// The steps of a script read at `read`, or the first bad line (from 1) and
+/// what is wrong.
+fn parse(text: &str, read: Duration) -> Result<Vec<Step>, (usize, String)> {
     let mut steps = Vec::new();
     for (i, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default();
@@ -161,16 +176,28 @@ fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
         let Some((first, rest)) = words.split_first() else {
             continue;
         };
-        let step = when(first).and_then(|when| what(rest).map(|what| Step { when, what }));
+        let step = when(first, read).and_then(|when| what(rest).map(|what| Step { when, what }));
         steps.push(step.map_err(|e| (i + 1, e))?);
     }
     Ok(steps)
+}
+
+/// The whole lines of `text` after its first `from` bytes, and where they
+/// end. `None` when there are none yet.
+fn appended(text: &[u8], from: usize) -> Option<(&str, usize)> {
+    let rest = text.get(from..)?;
+    let end = rest.iter().rposition(|&b| b == b'\n')? + 1;
+    std::str::from_utf8(&rest[..end]).ok().map(|lines| (lines, from + end))
 }
 
 /// The host's input with the script's pad on host slot 0.
 struct Scripted {
     host: Box<dyn Source>,
     started: Instant,
+    path: std::path::PathBuf,
+    /// Bytes of the file played or pending, and when it is looked at next.
+    read: usize,
+    look: Instant,
     /// Steps still to happen, in file order.
     pending: Vec<Step>,
     buttons: u32,
@@ -181,6 +208,27 @@ struct Scripted {
 }
 
 impl Scripted {
+    /// Takes the lines appended to the file since the last look.
+    fn follow(&mut self, now: Instant) {
+        if now < self.look {
+            return;
+        }
+        self.look = now + LOOK;
+        if std::fs::metadata(&self.path).map_or(0, |m| m.len()) <= self.read as u64 {
+            return;
+        }
+        let Ok(text) = std::fs::read(&self.path) else { return };
+        let Some((lines, read)) = appended(&text, self.read) else { return };
+        self.read = read;
+        match parse(lines, now.saturating_duration_since(self.started)) {
+            Ok(steps) => {
+                tracing::info!(steps = steps.len(), "input script: appended steps taken");
+                self.pending.extend(steps);
+            }
+            Err((line, e)) => tracing::warn!(line, "input script: appended steps left out: {e}"),
+        }
+    }
+
     /// Brings the script up to now: releases first, so a press made in this
     /// poll is seen down by at least one reading.
     fn advance(&mut self) {
@@ -193,6 +241,7 @@ impl Scripted {
             }
             !due
         });
+        self.follow(now);
         if self.pending.is_empty() {
             return;
         }
@@ -317,9 +366,9 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             return host;
         }
     };
-    match parse(&text) {
+    let started = process_start();
+    match parse(&text, started.elapsed()) {
         Ok(steps) => {
-            let started = process_start();
             tracing::info!(
                 path = %path.display(),
                 steps = steps.len(),
@@ -329,6 +378,9 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             Box::new(Scripted {
                 host,
                 started,
+                path,
+                read: text.len(),
+                look: Instant::now(),
                 pending: steps,
                 buttons: 0,
                 releases: Vec::new(),
@@ -340,5 +392,28 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             tracing::warn!(path = %path.display(), line, "input script: refused, none is played: {e}");
             host
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn later_steps_count_from_when_they_are_read() {
+        let steps = parse("+1.5s press A\n2s down B\n", Duration::from_secs(60)).unwrap();
+        assert_eq!(steps[0].when, When::Seconds(Duration::from_millis(61_500)));
+        assert_eq!(steps[1].when, When::Seconds(Duration::from_secs(2)));
+        for bad in ["++1s", "+f3", "+", "+-1s"] {
+            assert!(when(bad, Duration::ZERO).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_whole_appended_lines_are_taken() {
+        let text = b"1s press A\n+0s press B\n+1s pre";
+        assert_eq!(appended(text, 11), Some(("+0s press B\n", 23)));
+        assert_eq!(appended(text, 23), None);
+        assert_eq!(appended(text, 99), None);
     }
 }

@@ -30,6 +30,9 @@ windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation
 [features]
 # The layer is a Tracy client (`docs` in `src/lib.rs`).
 tracy = ["dep:tracy-client", "dep:tracy-client-sys", "dep:windows-sys"]
+# Without a profiler: the zones that lasted long, one line each in the file
+# `LARP_SLOW_ZONES` names (`src/slow.rs`). `tracy` wins over it.
+slow = []
 
 [lints]
 workspace = true

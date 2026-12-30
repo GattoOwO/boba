@@ -1,5 +1,6 @@
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
 //! Optional mirrored borders for Latewarp. Adapted from tomk134's vodka-fw
-//! patch 1d559c9a (GPL-3.0-or-later), co-authored by Claude Fable 5.2.
+//! patch 1d559c9a (GPL-3.0-or-later).
 //! https://github.com/tomk134/vodka-fw/tree/02792df2492a711c77b4903384f251dcb30741f6
 //!
 //! A reflected edge supplies texture where the warp would repeat a single
@@ -242,6 +243,7 @@ impl Pass {
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
+            crate::hostmem::descriptor_heap(device, &heap);
             Ok(Self {
                 root,
                 pipeline,
@@ -480,6 +482,35 @@ fn trim_idle<T>(targets: &mut [Option<Arc<T>>]) -> bool {
     busy
 }
 
+impl super::WarpWork {
+    /// Run on the submit thread at frame origin. A recorded WarpWork owns its
+    /// output through the fence. Keep busy margin sets visible to target_slot
+    /// across rapid toggles, retrying until the last list releases its hold.
+    pub(crate) fn trim_disabled() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static TRIMMED: AtomicU64 = AtomicU64::new(0);
+        let generation = super::GENERATION.load(Ordering::Acquire);
+        if super::active() || TRIMMED.load(Ordering::Relaxed) == generation {
+            return;
+        }
+        let Some(engine) = super::ENGINE.get() else { return };
+        let output = {
+            // Avoid blocking on a warp. Retry at the next origin.
+            let Ok(mut engine) = engine.try_lock() else { return };
+            if super::active() || generation != super::GENERATION.load(Ordering::Acquire) {
+                return;
+            }
+            if !engine.margin.trim_idle_targets() {
+                TRIMMED.store(generation, Ordering::Relaxed);
+            }
+            engine.out_size = [0, 0];
+            engine.output.take()
+        };
+        drop(output);
+    }
+}
+
 impl Margin {
     fn disable(&mut self) {
         // No retry this session. Only in-flight guards need these now.
@@ -577,6 +608,7 @@ impl Margin {
                 inputs.depth_inverted,
                 &layout.camera(target),
                 &layout.camera(&inputs.view),
+                None, // Keep the four-matrix gather for mirrored margins.
             );
         if ok {
             targets.crop(list, output);

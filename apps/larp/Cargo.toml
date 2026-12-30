@@ -1,7 +1,7 @@
 [package]
 name = "larp"
-description = "BOBA - Command-line front end: inspect, census, convert, run."
-version = "1.1.2"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -23,18 +23,31 @@ larp-gpu.workspace = true
 mimalloc.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
-iced-x86.workspace = true
 memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
 larp-ultrawide.workspace = true
+larp-wide.workspace = true
+larp-modman.workspace = true
+larp-recomp.workspace = true
+# What converts the game's programs for the native version (feature `native-pack`).
+larp-pack = { workspace = true, optional = true }
 tracing.workspace = true
+# The native version's parts are carried deflated (`build.rs`, `src/native/parts.rs`).
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
 
-[dev-dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_Debug", "Win32_System_Memory", "Win32_System_Threading"] }
+[build-dependencies]
+blake3.workspace = true
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 
 [features]
+default = ["native-pack"]
+# A native start makes `render.pack` from the game's files. Without it, only a pack that
+# is there already is used (`src/native/making.rs`).
+native-pack = ["dep:larp-pack"]
 replay = ["larp-gpu/replay"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
@@ -49,12 +62,12 @@ diagnostics = [
 # thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
 # release and diag builds.
 tracy = ["larp-tracy/tracy"]
+# The same zones without a profiler: the slow ones as lines in the file
+# `LARP_SLOW_ZONES` names. Off in the release and diag builds.
+slow-zones = ["larp-tracy/slow"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
-# Periodically flush LLVM PGO counters during -Cprofile-generate training runs
-# (VODKA exits via TerminateProcess so atexit handlers do not run).
-pgo-flush = []
 
 [lints]
 workspace = true

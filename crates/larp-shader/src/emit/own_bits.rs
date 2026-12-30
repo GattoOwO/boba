@@ -37,6 +37,13 @@
 //! Anything else is refused there as before ("a wave reduction where not every lane runs") and
 //! left to the forms of the program in which every lane runs that code (`emit`'s retries: the
 //! skips left out, the branches around it taken wave-wide), where the halves do exchange.
+//!
+//! The thread's own bits alone are such a value too ([`find_alone`]). A wave that goes through
+//! the OR's bits together has a round for every bit any lane has, and in it only the lanes with
+//! that bit work; a lane alone goes through as many rounds as it has bits, and the lanes work at
+//! the same time, each at a bit of its own. That is less where the lanes' masks have little in
+//! common, and it asks more of the body: no step in it may ask another lane, which is at another
+//! bit then.
 
 use std::collections::{HashMap, HashSet};
 
@@ -57,6 +64,7 @@ const CROSS: Why = "a cross-lane step in a loop over a wave OR's bits outside th
 const EXIT: Why = "a loop over a wave OR's bits left another way";
 const STALE: Why = "a lane's own-bit test used outside its round";
 const MASK: Why = "a wave OR over a mask a running lane may be outside";
+const ALONE: Why = "a step between the lanes in a loop over a wave OR's bits";
 
 /// What [`find`] proved.
 #[derive(Debug, Default)]
@@ -66,6 +74,9 @@ pub(super) struct OwnBits {
     /// VGPR values of those loops that every lane of a host wave holds alike (the bits still
     /// to visit): a first-lane read of one is the lane's own value.
     pub alike: HashSet<Value>,
+    /// The blocks of the loops each lane goes through alone ([`find_alone`]; empty for
+    /// [`find`]): what a round makes of its bit is the lane's own there, not the wave's.
+    pub alone: HashSet<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,9 +354,91 @@ impl Ctx<'_> {
         }
     }
 
+    /// Whether instruction `i` of block `b` is a step between the lanes of the wave.
+    fn crosses(&self, b: usize, i: usize) -> bool {
+        let inst = &self.p.blocks[b].insts[i];
+        let name = inst.name();
+        name.starts_with("ds_swizzle")
+            || name.contains("permute")
+            || name.starts_with("v_mbcnt")
+            || name.contains("lane")
+            || matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some())
+            || super::lower::reads_mask_as_data(self.st, inst)
+            || self.sections[b].iter().any(|(&s, sec)| i >= s && i <= sec.end)
+    }
+
+    /// Whether `x` is a VGPR made lane by lane from scalars alone, with no old value kept
+    /// outside EXEC: lanes with the same scalars hold the same in it.
+    fn of_scalars(&self, x: Value) -> bool {
+        let (p, st) = (self.p, self.st);
+        let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+        let mut seen = HashSet::from([x]);
+        let mut work = vec![x];
+        while let Some(v) = work.pop() {
+            // (none for a join and for what the wave starts with)
+            let Some(&(b, i)) = self.def.get(&v) else {
+                return false;
+            };
+            let inst = self.inst((b, i));
+            let plain = matches!(&inst.fields, Fields::Valu(v)
+                if !v.src.iter().any(|o| matches!(o, Operand::Const(251..=254))));
+            if !plain || st.guards[b][i].is_some() || self.crosses(b, i) {
+                return false;
+            }
+            let ops = crate::ir::operand_reads(p, inst);
+            for &(r, w) in inst.reads.iter().filter(|r| ops.contains(&r.0)) {
+                match r {
+                    // (the lane runs it)
+                    Reg::S(c) if c == EXEC || c == EXEC + 1 => {}
+                    Reg::V(_) if seen.insert(w) => work.push(w),
+                    Reg::V(_) => {}
+                    _ if is_mask(w) => return false,
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether every lane may go through the loop `lp` ([`Self::site`]'s, which keeps `bits`
+    /// alike) alone: its rounds are at the lane's own bits then, and at one time the lanes are
+    /// at different ones. No step may ask the other lanes, but for a first-lane read the lowering
+    /// takes from the lane anyway (`own`), of the bits still to visit, or of a VGPR made lane by
+    /// lane from scalars alone: on the console every lane of the round holds the same, so the
+    /// lane's own is what it reads. The sources of these reads are returned.
+    fn alone(&self, lp: &[bool], bits: &[Value], own: &[Value]) -> Result<Vec<Value>, (usize, Why)> {
+        let (p, st) = (self.p, self.st);
+        let mut alike = Vec::new();
+        for b in (0..p.blocks.len()).filter(|&b| lp[b]) {
+            // a branch the wave takes together, or one that asks it whether a lane is left
+            if st.wide.contains(&b) || st.left.contains_key(&b) {
+                return Err((p.blocks[b].offset, ALONE));
+            }
+            for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                let at = self.at((b, i));
+                if matches!(inst.name(), "s_barrier" | "s_sendmsg" | "s_sendmsghalt")
+                    || inst.write(Reg::Scc).is_some_and(|w| st.scc_some.contains_key(&w) && self.live.contains(&w))
+                {
+                    return Err((at, ALONE));
+                }
+                if !self.crosses(b, i) {
+                    continue;
+                }
+                match args(inst)[..] {
+                    _ if inst.name() != "v_readfirstlane_b32" => return Err((at, ALONE)),
+                    _ if result(inst).is_some_and(|w| own.contains(&w)) => {}
+                    [Arg::Val(x)] if bits.contains(&x) || self.of_scalars(x) => alike.push(x),
+                    _ => return Err((at, ALONE)),
+                }
+            }
+        }
+        Ok(alike)
+    }
+
     /// One wave OR `t` of `x` over the lanes of `mask`, left by a section of block `sb`: the
-    /// VGPR values its loop keeps alike, or where and why it is not such a loop.
-    fn site(&self, sb: usize, t: Value, x: Value, mask: Value) -> Result<Vec<Value>, (usize, Why)> {
+    /// VGPR values its loop keeps alike and the loop's blocks, or where and why it is not such a
+    /// loop.
+    fn site(&self, sb: usize, t: Value, x: Value, mask: Value) -> Result<(Vec<Value>, Vec<bool>), (usize, Why)> {
         let p = self.p;
         let st = self.st;
         let n = p.blocks.len();
@@ -666,15 +759,7 @@ impl Ctx<'_> {
                 if effect(inst) {
                     return Err((self.at(u), EFFECT));
                 }
-                let name = inst.name();
-                let cross = name.starts_with("ds_swizzle")
-                    || name.contains("permute")
-                    || name.starts_with("v_mbcnt")
-                    || name.contains("lane")
-                    || matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some())
-                    || super::lower::reads_mask_as_data(st, inst)
-                    || self.sections[b].iter().any(|(&s, sec)| i >= s && i <= sec.end);
-                if cross {
+                if self.crosses(b, i) {
                     return Err((self.at(u), CROSS));
                 }
                 if used(p, st, b, i).iter().any(|v| rem.contains(v)) {
@@ -736,13 +821,24 @@ impl Ctx<'_> {
                 }
             }
         }
-        Ok(alike)
+        Ok((alike, lp))
     }
 }
 
 /// The wave ORs of `p` that only steer a loop over each lane's own bits (see the module
 /// notes).
 pub(super) fn find(p: &Program, st: &Structured) -> OwnBits {
+    search(p, st, None)
+}
+
+/// Those of them whose loop each lane can go through alone, at its own bits: the OR is the
+/// lane's own mask then. `own`: the first-lane reads the lowering takes from the lane
+/// (`resource::Waterfall`).
+pub(super) fn find_alone(p: &Program, st: &Structured, own: &[Value]) -> OwnBits {
+    search(p, st, Some(own))
+}
+
+fn search(p: &Program, st: &Structured, alone: Option<&[Value]>) -> OwnBits {
     let mut out = OwnBits::default();
     let mut ctx: Option<Ctx> = None;
     for b in 0..p.blocks.len() {
@@ -763,7 +859,14 @@ pub(super) fn find(p: &Program, st: &Structured) -> OwnBits {
                 if ctx.users.get(&t).is_none_or(|us| us.iter().all(inside)) {
                     continue;
                 }
-                if let Ok(alike) = ctx.site(b, t, x, mask) {
+                let found = ctx.site(b, t, x, mask).and_then(|(mut alike, lp)| {
+                    if let Some(own) = alone {
+                        alike.extend(ctx.alone(&lp, &alike, own)?);
+                        out.alone.extend((0..lp.len()).filter(|&b| lp[b]));
+                    }
+                    Ok(alike)
+                });
+                if let Ok(alike) = found {
                     out.totals.insert(t);
                     out.alike.extend(alike);
                 }
@@ -771,4 +874,145 @@ pub(super) fn find(p: &Program, st: &Structured) -> OwnBits {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::by_hash::{Lowering, enter_lowering};
+    use crate::emit::lower::{self, int_image_load_tests::dxil_names};
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    /// The body of a light only adds its number to `v3`: `v_add_nc_u32 v3, s2, v3`.
+    const PLAIN: &[u32] = &[0x4A06_0602];
+    /// What a first-lane read takes is made of the light's scalars: `v_mov_b32 v5, s2`,
+    /// `v_add_nc_u32 v5, s48, v5`, `v_readfirstlane_b32 s20, v5`, `v_add_nc_u32 v3, s20, v3`.
+    const OF_SCALARS: &[u32] = &[0x7E0A_0202, 0x4A0A_0A30, 0x7E28_0505, 0x4A06_0614];
+
+    /// The title's light loop as 5a51983c7d66607b has it at 0xc0b0, over the masks `v0` of a wave
+    /// of 32: their OR to `s3`, then a round for each bit, `body` where the lane has it (`s2` the
+    /// bit's number, `s48` the bit). Its `v3` is stored in the end.
+    fn light_loop(body: &[u32]) -> NativeProgram {
+        let n = body.len() as u32;
+        let mut words = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xBED8_037E, // s_mov_b32 s88, exec_lo
+            0x7E6E_0300, // v_mov_b32 v55, v0
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0xBE82_3DC1, 0x8703_0258, 0xD501_0001, 0x000E_6E80, 0x3802_02E9, 0xDE54_C101, 0x3802_02E9,
+            0x9360_1201, 0x3802_02E9, 0x0009_2401, 0x3802_02FA, 0xFF09_4001, 0xD778_0002, 0x0201_0101,
+            0x3802_0302, 0xD760_0003, 0x0001_0101, 0xBEFE_0302, // the OR of v55 to s3
+            0xBF06_8003, // s_cmp_eq_u32 s3, 0
+            0xBF85_0000 | (n + 15), // s_cbranch_scc1 end
+            0x7E70_0203, // v_mov_b32 v56, s3
+            0xBF82_0001, // s_branch round
+            0x7E70_0202, // next: v_mov_b32 v56, s2
+            0x7E5E_0538, // round: v_readfirstlane_b32 s47, v56
+            0xBEB1_037E, // s_mov_b32 s49, exec_lo
+            0xBE82_132F, // s_ff1_i32_b32 s2, s47
+            0x8703_9F02, // s_and_b32 s3, s2, 31
+            0x8F30_0381, // s_lshl_b32 s48, 1, s3
+            0x3670_6E30, // v_and_b32 v56, s48, v55
+            0x7DAA_7080, // v_cmpx_ne_u32 exec_lo, 0, v56
+            0xBF88_0000 | n, // s_cbranch_execz skip
+        ];
+        words.extend_from_slice(body);
+        words.extend([
+            0xBEFE_0331, // skip: s_mov_b32 exec_lo, s49
+            0x8902_2F30, // s_xor_b32 s2, s48, s47
+            0xBF06_302F, // s_cmp_eq_u32 s47, s48
+            0xBF84_0000 | (0x1_0000 - (n + 13)), // s_cbranch_scc0 next
+            0xE070_0000, 0x8002_0300, // end: buffer_store_dword v3, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ]);
+        let table = |user_data: u8, dwords: u32| RootParam {
+            root: if dwords == 0 { RootType::Table } else { RootType::Constants },
+            table_offset_dwords: 0,
+            sgprs: dwords.max(1),
+            base_register: 0,
+            user_data,
+            slot: u8::from(dwords == 0),
+        };
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 64,
+            layout: vec![table(0, 4), table(4, 0)],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    fn found(body: &[u32]) -> (OwnBits, OwnBits, usize) {
+        let native = light_loop(body);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        (find(&p, &st), find_alone(&p, &st, &[]), p.blocks.len())
+    }
+
+    #[test]
+    fn a_light_loop_can_be_gone_through_alone_unless_its_body_asks_another_lane() {
+        for body in [PLAIN, OF_SCALARS] {
+            let (together, alone, blocks) = found(body);
+            assert_eq!((together.totals.len(), together.alone.len()), (1, 0));
+            assert_eq!(alone.totals, together.totals);
+            // the round, the body and the way to the next round; not what is before or after
+            assert!(!alone.alone.is_empty() && alone.alone.len() < blocks);
+            assert!(!alone.alone.contains(&0) && !alone.alone.contains(&(blocks - 1)));
+            assert!(alone.alike.is_superset(&together.alike));
+        }
+        // the register made of scalars counts as the same in every lane, no other does
+        assert_eq!(found(OF_SCALARS).1.alike.len(), found(PLAIN).1.alike.len() + 1);
+        for body in [
+            &[0x7E28_0500, 0x4A06_0614][..], // v_readfirstlane_b32 s20, v0: the lane's own number
+            &[0xD765_0005, 0x0001_00C1, 0x4A06_0705], // v_mbcnt_lo_u32_b32 v5, -1, 0
+            &[0xBF8A_0000], // s_barrier
+        ] {
+            let alone = found(body).1;
+            assert!(alone.totals.is_empty() && alone.alike.is_empty() && alone.alone.is_empty(), "{body:x?}");
+        }
+    }
+
+    #[test]
+    fn a_lane_alone_needs_no_wave_operation() {
+        let native = light_loop(OF_SCALARS);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let wave_ops = |own_walks| {
+            let _rule = enter_lowering(Lowering { own_walks, ..Lowering::default() });
+            let shader = lower::lower(&lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            });
+            let names = dxil_names(&shader.unwrap().dxil);
+            // (a lane may ask for its own number)
+            let asks = |n: &String| n.starts_with("dx.op.wave") && n != "dx.op.waveGetLaneIndex";
+            names.into_iter().filter(asks).collect::<Vec<_>>()
+        };
+        assert!(wave_ops(false).iter().any(|n| n.starts_with("dx.op.waveActiveBit")), "{:?}", wave_ops(false));
+        assert_eq!(wave_ops(true), [] as [String; 0]);
+    }
 }

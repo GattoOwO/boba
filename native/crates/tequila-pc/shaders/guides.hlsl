@@ -1,0 +1,562 @@
+// What DLSS wants to know of a picture to take the noise out of its rays, made of the engine's own targets (src/render/rr.rs).
+// From Tequila's crates/larp-gpu/src/rr/convert.rs and rrdecode.rs, parts of them after larp-more-better v0.6.3 and NEAT v0.2.0 (GPL-3.0-or-later).
+//
+// Build: dxc -T cs_6_0 -E main -Fo guides.dxil guides.hlsl
+//
+// EnvBRDFApprox2 is the one NVIDIA's guide for it gives (after Ray Tracing Gems, chapter 32).
+// Surface capture, signed distances and virtual-image motion adapted from VK v0.9.2 (GPL-3.0-or-later).
+#define KEEP_WATER (1u << 13)
+#define WATER (1u << 14)
+#define KEEP_RAYS (1u << 15)
+#define SCENE_RAYS (1u << 16)
+#define WATER_RAYS (1u << 17)
+#define MOTION (1u << 18)
+#define OBJECTS (1u << 19)
+#define MISS 65504.0
+#define LARP_SKY_HIT 64.0
+#define LARP_ROUGH_CUTOFF 0.48
+#define LARP_FADE_START 0.36
+// Between these the engine itself goes from tracing every pixel to tracing none (its High quality; see TRACED_REACH in rr.rs).
+#define LARP_TRACED_CUTOFF 0.75
+#define LARP_TRACED_START 0.5
+#define LARP_MIN_HIT 0.12
+#define LARP_DEPTH_EDGE 0.04
+#define LARP_DEPTH_EDGE_MIN 0.08
+#define SKIP_HIT (1u << 6)
+#define ROUGH_IN_NORMAL (1u << 7)
+#define FIREFLY_BIAS_FIX (1u << 8)
+#define TRACED_REACH (1u << 9)
+#define RAW_RAYS (1u << 11)
+#define UNTRACED (1u << 12)
+
+// How rough a surface may be to have its distance whole (x), and at all (y). Set at the start of `main`.
+static float2 larp_reach = float2(LARP_FADE_START, LARP_ROUGH_CUTOFF);
+
+float larp_valid(float value, float fallback)
+{
+    return isfinite(value) && value >= 0.0 ? value : fallback;
+}
+
+float3 larp_valid3(float3 v)
+{
+    return float3(larp_valid(v.x, 0.0), larp_valid(v.y, 0.0), larp_valid(v.z, 0.0));
+}
+
+float larp_linear_depth(float d, bool inverted, float near_plane, float far_plane)
+{
+    float rz = inverted ? d : 1.0 - d;
+    if (!(rz > 1e-6) || !isfinite(rz))
+        return 0.0;
+    return (near_plane * far_plane) / (near_plane + rz * (far_plane - near_plane));
+}
+
+// The hit distance at `id` of a `size` scene of roughness `rough` (see `crate::rrdecode`).
+float larp_hit_distance(Texture2D<float> hit_tex, Texture2D<float> depth_tex, uint2 id, uint2 size, uint2 hit_size,
+    float rough, bool has_hit, bool has_depth, bool inverted, float near_plane, float far_plane)
+{
+    float hit = LARP_SKY_HIT;
+    if (!has_hit || !(rough < larp_reach.y) || hit_size.x == 0u || hit_size.y == 0u)
+        return hit;
+    int2 hit_max = int2(int(hit_size.x) - 1, int(hit_size.y) - 1);
+    int2 full_max = int2(int(size.x) - 1, int(size.y) - 1);
+    float2 uv = (float2(id) + 0.5) / float2(size);
+    int2 hc = clamp(int2(floor(uv * float2(hit_size))), int2(0, 0), hit_max);
+    float zc = has_depth ? larp_linear_depth(depth_tex[id], inverted, near_plane, far_plane) : 0.0;
+    float eps = zc > 0.0 ? max(zc * LARP_DEPTH_EDGE, LARP_DEPTH_EDGE_MIN) : 1e9;
+    float inv_sum = 0.0;
+    float w_sum = 0.0;
+    [unroll] for (int dy = -2; dy <= 2; ++dy)
+    {
+        [unroll] for (int dx = -2; dx <= 2; ++dx)
+        {
+            int2 q = clamp(hc + int2(dx, dy), int2(0, 0), hit_max);
+            float raw = hit_tex.Load(int3(q, 0));
+            float d = abs(raw);
+            if (!isfinite(raw) || d <= 0.001)
+                continue;
+            float w = (dx == 0 && dy == 0) ? 3.0 : 1.0 / (1.0 + 0.5 * float(dx * dx + dy * dy));
+            if (has_depth && zc > 0.0 && (dx != 0 || dy != 0))
+            {
+                int2 dq = clamp(int2(((2u * uint2(q) + 1u) * size - 1u) / (2u * hit_size)), int2(0, 0), full_max);
+                float zq = larp_linear_depth(depth_tex.Load(int3(dq, 0)), inverted, near_plane, far_plane);
+                if (zq <= 0.0 || abs(zq - zc) > eps)
+                    continue;
+            }
+            inv_sum += w / clamp(d, LARP_MIN_HIT, LARP_SKY_HIT);
+            w_sum += w;
+        }
+    }
+    if (inv_sum > 0.0)
+        hit = lerp(LARP_SKY_HIT, clamp(w_sum / inv_sum, LARP_MIN_HIT, LARP_SKY_HIT),
+            saturate((larp_reach.y - rough) / (larp_reach.y - larp_reach.x)));
+    return hit;
+}
+
+// `larp_hit_distance` of a scene with two texels to one of the snapshot each way (keep the two alike).
+// The texels it reads around the pixels of an 8x8 group are 8x8 in all: each thread reads one for the group.
+groupshared float2 larp_taps[64]; // the hit distance (0: does not count) and the linear depth there
+groupshared uint larp_glossy; // whether a pixel of the group takes them
+
+float2 larp_tap(Texture2D<float> hit_tex, Texture2D<float> depth_tex, int2 q, uint2 hit_size,
+    bool has_depth, bool inverted, float near_plane, float far_plane)
+{
+    q = clamp(q, int2(0, 0), int2(int(hit_size.x) - 1, int(hit_size.y) - 1));
+    float raw = hit_tex.Load(int3(q, 0));
+    float d = abs(raw);
+    float z = 0.0;
+    [branch] if (has_depth)
+        z = larp_linear_depth(depth_tex.Load(int3(2 * q, 0)), inverted, near_plane, far_plane);
+    return float2(!isfinite(raw) || d <= 0.001 ? 0.0 : d, z);
+}
+
+// The hit distance of the pixel at `at` in its group, `zc` its linear depth.
+float larp_hit_shared(uint2 at, float zc, float rough, bool has_depth)
+{
+    float hit = LARP_SKY_HIT;
+    if (!(rough < larp_reach.y))
+        return hit;
+    int2 hc = int2(at / 2u) + 2;
+    bool edges = has_depth && zc > 0.0;
+    float eps = zc > 0.0 ? max(zc * LARP_DEPTH_EDGE, LARP_DEPTH_EDGE_MIN) : 1e9;
+    float inv_sum = 0.0;
+    float w_sum = 0.0;
+    [unroll] for (int dy = -2; dy <= 2; ++dy)
+    {
+        [unroll] for (int dx = -2; dx <= 2; ++dx)
+        {
+            float2 tap = larp_taps[(hc.y + dy) * 8 + hc.x + dx];
+            bool centre = dx == 0 && dy == 0;
+            float w = centre ? 3.0 : 1.0 / (1.0 + 0.5 * float(dx * dx + dy * dy));
+            bool other = !centre && edges && (tap.y <= 0.0 || abs(tap.y - zc) > eps);
+            w = tap.x == 0.0 || other ? 0.0 : w;
+            inv_sum += w / clamp(tap.x, LARP_MIN_HIT, LARP_SKY_HIT);
+            w_sum += w;
+        }
+    }
+    if (inv_sum > 0.0)
+        hit = lerp(LARP_SKY_HIT, clamp(w_sum / inv_sum, LARP_MIN_HIT, LARP_SKY_HIT),
+            saturate((larp_reach.y - rough) / (larp_reach.y - larp_reach.x)));
+    return hit;
+}
+
+cbuffer Constants : register(b0) {
+    uint width;
+    uint height;
+    float nov;
+    uint camera;
+    float3 right;
+    float scale_x;
+    float3 up;
+    float scale_y;
+    float3 back;
+    // bit 0: how far mirrored light went is bound; 1: the mask is made; 2: depth; 3: depth inverted; 4: the engine's mask; 5: its mask of what is
+    // seen through; 6: raw rays supply the distance; 7: t1 and t2 are identical; 8: protect rough reflections; 9: distances reach as far as
+    // the engine traces; 10: half-size hit input; 11: the picture has raw rays; 12: fill untraced raw hits here
+    uint flags;
+    uint hit_width;
+    uint hit_height;
+    float near_plane;
+    float far_plane;
+    uint stamp;
+    uint turn;
+    float2 pixel_scale;
+    float2 old_lens;
+    float2 depth_ab;
+    float4 old_right;
+    float4 old_up;
+    float4 old_back;
+};
+Texture2D<float4> albedo_in : register(t0);
+Texture2D<float4> normals_in : register(t1);
+Texture2D<float4> rough_in : register(t2);
+Texture2D<float4> specular_in : register(t3);
+// The active region of the reflections' hit distance (src/render/rr_hit.rs), signed metres in red.
+Texture2D<float> hit_in : register(t4);
+Texture2D<float4> color_in : register(t5);
+Texture2D<float> depth_in : register(t6);
+Texture2D<float> reactive_in : register(t7);
+Texture2D<float> transparency_in : register(t8);
+Texture2D<float4> water_in : register(t9);
+Texture2D<float> water_depth_in : register(t10);
+Texture2D<float> water_hit_in : register(t11);
+Texture2D<float4> scene_grid : register(t12);
+Texture2D<float4> water_grid : register(t13);
+// t14 is the title's frame constants during capture and its three hit
+// words per pixel during object motion. t15 is the compact displacement table.
+ByteAddressBuffer frame_in : register(t14);
+ByteAddressBuffer instance_pairs : register(t15);
+// Auxiliary dispatches reuse u0 for the surface, ray grid or specular motion, and u3 for depth or signed metres.
+RWTexture2D<float4> albedo_out : register(u0);
+RWTexture2D<float4> specular_out : register(u1);
+RWTexture2D<float4> normals_out : register(u2);
+RWTexture2D<float> hit_out : register(u3);
+RWTexture2D<unorm float> reactive_out : register(u4);
+
+float3 oct24(float3 gba) {
+    uint3 b = (uint3)round(saturate(gba) * 255.0);
+    uint p = b.x | (b.y << 8) | (b.z << 16);
+    float2 e = float2((float)(p & 0xfff), (float)((p >> 12) & 0xfff)) / 2047.5 - 1.0;
+    float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
+    float t = saturate(-n.z);
+    n.x -= n.x >= 0.0 ? t : -t;
+    n.y -= n.y >= 0.0 ? t : -t;
+    return n;
+}
+
+float3 EnvBRDFApprox2(float3 SpecularColor, float alpha, float NoV) {
+    NoV = saturate(abs(NoV));
+    float4 X;
+    X.x = 1.f;
+    X.y = NoV;
+    X.z = NoV * NoV;
+    X.w = NoV * X.z;
+    float4 Y;
+    Y.x = 1.f;
+    Y.y = alpha;
+    Y.z = alpha * alpha;
+    Y.w = alpha * Y.z;
+    float2x2 M1 = float2x2(0.99044f, -1.28514f, 1.29678f, -0.755907f);
+    float3x3 M2 = float3x3(1.f, 2.92338f, 59.4188f, 20.3225f, -27.0302f, 222.592f, 121.563f, 626.13f, 316.627f);
+    float2x2 M3 = float2x2(0.0365463f, 3.32707f, 9.0632f, -9.04756f);
+    float3x3 M4 = float3x3(1.f, 3.59685f, -1.36772f, 9.04401f, -16.3174f, 9.22949f, 5.56589f, 19.7886f, -20.2123f);
+    float bias = dot(mul(M1, X.xy), Y.xy) * rcp(dot(mul(M2, X.xyw), Y.xyw));
+    float scale = dot(mul(M3, X.xy), Y.xy) * rcp(dot(mul(M4, X.xzw), Y.xyw));
+    bias *= saturate(SpecularColor.g * 50);
+    return mad(SpecularColor, max(0, scale), max(0, bias));
+}
+
+// N.V at `pixel`, from the camera if there is one.
+float view_angle(uint2 pixel, float3 n) {
+    float n_dot_v = nov;
+    if (camera != 0) {
+        float2 ndc = float2(((float)pixel.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)pixel.y + 0.5) / height * 2.0);
+        float3 ray = normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
+        n_dot_v = dot(n, -ray);
+    }
+    return n_dot_v;
+}
+
+void write_bias(uint2 pixel, float roughness) {
+    float bias;
+    if ((flags & 16u) != 0u) {
+        bias = saturate(larp_valid(reactive_in[pixel], 0.0));
+    } else {
+        float3 c = color_in[pixel].rgb;
+        float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
+        float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
+        bias = saturate((luma - 4.0) / 12.0) * 0.85;
+        // A bright single ray is weak evidence of a changing pixel. Fade
+        // out that guess towards rough surfaces. Sky has no surface.
+        if ((flags & FIREFLY_BIAS_FIX) != 0u && roughness <= 1.0) {
+            // With raw rays a smooth surface is as noisy: a spark that forgets the
+            // frames before it glimmers, on paint more than anywhere.
+            bias *= (flags & RAW_RAYS) != 0u ? 0.0 : 1.0 - smoothstep(0.0, LARP_ROUGH_CUTOFF, roughness);
+        }
+    }
+    // Real particle, glass and reactive weights always take precedence.
+    if ((flags & 32u) != 0u) {
+        bias = max(bias, saturate(larp_valid(transparency_in[pixel], 0.0)));
+    }
+    reactive_out[pixel] = bias;
+}
+
+// Preserve only the active corner. The title writes its size on the GPU.
+void capture(uint2 p) {
+    if ((flags & KEEP_WATER) != 0u) {
+        float4 water = water_in[p];
+        uint bits = uint(round(saturate(water.a) * 255.0)) & 63u;
+        albedo_out[p] = float4(water.rgb, float(bits | (turn << 6)) / 255.0);
+        hit_out[p] = water_depth_in[p];
+        return;
+    }
+    float2 traced = asfloat(frame_in.Load2(0));
+    uint2 extent = uint2(width, height);
+    uint2 grid = uint2(round(clamp(traced, 0.0, 16384.0)));
+    bool valid = all(isfinite(traced)) && all(grid > 0u) && all(grid <= uint2(hit_width, hit_height))
+        && (all(grid == extent) || all(grid == extent / 2) || all(grid == (extent + 1) / 2));
+    if (all(p == 0u)) albedo_out[p] = float4(valid ? grid : uint2(0, 0), stamp, 0);
+    if (valid && all(p < grid)) {
+        float d = hit_in[p];
+        hit_out[p] = !isfinite(d) ? 0.0 : (d < 0.0 ? MISS : min(d, MISS));
+    }
+}
+
+// Repair untraced pixels in ray space. Negative rays were sky misses, never nearby hits.
+float resolved(Texture2D<float> rays, float4 info, uint2 p) {
+    if (info.z != float(stamp) || any(info.xy <= 0.0)) return 0.0;
+    int2 grid = int2(info.xy);
+    int2 center = int2(p * uint2(grid) / uint2(width, height));
+    float d = rays[center];
+    if (d != 0.0) return d;
+    static const int2 offsets[8] = {
+        int2(-1,0), int2(1,0), int2(0,-1), int2(0,1),
+        int2(-1,-1), int2(1,-1), int2(-1,1), int2(1,1)
+    };
+    [loop] for (uint i = 0; i < 8; ++i) {
+        int2 q = center + offsets[i];
+        if (any(q < 0) || any(q >= grid)) continue;
+        d = rays[q];
+        if (d != 0.0) return d;
+    }
+    return 0.0;
+}
+
+// Reversed depth. The upper two alpha bits identify the prepass that wrote this texel.
+bool water_at(uint2 p, float behind, out float4 texel, out float depth) {
+    texel = water_in[p];
+    depth = water_depth_in[p];
+    uint bits = uint(round(saturate(texel.a) * 255.0));
+    texel.a = float(bits & 63u) / 63.0;
+    return (bits >> 6) == turn && any(texel.rgb) && texel.a > 0.0
+        && depth > 0.0 && depth <= 1.0 && behind >= 0.0 && depth >= behind * 0.999;
+}
+
+float surface_z(uint2 p, out bool wet) {
+    float d = depth_in[p];
+    wet = false;
+    [branch] if ((flags & WATER) != 0u) {
+        float4 texel;
+        float w;
+        wet = water_at(p, d, texel, w);
+        if (wet) d = w;
+    }
+    return d > 0.0 && d <= 1.0 ? depth_ab.y / (d + depth_ab.x) : 0.0;
+}
+
+// MOTION reads the completed normal and hit guides through t1 and t4, and title vectors through t0.
+bool project(float3 ray, float k, float2 ndc, out float2 pixels) {
+    float4 v = float4(ray, k);
+    float3 prev = float3(dot(old_right, v), dot(old_up, v), dot(old_back, v));
+    pixels = 0.0;
+    if (!(prev.z < -0.0001)) return false;
+    pixels = (prev.xy * old_lens / -prev.z - ndc) * float2(0.5, -0.5) * float2(width, height);
+    return all(isfinite(pixels));
+}
+
+// One 12x12 tile supplies all 64 overlapping 5x5 footprints. Negative Z marks water.
+// Out-of-range Texture2D loads return zero, including the halo of a partial group.
+groupshared float4 motion_normals[144];
+groupshared float2 motion_depths[144];
+
+void load_motion(uint2 group, uint index) {
+    [loop] for (uint i = index; i < 144; i += 64) {
+        uint2 q = group * 8 + uint2(i % 12, i / 12) - 2;
+        float4 nr = normals_in[q];
+        float d = hit_in[q];
+        float z = 0.0;
+        [branch] if (d > 0.0 && isfinite(d) && nr.a < 0.65 && dot(nr.xyz, nr.xyz) >= 0.5) {
+            bool wet;
+            z = surface_z(q, wet);
+            z = z > 0.0 && isfinite(z) ? (wet ? -z : z) : 0.0;
+        }
+        motion_normals[i] = nr;
+        motion_depths[i] = float2(z, d);
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
+// Opaque near-TLAS hits only. Water has a separate trace, and a neighbour's
+// repaired distance cannot supply a missing hit index. Adapted from Darner's
+// rr_motion.hlsl (PengVIn, GPL-3.0-or-later).
+float3 object_motion(uint2 p, float3 ray, float z, float d, float3 normal) {
+    uint2 hit = frame_in.Load2(12 * (p.y * width + p.x) + 4);
+    uint instance = hit.x >> 17;
+    if ((hit.y & 0xa0000000) != 0x80000000 || instance >= instance_pairs.Load(0)) return 0;
+    uint offset = 16 + 48 * instance;
+    float4 x = asfloat(instance_pairs.Load4(offset));
+    float4 y = asfloat(instance_pairs.Load4(offset + 16));
+    float4 w = asfloat(instance_pairs.Load4(offset + 32));
+    [branch] if (!any(x) && !any(y) && !any(w)) return 0;
+    normal = normalize(normal);
+    float3x3 to_view = float3x3(right, up, back);
+    float3 direction = mul(ray, to_view);
+    if (dot(direction, normal) >= 0.0) return 0;
+    float4 position = float4(direction * z + reflect(normalize(direction), normal) * d, 1);
+    float3 shift = float3(dot(x, position), dot(y, position), dot(w, position));
+    float reach = length(shift);
+    if (!(reach > 1e-4 * (1.0 + length(position.xyz)) && reach <= 4.0)) return 0;
+    return mul(to_view, reflect(shift, normal));
+}
+
+float2 reflected(uint2 p, uint2 at) {
+    float2 surface = albedo_in[p].xy;
+    if (!all(isfinite(surface)) || any(abs(surface) > MISS)) return 0.0;
+    int center = (at.y + 2) * 12 + at.x + 2;
+    float4 nr = motion_normals[center];
+    float2 tap = motion_depths[center];
+    float z = abs(tap.x);
+    float d = tap.y;
+    bool wet = tap.x < 0.0;
+    if (z == 0.0 || (flags & (wet ? WATER_RAYS : SCENE_RAYS)) == 0u) return surface;
+    float2 ndc = (float2(p) + 0.5) / float2(width, height) * float2(2, -2) + float2(-1, 1);
+    float3 ray = float3(ndc / float2(scale_x, scale_y), -1.0);
+    float fallback = saturate((nr.a - 0.45) / 0.20);
+    // A moving reflector or glass needs the title vector. On water that vector describes the ground.
+    if (!wet) {
+        float2 rigid;
+        if (transparency_in[p] > 0.1 || !project(ray, rcp(z), ndc, rigid)) return surface;
+        fallback = max(fallback, smoothstep(0.75, 1.25, length(rigid - surface * pixel_scale)));
+        if (fallback >= 1.0) return surface;
+    }
+    // Average inverse virtual depth only over the same surface. Sky translates by zero.
+    float inv_length = rsqrt(dot(ray, ray));
+    float sum = d >= MISS ? 0.0 : rcp(z + d * inv_length);
+    float count = 1.0;
+    [loop] for (int y = -2; y <= 2; ++y) {
+        [loop] for (int x = -2; x <= 2; ++x) {
+            if (x == 0 && y == 0) continue;
+            int i = center + y * 12 + x;
+            float2 other = motion_depths[i];
+            if (abs(other.x - tap.x) <= 0.02 * z && dot(nr.xyz, motion_normals[i].xyz) >= 0.95) {
+                float other_d = other.y;
+                sum += other_d >= MISS ? 0.0 : rcp(z + other_d * inv_length);
+                count += 1.0;
+            }
+        }
+    }
+    float2 pixels;
+    float k = sum / count;
+    [branch] if (!wet && (flags & OBJECTS) != 0u && d < MISS) {
+        ray += k * object_motion(p, ray, z, d, nr.xyz);
+    }
+    if (!project(ray, k, ndc, pixels)) return surface;
+    float2 mv = pixels / pixel_scale;
+    return all(isfinite(mv)) && all(abs(mv) <= MISS) ? lerp(mv, surface, fallback) : surface;
+}
+
+// Return linear roughness for the hit filter and bias mask. Sky returns 2.
+float convert(uint3 id, out bool wet) {
+    wet = false;
+    [branch] if ((flags & WATER) != 0u) {
+        float4 water;
+        float depth;
+        if (water_at(id.xy, depth_in[id.xy], water, depth)) {
+            float3 n = normalize(oct24(water.rgb));
+            float angle = saturate(view_angle(id.xy, n));
+            albedo_out[id.xy] = float4(0, 0, 0, 1);
+            specular_out[id.xy] = float4(EnvBRDFApprox2(0.02, water.a * water.a, angle), 1);
+            normals_out[id.xy] = float4(n, water.a);
+            float hit = 0.0;
+            if ((flags & WATER_RAYS) != 0u) hit = resolved(water_hit_in, water_grid[uint2(0,0)], id.xy);
+            hit_out[id.xy] = hit;
+            wet = true;
+            return water.a;
+        }
+    }
+    float4 normal_texel = normals_in[id.xy];
+    float4 albedo_texel = albedo_in[id.xy];
+    float3 albedo = albedo_texel.rgb;
+    float3 specular = specular_in[id.xy].rgb;
+    // Wave 12B (adapted from NEAT v0.2.0, clemthohere/NEAT-Xbox-compatibility-layer,
+    // GPL-3.0-or-later, `0b50429`): an OCT24 normal lives in .gba, so a written texel can have
+    // .rgb all zero (its normal's low bytes) and only .a set: the whole texel decides.
+    if (!any(normal_texel) && !any(albedo) && !any(specular)) {
+        // No surface (the sky, a cleared texel): neutral albedo, no specular or
+        // normal guide, and the sky's steady hit distance unless raw rays supply it.
+        albedo_out[id.xy] = float4(0.5, 0.5, 0.5, 1.0);
+        specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        if ((flags & SKIP_HIT) == 0u)
+            hit_out[id.xy] = (flags & SCENE_RAYS) != 0u ? MISS : LARP_SKY_HIT;
+        return 2.0;
+    }
+    albedo = larp_valid3(albedo);
+    specular = larp_valid3(specular);
+    bool normal_ok = all(isfinite(normal_texel)) && !any(normal_texel < 0.0);
+    float3 n = oct24(normal_texel.gba);
+    float length_squared = dot(n, n);
+    n = normal_ok && length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
+    float rough_texel = normal_texel.r;
+    [branch] if ((flags & ROUGH_IN_NORMAL) == 0u)
+        rough_texel = rough_in[id.xy].r;
+    float roughness = saturate(rough_texel);
+    roughness = 1.0 - roughness;
+    // A texel with a broken normal or roughness is guided as a rough one.
+    roughness = normal_ok && isfinite(rough_texel) ? roughness : 1.0;
+    // Decode the title's packed F0 before integrating the specular albedo.
+    float3 x2 = saturate(specular) * saturate(specular);
+    specular = x2 * (2.0 - x2);
+    // Wave 12B (NEAT `0b50429`): the material id in the albedo target's alpha (low 5 bits) says
+    // where the specular target holds no coloured F0: skin, hair and SSS cloth (19, 21, 22) keep
+    // a grey F0 from its red; kind 6 stores a scaled reflectance, decoded as the game's lighting
+    // does (0.0464609563 * max(0.5, saturate(21.5234489 * x))).
+    uint mat_id = ((uint)round(saturate(albedo_texel.a) * 255.0)) & 31u;
+    if (mat_id == 19u || mat_id == 21u || mat_id == 22u) {
+        specular = specular.rrr;
+    } else if (mat_id == 6u) {
+        specular = (0.0464609563 * max(0.5, saturate(21.5234489 * specular.x))).xxx;
+    }
+    float n_dot_v = view_angle(id.xy, n);
+    specular = EnvBRDFApprox2(specular, roughness * roughness, n_dot_v);
+    // The BRDF fit overshoots unity on a smooth white mirror at normal
+    // incidence. These are reflectances, unlike the HDR radiance in color_in.
+    albedo_out[id.xy] = float4(saturate(albedo), 1.0);
+    specular_out[id.xy] = float4(saturate(larp_valid3(specular)), 1.0);
+    normals_out[id.xy] = float4(n, roughness);
+    [branch] if ((flags & SCENE_RAYS) != 0u)
+        hit_out[id.xy] = resolved(hit_in, scene_grid[uint2(0,0)], id.xy);
+    return roughness;
+}
+
+// `convert` with the group's reads of the hit distance in place of each pixel's own, where bit 10 of `flags` says that
+// two texels each way lie over one of the snapshot.
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint index : SV_GroupIndex) {
+    [branch] if ((flags & MOTION) != 0u) {
+        load_motion(group.xy, index);
+        if (id.x < width && id.y < height)
+            albedo_out[id.xy] = float4(reflected(id.xy, at.xy), 0, 0);
+        return;
+    }
+    [branch] if ((flags & (KEEP_WATER | KEEP_RAYS)) != 0u) {
+        if (id.x < width && id.y < height) capture(id.xy);
+        return;
+    }
+    if ((flags & TRACED_REACH) != 0u)
+        larp_reach = float2(LARP_TRACED_START, LARP_TRACED_CUTOFF);
+    float rough = 2.0;
+    if (id.x < width && id.y < height) {
+        bool wet;
+        rough = convert(id, wet);
+        if ((flags & 2u) != 0u)
+            write_bias(id.xy, rough);
+        if (wet) rough = 2.0;
+    }
+    // Uniform across the dispatch, including every lane of partial groups.
+    [branch] if ((flags & (SKIP_HIT | SCENE_RAYS)) != 0u) {
+        // raw_distance.hlsl with traced == 0 tests the stored normal's length.
+        // convert writes zero only for sky (rough == 2), a unit vector otherwise.
+        if ((flags & UNTRACED) != 0u && id.x < width && id.y < height)
+            hit_out[id.xy] = rough > 1.0 ? 65504.0 : 0.0;
+        return;
+    }
+    bool has_depth = (flags & 4u) != 0u;
+    bool inverted = (flags & 8u) != 0u;
+    float hit;
+    [branch] if ((flags & 1024u) != 0u) {
+        if (index == 0u) {
+            larp_glossy = 0u;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (rough < larp_reach.y) {
+            InterlockedOr(larp_glossy, 1u);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        [branch] if (larp_glossy != 0u) {
+            larp_taps[index] = larp_tap(hit_in, depth_in, int2(group.xy * 4u + at.xy) - 2, uint2(hit_width, hit_height),
+                has_depth, inverted, near_plane, far_plane);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        float zc = 0.0;
+        [branch] if (has_depth && rough < larp_reach.y) {
+            zc = larp_linear_depth(depth_in[id.xy], inverted, near_plane, far_plane);
+        }
+        hit = larp_hit_shared(at.xy, zc, rough, has_depth);
+    } else {
+        hit = larp_hit_distance(hit_in, depth_in, id.xy, uint2(width, height), uint2(hit_width, hit_height),
+            rough, (flags & 1u) != 0u, has_depth, inverted, near_plane, far_plane);
+    }
+    if (rough <= 1.0) {
+        hit_out[id.xy] = hit;
+    }
+}

@@ -35,9 +35,6 @@ const ARENA_PIECE_MOST: u64 = 4 << 20;
 /// Maximum number of idle spare arenas retained per [`Staging`] after each sweep (#1403).
 const MAX_IDLE_ARENAS: usize = 4;
 const IDLE_MS: u64 = 5_000;
-/// Longer idle grace before releasing an unused `current` arena on a quiet shard
-/// without RAM pressure; under RAM pressure, any reusable `current` waits [`IDLE_MS`].
-const CURRENT_IDLE_MS: u64 = 15_000;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -172,39 +169,24 @@ impl<B> Staging<B> {
     }
 
     /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
-    /// Keeps the current arena ready for the next cut unless it has been idle
-    /// for [`CURRENT_IDLE_MS`]. The caller drops the returned buffers outside its lock.
-    #[cfg(test)]
+    /// Keeps the current arena ready for the next cut. The caller drops the
+    /// returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
-        self.trim_with_pressure(finished, now, false)
-    }
-
-    /// Like [`Staging::trim`], and when `pressure` is true immediately releases
-    /// idle spare arenas while retiring an inactive `current` arena after
-    /// [`IDLE_MS`] so active producers do not thrash upload heaps every tick.
-    pub(crate) fn trim_with_pressure(&mut self, finished: u64, now: u64, pressure: bool) -> Vec<B> {
         let mut idle = 0usize;
         let mut released = Vec::new();
-        let current_idle = if pressure { IDLE_MS } else { CURRENT_IDLE_MS };
         for (i, slot) in self.arenas.iter_mut().enumerate() {
+            if Some(i) == self.current {
+                continue;
+            }
             let Some(arena) = slot.as_mut() else {
                 continue;
             };
-            if !arena.usage.reusable(finished) {
-                continue;
-            }
-            if Some(i) == self.current {
-                let stale = now.saturating_sub(*arena.usage.idle_since.get_or_insert(now)) >= current_idle;
-                if stale {
+            if arena.usage.reusable(finished) {
+                if arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
                     released.push(slot.take().unwrap().buffer);
-                    self.current = None;
+                } else {
+                    idle += 1;
                 }
-                continue;
-            }
-            if pressure || arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
-                released.push(slot.take().unwrap().buffer);
-            } else {
-                idle += 1;
             }
         }
         while self.arenas.last().is_some_and(Option::is_none) {
@@ -347,69 +329,9 @@ pub(crate) struct Made {
     len: u64,
 }
 
-/// A feed retry can need an arena for small writes that arrived during a
-/// dedicated allocation. Keep the two reservations independent across retries.
-/// Both are owned by the caller, outside the feed lock.
-pub(crate) struct Reservations<T = Made> {
-    arena: Option<T>,
-    dedicated: Option<T>,
-}
-
-impl<T> Reservations<T> {
-    pub(crate) fn new() -> Self {
-        Self { arena: None, dedicated: None }
-    }
-
-    pub(crate) fn for_flush(&mut self, max_span: u64) -> &mut Option<T> {
-        debug_assert!(max_span <= ARENA_PIECE_MOST);
-        &mut self.arena
-    }
-
-    /// The caller's range may have shrunk after ownership changed. It can
-    /// still use the dedicated buffer it requested. cut_with checks capacity.
-    pub(crate) fn for_range(&mut self, len: u64) -> &mut Option<T> {
-        if len > ARENA_PIECE_MOST || (self.arena.is_none() && self.dedicated.is_some()) {
-            &mut self.dedicated
-        } else {
-            &mut self.arena
-        }
-    }
-}
-
-impl Reservations {
-    /// Called only after unlocking. A changed range can supersede an earlier
-    /// request of the same kind, but an arena must not displace a large upload.
-    pub(crate) fn prepare(&mut self, want: Want) -> bool {
-        let slot = if want.own { &mut self.dedicated } else { &mut self.arena };
-        drop(slot.take());
-        *slot = want.make();
-        slot.is_some()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn small_flush_cannot_consume_a_dedicated_retry() {
-        let mut pending = Reservations::new();
-        let big = ARENA_PIECE_MOST + 1;
-        *pending.for_range(big) = Some(123);
-        assert!(pending.for_flush(64).take().is_none());
-        *pending.for_flush(ARENA_PIECE_MOST) = Some(456);
-        assert_eq!(pending.for_flush(64).take(), Some(456));
-        assert_eq!(pending.for_range(big).take(), Some(123));
-        assert!(pending.for_range(big).is_none());
-    }
-
-    #[test]
-    fn smaller_retry_can_still_take_its_own_buffer() {
-        let mut pending = Reservations::new();
-        *pending.for_range(8 << 20) = Some(123);
-        assert!(pending.for_flush(256 << 10).take().is_none());
-        assert_eq!(pending.for_range(2 << 20).take(), Some(123));
-    }
 
     fn arena(id: usize, left: u64, waiting: u32, sent_in: u64) -> Option<Arena<usize>> {
         Some(Arena {
@@ -574,44 +496,5 @@ mod tests {
         assert_eq!(staging.arenas.len(), 9);
         assert!(staging.arenas[0].is_none());
         assert!(staging.arenas[4].is_none());
-    }
-
-    #[test]
-    fn trim_with_pressure_and_idle_timeout_release_current_arena() {
-        let make = |id: usize, waiting: u32, sent_in: u64, idle_since: Option<u64>| {
-            Some(Arena {
-                buffer: id,
-                data: std::ptr::null_mut(),
-                used: ARENA / 2,
-                usage: Usage { waiting, sent_in, idle_since },
-            })
-        };
-        // Normal mode retires spare 2 after IDLE_MS while keeping current warm until CURRENT_IDLE_MS.
-        let mut staging = Staging {
-            arenas: vec![make(1, 0, 5, Some(100)), make(2, 0, 5, Some(100))],
-            current: Some(0),
-            name: "idle current",
-            made: |_, _| {},
-        };
-        assert_eq!(staging.trim(5, 100 + CURRENT_IDLE_MS - 1), vec![2]);
-        assert_eq!(staging.current, Some(0));
-        assert_eq!(staging.trim(5, 100 + CURRENT_IDLE_MS), vec![1]);
-        assert_eq!(staging.current, None);
-
-        // Under RAM pressure, idle spares release immediately while active current
-        // stays warm until IDLE_MS of inactivity; in-flight arenas stay pinned.
-        let mut under_pressure = Staging {
-            arenas: vec![make(10, 0, 5, None), make(11, 0, 5, None), make(12, 1, 5, None)],
-            current: Some(0),
-            name: "pressure current",
-            made: |_, _| {},
-        };
-        assert_eq!(under_pressure.trim_with_pressure(5, 100, true), vec![11]);
-        assert_eq!(under_pressure.current, Some(0));
-        assert!(under_pressure.trim_with_pressure(5, 100 + IDLE_MS - 1, true).is_empty());
-        assert_eq!(under_pressure.current, Some(0));
-        assert_eq!(under_pressure.trim_with_pressure(5, 100 + IDLE_MS, true), vec![10]);
-        assert_eq!(under_pressure.current, None);
-        assert!(under_pressure.arenas[2].is_some(), "in-flight arena stays pinned");
     }
 }

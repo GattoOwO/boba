@@ -1,4 +1,3 @@
-// Ported from larp-more-better v0.8.1 (GPL-3.0-or-later); the raw reflections are Beer by Foxhound's.
 use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -19,7 +18,7 @@ const NORMALS: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const ROOT: &str =
     "RootConstants(num32BitConstants=40, b0), DescriptorTable(SRV(t0, numDescriptors=5), UAV(u0))";
 static PASS: OnceLock<Result<ComputePass, &'static str>> = OnceLock::new();
-static MOTION: Target = Target::new("specular motion");
+static MOTION: Target = Target::new();
 
 type Matrix = [[f32; 4]; 4];
 

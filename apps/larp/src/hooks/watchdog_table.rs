@@ -165,16 +165,17 @@ mod tests {
         if !std::is_x86_feature_detected!("avx") {
             return;
         }
+        use std::ffi::c_void;
         #[link(name = "kernel32")]
         unsafe extern "system" {
-            fn VirtualAlloc(at: *const u8, bytes: usize, how: u32, protect: u32) -> *mut u8;
-            fn VirtualFree(at: *mut u8, bytes: usize, how: u32) -> i32;
+            fn VirtualAlloc(at: *const c_void, bytes: usize, how: u32, protect: u32) -> *mut c_void;
+            fn VirtualFree(at: *mut c_void, bytes: usize, how: u32) -> i32;
         }
         for (second, site) in [(false, &FIRST), (true, &SECOND)] {
             // SAFETY: a private executable test page containing the three
             // original instructions followed by a flag-preserving return.
             let page = unsafe {
-                let p = VirtualAlloc(std::ptr::null(), 4096, 0x3000, 0x40);
+                let p = VirtualAlloc(std::ptr::null(), 4096, 0x3000, 0x40).cast::<u8>();
                 assert!(!p.is_null());
                 std::ptr::copy_nonoverlapping(site.original.as_ptr(), p, site.original.len());
                 p.add(site.original.len()).write(0xc3);
@@ -226,7 +227,7 @@ mod tests {
                 }
             }
             // SAFETY: the last call has returned and no code points into this page.
-            assert_ne!(unsafe { VirtualFree(page, 0, 0x8000) }, 0);
+            assert_ne!(unsafe { VirtualFree(page.cast(), 0, 0x8000) }, 0);
         }
     }
 }

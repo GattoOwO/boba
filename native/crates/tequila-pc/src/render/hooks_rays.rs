@@ -1,0 +1,350 @@
+//! The engine's functions around structures for rays ([`super::super::rays`]): their memory, their sizes, those of the game's files, and what
+//! builds, copies and unpacks them.
+use super::super::rays::Inputs;
+use super::*;
+
+fn is_series_s() -> bool {
+    match crate::system::model() {
+        "" => std::env::var("LARP_CONSOLE").is_ok_and(|w| w.trim().eq_ignore_ascii_case("series_s")),
+        model => model.ends_with('S'),
+    }
+}
+
+/// What is known of the engine here.
+pub(super) mod place {
+    /// Which half of the memory for records of structures that are built every frame is filled, and how far each is.
+    pub(crate) const TRANSIENT_HALF: usize = 0x75A_4824;
+    pub(crate) const TRANSIENT: usize = 0x75A_4810;
+    /// Structures to be given back, by list: how many, and (behind four bytes) where they are, of [`GONE`] bytes each.
+    pub(crate) const LISTS_GONE: usize = 0x840_A4D4;
+    pub(crate) const GONE: usize = 0x30;
+    /// The engine's import of the builder's question how big a structure gets.
+    pub(crate) const SIZES: usize = 0x679_3F98;
+    /// Where the engine copies the bytes of a file's structure into memory of its own, to bring them up to date from then on.
+    pub(crate) const BYTES_COPIED: usize = 0x4EE_17BD;
+    pub(crate) const BYTES_COPIED_CALL: [u8; 5] = [0xE8, 0x9E, 0xED, 0x05, 0x01];
+    /// The engine's one call that sizes the pool of structures. Both `engine::bvh_pool` and `rays::room` change it.
+    pub(crate) const POOL_SIZED: usize = 0xBF_B0D8;
+    pub(crate) const POOL_SIZED_CALL: [u8; 5] = [0xE8, 0x63, 0x36, 0x66, 0x02];
+    /// From how much memory of the card on `engine::bvh_pool` puts its own function there.
+    pub(crate) const POOL_CARD: u64 = 10 << 30;
+    /// How many structures of files may be new in a frame: 256, and twice as many while a place loads (`shl eax, 8`, `add eax, 256`, with `eax` 0 or 1).
+    /// Each is built at its full size and made smaller some frames later, so what is new at once decides how much memory they take at the most.
+    pub(crate) const FILES_NEW_FIT: usize = 0x16E_F80F;
+    pub(crate) const FILES_NEW_FIT_MANY: [u8; 8] = [0xC1, 0xE0, 0x08, 0x05, 0x00, 0x01, 0x00, 0x00];
+    /// 32 with the smaller console's settings, 64 with the larger one's, and twice as many while a place loads.
+    pub(crate) const FILES_NEW_FIT_SMALL: [u8; 8] = [0xC1, 0xE0, 0x05, 0x05, 0x20, 0x00, 0x00, 0x00];
+    pub(crate) const FILES_NEW_FIT_LARGE: [u8; 8] = [0xC1, 0xE0, 0x06, 0x05, 0x40, 0x00, 0x00, 0x00];
+}
+
+slots! { O_MEMORY O_MEMORY_BACK O_FILE O_GONE O_STRETCH }
+
+thread_local! {
+    /// The engine takes the stretch it deals out by itself.
+    static STRETCH: Cell<bool> = const { Cell::new(false) };
+}
+
+fn put<T>(at: usize, value: T) {
+    // SAFETY: the callers': a field or variable of the engine's, on a thread that may write it.
+    unsafe { (at as *mut T).write_unaligned(value) };
+}
+
+/// Memory for a structure: how much, and whether from the heap for everything (else a piece of the engine's own stretch).
+extern "system" fn memory(bytes: u64, of_heap: u8) -> u64 {
+    let Some(s) = STATE.get() else { return 0 };
+    let rays = &s.r.rays;
+    let Some(bytes) = rays.room_for(bytes, of_heap != 0) else { return 0 };
+    if of_heap != 0 {
+        let at = if STRETCH.get() { rays.take_stretch(bytes) } else { rays.take(bytes) };
+        return at.unwrap_or_else(|| {
+            s.r.why("no memory for a structure");
+            0
+        });
+    }
+    let at = original!(O_MEMORY, fn(u64, u8) -> u64, bytes, of_heap);
+    if at == 0 || rays.piece(at, bytes) {
+        return at;
+    }
+    s.r.why("no memory behind a structure");
+    original!(O_MEMORY_BACK, fn(u64) -> (), at);
+    0
+}
+
+/// It is given back.
+extern "system" fn memory_back(at: u64) {
+    if at != 0 && STATE.get().is_some_and(|s| s.r.rays.given_back(at, "given back")) {
+        return;
+    }
+    original!(O_MEMORY_BACK, fn(u64) -> (), at);
+}
+
+/// The engine makes the stretch out of which it deals memory for structures by itself.
+extern "system" fn stretch(bytes: u64) {
+    STRETCH.set(true);
+    original!(O_STRETCH, fn(u64) -> (), bytes);
+    STRETCH.set(false);
+    tracing::info!("PC renderer: the engine has {} MiB for structures it makes itself", bytes >> 20);
+}
+
+/// The API's answer to how big a structure gets: the device, the description, a stream of it (none here), where the answer goes.
+pub(in crate::render) extern "system" fn sizes(_: usize, description: usize, _: usize, to: *mut [u64; 3]) {
+    let mut answer = [0; 3];
+    // SAFETY: the engine's description, alive for the call.
+    listening("a structure's sizes", |s| answer = unsafe { s.r.rays.sizes_of(description) });
+    // SAFETY: the engine's room for the answer.
+    unsafe { to.write_unaligned(answer) };
+}
+
+/// A structure of one of the game's files is there: the engine's own function has written down where it is (its entry, which it returns).
+#[allow(clippy::too_many_arguments, reason = "the engine's")]
+extern "system" fn of_file(
+    a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64, j: u64, k: u64, l: u64, m: u64, n: u64, o: u64, p: u64, q: u64, r: u64, s: u64, t: u64, u: u64,
+) -> usize {
+    let entry = original!(
+        O_FILE,
+        fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> usize,
+        a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u
+    );
+    // SAFETY: an entry of the engine's, which this thread has just written.
+    listening("a file's structure", |s| unsafe { s.of_file(entry) });
+    entry
+}
+
+/// Structures nobody uses any more are given back, list by list.
+extern "system" fn gone(list: u32) {
+    // SAFETY: the engine's own call, before it empties the list.
+    listening("structures' end", |s| unsafe { s.gone(list) });
+    original!(O_GONE, fn(u32) -> (), list);
+}
+
+/// In place of the copy of a file's structure into memory the engine has taken for it. Ours is built there from the geometry instead.
+extern "system" fn bytes_copied(to: usize, from: usize, bytes: usize) -> usize {
+    let ours = STATE.get().is_some_and(|s| s.r.rays.holds(to as u64) || s.r.rays.holds(from as u64));
+    if ours {
+        // (The entry forgets where the first one was.)
+        listening("a file's structure", |s| {
+            s.r.rays.given_back(from as u64, "copied away");
+        });
+    } else {
+        // SAFETY: the engine's own copy.
+        unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, bytes) };
+    }
+    to
+}
+
+/// An instance's flags for the API, from the engine's: seen from both sides, or which side is the front; nothing or everything of it is
+/// opaque. (The engine has one more, for a way through structures only the console's builder makes.)
+extern "system" fn instance_flags(of: u32) -> u64 {
+    let side = if of & 4 != 0 { 1 } else { u64::from(of >> 2 & 2) };
+    side | if of & 1 != 0 { 4 } else { u64::from(of << 2 & 8) }
+}
+
+impl State {
+    /// The bytes of a structure in a file are of no use here. The entry names memory of ours in place of where they would be unpacked, and
+    /// the engine has it "unpacked" there: built, from the geometry its record describes. One without a record is not there at all.
+    ///
+    /// Entries live in two tables: what a frame uses is moved over from the last one's, what stays behind is given back ([`State::gone`]).
+    /// So an entry is known by what is in it; one that stands where another was says nothing about that one.
+    ///
+    /// # Safety
+    /// `entry` is nothing or an entry of the engine's this thread may write.
+    unsafe fn of_file(&self, entry: usize) {
+        let rays = &self.r.rays;
+        // SAFETY: the caller's.
+        unsafe {
+            if entry == 0 || get::<u32>(entry) >> 9 & 1 == 0 {
+                return;
+            }
+            // Fidelity-Hustler via Nerr 5bf70b4 (GPL-3.0-or-later). A gap can still be a streamed address.
+            let address = get(entry + 0x20);
+            if rays.known(address) {
+                return;
+            }
+            let record = get::<usize>(entry + 0x28);
+            if record == 0 {
+                self.r.why("a structure of a file without its geometry");
+            }
+            let at = if record == 0 || !rays.on() { None } else { rays.take(rays.sizes_of(record + 0x28)[0]) };
+            put(entry + 0x20, at.unwrap_or(0));
+            if at.is_none() {
+                put(entry + 0x18, 0u64);
+            }
+        }
+    }
+
+    /// # Safety
+    /// A list of the engine's, which this thread is about to empty.
+    unsafe fn gone(&self, list: u32) {
+        let list = self.base + place::LISTS_GONE + 16 * list as usize;
+        // SAFETY: the caller's.
+        unsafe {
+            let (count, all) = (get::<u32>(list), get::<usize>(list + 4));
+            for one in (0..count as usize).map(|i| all + place::GONE * i) {
+                // (The engine gives back memory of its own itself; a file's belongs to the file.)
+                if get::<u32>(one) & 1 != 0 && self.r.rays.given_back(get(one + 0x10), "its file is gone") {
+                    put(one + 0x10, 0u64);
+                }
+            }
+        }
+    }
+}
+
+/// So many of the engine's things in a row.
+///
+/// # Safety
+/// They are there, for as long as the call of the engine's lasts.
+unsafe fn row<'a, T>(at: *const T, count: u32) -> &'a [T] {
+    if at.is_null() || count == 0 {
+        return &[];
+    }
+    // SAFETY: the caller's.
+    unsafe { std::slice::from_raw_parts(at, count as usize) }
+}
+
+/// The engine builds structures: their records, where they go, for each whether it is there already, how many; memory for the builder's notes
+/// (ours come with the recorder); whether they are of geometry.
+///
+/// # Safety
+/// The engine's own call.
+unsafe fn builds(r: &mut Recorder, records: *const usize, to: *const u64, again: *const u8, count: u32, bottoms: u8) {
+    // SAFETY: the caller's; variables of the engine's.
+    unsafe {
+        if bottoms == 0
+            && let Some(s) = STATE.get()
+        {
+            // The records of structures of instances are made anew each frame, in one half of their memory and then the other.
+            let half = !get::<u32>(s.base + place::TRANSIENT_HALF) & 1;
+            put(s.base + place::TRANSIENT_HALF, half);
+            put(s.base + place::TRANSIENT + 8 * half as usize, 0u64);
+            s.r.rays.counts.corners.look(s.base);
+        }
+        r.build(row(records, count), row(to, count), if bottoms == 0 { &[] } else { row(again, count) });
+    }
+}
+
+own! {
+    build(b: usize, records: *const usize, to: *const u64, again: *const u8, count: u32, _notes: u64, _bytes: u64, bottoms: u8) of b.wrapping_sub(GRAPHICS_BLOCK), false, |r| builds(r, records, to, again, count, bottoms);
+    async_build(b: usize, records: *const usize, to: *const u64, again: *const u8, count: u32, _notes: u64, _bytes: u64, bottoms: u8) of b.wrapping_sub(COMPUTE_BLOCK), true, |r| builds(r, records, to, again, count, bottoms);
+    make_small(b: usize, from: *const u64, to: *const u64, count: u32) of b.wrapping_sub(GRAPHICS_BLOCK), false, |r| r.make_small(row(from, count), row(to, count));
+    async_make_small(b: usize, from: *const u64, to: *const u64, count: u32) of b.wrapping_sub(COMPUTE_BLOCK), true, |r| r.make_small(row(from, count), row(to, count));
+    unpack(b: usize, _from: *const u64, to: *const u64, records: *const usize, count: u32) of b.wrapping_sub(GRAPHICS_BLOCK), false, |r| r.unpack(row(to, count), row(records, count));
+    async_unpack(b: usize, _from: *const u64, to: *const u64, records: *const usize, count: u32) of b.wrapping_sub(COMPUTE_BLOCK), true, |r| r.unpack(row(to, count), row(records, count));
+}
+
+pub(super) fn hooks() -> Vec<Hook> {
+    use entry::*;
+    table! {
+        0x249_0110 RBP_R15_R14 build;
+        0x249_08F0 R15_R14_R13 make_small;
+        0x249_0A20 R15_R14_R13 unpack;
+        0xFE_4E50 RBP_R15_R14 async_build;
+        0xBD_96A0 R15_R14_R13 async_make_small;
+        0xEA_6C60 R15_R14_R13 async_unpack;
+
+        0x7_5440 WHICH_HEAP memory O_MEMORY;
+        0xBF_AFB0 RSI_20 memory_back O_MEMORY_BACK;
+        0x5B1_A6E0 RSI_RDI_RBX_30 stretch O_STRETCH;
+        0x29_1A00 RBP_R15_R14 of_file O_FILE;
+        0xBF_AEA0 R15_R14_RSI gone O_GONE;
+        0x55A_CEB0 FLAGS instance_flags;
+    }
+}
+
+/// Whether `engine::bvh_pool`, which goes in first, has the call that sizes the pool. It must want it (`enabled`, on a card of `card` bytes)
+/// and the call must go somewhere else by now: where that one left the engine's, [`super::super::rays::room`] may still have it, and bytes
+/// nobody here has written are still reported.
+fn pool_is_sized(call: [u8; 5], card: u64, enabled: bool) -> bool {
+    enabled && card >= place::POOL_CARD && call[0] == place::POOL_SIZED_CALL[0] && call != place::POOL_SIZED_CALL
+}
+
+/// Fewer structures of files may be new in a frame ([`place::FILES_NEW_FIT`]). Where a mod changed that already, its number stays.
+///
+/// # Safety
+/// `at`: eight bytes of code nobody runs meanwhile.
+unsafe fn fewer_new_files(at: usize, series_s: bool) -> bool {
+    let (code, most) = if series_s {
+        (&place::FILES_NEW_FIT_SMALL, 32)
+    } else {
+        (&place::FILES_NEW_FIT_LARGE, 64)
+    };
+    // SAFETY: the caller's.
+    match unsafe { larp_loader::patch(at, &place::FILES_NEW_FIT_MANY, code) } {
+        Ok(()) => tracing::info!("PC renderer: at most {most} structures of files are new in a frame, {} while a place loads", 2 * most),
+        Err(e) => {
+            tracing::warn!("how many structures of files may be new in a frame: {e}: a mod changed it, and its number stays");
+            return false;
+        }
+    }
+    true
+}
+
+/// What is changed besides whole functions: the import, and the one copy.
+///
+/// # Safety
+/// As [`super::install`].
+pub(super) unsafe fn install(base: usize) -> Result<(), String> {
+    // SAFETY: the caller's: the image's table of imports, and a call in its code.
+    unsafe {
+        // (As `engine::enabled` reads it.)
+        let large = std::env::var_os("LARP_BVH_LARGE_POOL").is_none() || larp_core::switch::on("LARP_BVH_LARGE_POOL");
+        if pool_is_sized(get(base + place::POOL_SIZED), crate::render::card_memory(), large) {
+            tracing::debug!("PC renderer: the engine's BVH pool is large already");
+        } else if super::super::dlss_inputs::says("LARP_RT_ROOM")
+            && let Err(why) = super::super::rays::room::install(base)
+        {
+            tracing::warn!("PC renderer: retaining the engine's BVH budget: {why}");
+        }
+        let was: [u8; 8] = get(base + place::SIZES);
+        larp_loader::patch(base + place::SIZES, &was, &(sizes as *const () as usize).to_le_bytes()).map_err(|e| format!("the import of a structure's sizes: {e}"))?;
+        fewer_new_files(base + place::FILES_NEW_FIT, is_series_s());
+        larp_loader::call_site(base + place::BYTES_COPIED, &place::BYTES_COPIED_CALL, bytes_copied as *const () as usize)
+            .map_err(|e| format!("the copy of a file's structure: {e}"))
+    }
+}
+
+/// (An engine's description of a structure is the API's.)
+const _: () = assert!(size_of::<Inputs>() == 24);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The code as it is behind the change, and what it answers while the player plays and while a place loads.
+    fn new_files(mut code: [u8; 8], series_s: bool) -> (bool, [u8; 8]) {
+        // SAFETY: bytes of the test's own, which are no code to anybody.
+        let changed = unsafe { fewer_new_files(code.as_mut_ptr() as usize, series_s) };
+        (changed, code)
+    }
+
+    #[test]
+    fn each_console_has_its_number_of_new_structures_of_files() {
+        let fit = |series_s| {
+            let (changed, code) = new_files(place::FILES_NEW_FIT_MANY, series_s);
+            assert!(changed && code[..2] == [0xC1, 0xE0] && code[3] == 0x05);
+            [0u32, 1].map(|loads| (loads << code[2]) + u32::from_le_bytes(code[4..].try_into().unwrap()))
+        };
+        assert_eq!([true, false].map(fit), [[32, 64], [64, 128]]);
+    }
+
+    #[test]
+    fn a_number_of_new_structures_somebody_else_changed_stays() {
+        let theirs = [0xC1, 0xE0, 0x07, 0x05, 0x80, 0x00, 0x00, 0x00];
+        assert_eq!(new_files(theirs, true), (false, theirs));
+    }
+
+    #[test]
+    fn the_pool_is_sized_by_one_hook_only() {
+        const ENGINE: [u8; 5] = place::POOL_SIZED_CALL;
+        // (As a start on a card of 16 GiB had it.)
+        const CHANGED: [u8; 5] = [0xE8, 0x53, 0x52, 0x3B, 0xFF];
+        const CARD: u64 = 16 << 30;
+        assert!(pool_is_sized(CHANGED, CARD, true));
+        assert!(pool_is_sized(CHANGED, place::POOL_CARD, true));
+        // The other one is off, did not go in or is not for this card: ours is tried, and says so if it cannot.
+        assert!(!pool_is_sized(ENGINE, CARD, true));
+        assert!(!pool_is_sized(CHANGED, CARD, false));
+        assert!(!pool_is_sized(CHANGED, place::POOL_CARD - 1, true));
+        // Not a call at all.
+        assert!(!pool_is_sized([0xCC; 5], CARD, true));
+    }
+}

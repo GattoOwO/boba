@@ -50,9 +50,15 @@ fn add(i: usize, n: u64) {
 type Fill = (usize, usize, usize);
 
 // Adapted from SnakeD's larpcity/larp #5409 (07309a08, GPL-3.0-or-later).
-// Only consecutive fills whose sources touch or overlap can share a check.
-// The union stays a single interval, so no unrelated mapping is held across
-// a gap. Keep recording order, including when scratch destinations overlap.
+// Unrelated views and alignment padding can separate fills on the same
+// page. Bridge gaps only when both bordering bytes share a 4 KiB page:
+// the proof covers no extra pages. Never copy the gap or reorder writes.
+#[cfg(any(not(feature = "diagnostics"), test))]
+#[inline]
+fn separated(end: usize, next: usize) -> bool {
+    next > end && (end - 1) >> 12 != next >> 12
+}
+
 #[cfg(any(not(feature = "diagnostics"), test))]
 fn copy_fills<G>(
     mut fills: &[Fill],
@@ -61,12 +67,16 @@ fn copy_fills<G>(
     mut mapped: impl FnMut(Fill),
 ) {
     while let Some(&(_, mut start, len)) = fills.first() {
+        if fills.len() == 1 {
+            mapped(fills[0]);
+            return;
+        }
         let mut n = 1;
         let mut copied = 0;
         if len != 0 && let Some(mut end) = start.checked_add(len) {
             for &(_, src, bytes) in &fills[1..] {
                 let Some(stop) = src.checked_add(bytes) else { break };
-                if bytes == 0 || src > end || stop < start {
+                if bytes == 0 || separated(end, src) || separated(stop, start) {
                     break;
                 }
                 start = start.min(src);
@@ -74,8 +84,24 @@ fn copy_fills<G>(
                 n += 1;
             }
             if n > 1 && let Some(_held) = readable(start, end - start) {
-                while copied < n && direct(fills[copied]) {
-                    copied += 1;
+                while copied < n {
+                    let (dst, src, mut bytes) = fills[copied];
+                    let mut next = copied + 1;
+                    // Only combine exact forward adjacency on both sides.
+                    // A failed read can have written a partial prefix, so
+                    // commit progress only after the entire copy succeeds.
+                    while next < n {
+                        let (to, from, len) = fills[next];
+                        if src + bytes != from || dst.checked_add(bytes) != Some(to) {
+                            break;
+                        }
+                        bytes += len;
+                        next += 1;
+                    }
+                    if !direct((dst, src, bytes)) {
+                        break;
+                    }
+                    copied = next;
                 }
             }
         }
@@ -144,13 +170,21 @@ impl AtClose {
     /// The held fills, done now on this thread: at the list's close, or
     /// (`closed` false) by the submission for a list that came to it
     /// without one.
+    #[inline]
     pub(crate) fn run(&mut self, closed: bool) {
-        if self.fills.is_empty() {
-            return;
+        if !self.fills.is_empty() {
+            self.run_pending(closed);
         }
+    }
+
+    fn run_pending(&mut self, closed: bool) {
         let _zone = larp_tracy::zone!("list: fills of table constant views at the close");
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let before = self.kept.len();
+        #[cfg(feature = "diagnostics")]
+        self.copied.reserve(self.fills.len());
         #[cfg(feature = "diagnostics")]
         for &(dst, src, len) in &self.fills {
             // Its source in place where views the runtime mapped show it
@@ -168,11 +202,11 @@ impl AtClose {
             }
             crate::safecopy::count_step(crate::host::StepFrom::FillTable, read.how(), len);
             drop(read);
-            add(if closed { at::DONE_BYTES } else { at::LEFT_BYTES }, len as u64);
         }
         #[cfg(feature = "diagnostics")]
         {
             let n = self.fills.len() as u64;
+            add(if closed { at::DONE_BYTES } else { at::LEFT_BYTES }, (self.kept.len() - before) as u64);
             if closed {
                 add(at::DONE, n);
                 add(at::CLOSES, 1);
@@ -197,11 +231,6 @@ impl AtClose {
         self.fills.clear();
     }
 
-    /// Title-memory `(from, to)` source ranges of fills still pending until submission.
-    pub(crate) fn pending_reads(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.fills.iter().filter(|&&(_, _, len)| len > 0).map(|&(_, src, len)| (src, src.saturating_add(len)))
-    }
-
     /// Diagnostics builds, at the list's submission: each fill's bytes, kept
     /// at the close, against its source now, which the fill at submission
     /// would copy.
@@ -211,19 +240,20 @@ impl AtClose {
             return;
         }
         static SAID: AtomicU64 = AtomicU64::new(0);
-        let mut now: Vec<u8> = Vec::new();
+        // Use the tail of the retained allocation as comparison scratch.
+        let kept_len = self.kept.len();
         for &(src, len, offset) in &self.copied {
-            now.clear();
-            now.resize(len, 0);
+            self.kept.truncate(kept_len);
+            self.kept.resize(kept_len + len, 0);
+            let (kept, now) = self.kept.split_at_mut(kept_len);
             // Read as the fill at submission reads it.
             let read = crate::safecopy::step();
             crate::host::copy_mapped(now.as_mut_ptr(), src as *const u8, len, false);
             drop(read);
-            add(at::COMPARED, 1);
-            let then = &self.kept[offset..offset + len];
-            if then != now.as_slice() {
-                let differ = then.iter().zip(&now).filter(|(a, b)| a != b).count();
-                let first = then.iter().zip(&now).position(|(a, b)| a != b).unwrap_or(0);
+            let then = &kept[offset..offset + len];
+            if then != now {
+                let differ = then.iter().zip(now.iter()).filter(|(a, b)| a != b).count();
+                let first = then.iter().zip(now.iter()).position(|(a, b)| a != b).unwrap_or(0);
                 add(at::DIFFERENT, 1);
                 add(at::DIFFERENT_BYTES, differ as u64);
                 if SAID.fetch_add(1, Relaxed) < 16 {
@@ -235,6 +265,7 @@ impl AtClose {
                 }
             }
         }
+        add(at::COMPARED, self.copied.len() as u64);
         self.kept.clear();
         self.copied.clear();
     }
@@ -291,6 +322,71 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     #[test]
+    fn empty_closes_leave_storage_untouched() {
+        let mut close = super::AtClose::default();
+        for _ in 0..200 {
+            close.run(true);
+            close.run(false);
+        }
+        assert_eq!(close.fills.capacity(), 0);
+        close.fills.reserve(16);
+        let capacity = close.fills.capacity();
+        close.run(true);
+        assert_eq!(close.fills.capacity(), capacity);
+    }
+
+    #[test]
+    fn lone_fill_uses_one_mapped_read_without_a_range_proof() {
+        let fill = (32, 128, 16);
+        let mut copied = Vec::new();
+        copy_fills::<()>(&[fill], |_, _| unreachable!(), |_| unreachable!(), |f| copied.push(f));
+        assert_eq!(copied, [fill]);
+    }
+
+    #[test]
+    fn aligned_padding_shares_a_check_but_never_crosses_a_page_gap() {
+        let fills = [(0, 512, 48), (1, 256, 80), (2, 768, 32), (3, 3840, 80), (4, 4096, 32)];
+        for allow in [true, false] {
+            let mut checks = Vec::new();
+            let mut copied = Vec::new();
+            let mut mapped = Vec::new();
+            copy_fills(&fills, |start, len| {
+                checks.push((start, len));
+                allow.then_some(())
+            }, |fill| {
+                copied.push(fill);
+                true
+            }, |fill| mapped.push(fill));
+            // Include the distant fourth view on this page, but the
+            // padding before 4096 must still terminate the run.
+            assert_eq!(checks, [(256, 3664)]);
+            let n = if allow { 4 } else { 0 };
+            assert_eq!(copied, fills[..n]);
+            assert_eq!(mapped, fills[n..]);
+        }
+    }
+
+    #[test]
+    fn sparse_page_shares_one_proof_without_copying_holes() {
+        let fills = [(1, 4031, 17), (2, 1, 4), (3, 1883, 20), (4, 4097, 4)];
+        let mut checks = Vec::new();
+        let mut copied = Vec::new();
+        let mut mapped = Vec::new();
+        copy_fills(&fills, |at, n| {
+            checks.push((at, n));
+            Some(())
+        }, |fill| {
+            copied.push(fill);
+            true
+        }, |fill| mapped.push(fill));
+        assert_eq!(checks, [(1, 4047)]);
+        assert_eq!(copied, fills[..3]);
+        assert_eq!(mapped, fills[3..]);
+        assert!(super::separated(4096, 4097));
+        assert!(!super::separated(4096, 4096));
+    }
+
+    #[test]
     fn batches_match_scalar_copies_even_after_a_partial_read_or_refused_span() {
         struct Held<'a>(&'a Cell<bool>);
         impl Drop for Held<'_> {
@@ -301,8 +397,8 @@ mod tests {
 
         // Touching sources in reverse order, an overlap, a gap and a single
         // fill. Overlapping destinations make out-of-order retries observable.
-        let fills = [(0, 8, 4), (2, 4, 4), (4, 10, 6), (8, 20, 3), (10, 22, 4), (13, 37, 1)];
-        let src: [u8; 40] = std::array::from_fn(|i| i as u8);
+        let fills = [(0, 8, 4), (2, 4, 4), (4, 10, 6), (8, 4100, 3), (10, 4102, 4), (13, 8193, 1)];
+        let src: [u8; 8194] = std::array::from_fn(|i| i as u8);
         let mut expected = [0; 16];
         for (dst, at, n) in fills {
             expected[dst..dst + n].copy_from_slice(&src[at..at + n]);
@@ -335,7 +431,7 @@ mod tests {
                         out.borrow_mut()[dst..dst + n].copy_from_slice(&src[at..at + n]);
                     },
                 );
-                assert_eq!(checks, [(4, 12), (20, 6)]);
+                assert_eq!(checks, [(4, 12), (4100, 6)]);
                 assert_eq!(out.into_inner(), expected);
                 assert!(!held.get());
                 if !allow {
@@ -344,6 +440,41 @@ mod tests {
                     assert_eq!(fallback, [13]);
                 } else {
                     assert_eq!(fallback.first().copied(), fault);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn contiguous_runs_merge_only_after_proof_and_retry_from_the_first_failed_fill() {
+        let fills = [(100, 10, 4), (104, 14, 4), (108, 18, 2), (112, 20, 2), (114, 24, 2)];
+        for allow in [false, true] {
+            for fail in [false, true] {
+                let mut direct = Vec::new();
+                let mut mapped = Vec::new();
+                copy_fills(
+                    &fills,
+                    |start, bytes| {
+                        assert_eq!((start, bytes), (10, 16));
+                        allow.then_some(())
+                    },
+                    |fill| {
+                        direct.push(fill);
+                        !fail
+                    },
+                    |fill| mapped.push(fill),
+                );
+                if !allow {
+                    assert!(direct.is_empty());
+                } else if fail {
+                    assert_eq!(direct, [(100, 10, 10)]);
+                } else {
+                    assert_eq!(direct, [(100, 10, 10), fills[3], fills[4]]);
+                }
+                if fail || !allow {
+                    assert_eq!(mapped, fills);
+                } else {
+                    assert!(mapped.is_empty());
                 }
             }
         }

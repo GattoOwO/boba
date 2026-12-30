@@ -1,13 +1,8 @@
 use std::{env, fs, path::PathBuf};
 
-include!("../../crates/larp-gpu/src/retired_shaders.rs");
-
-const PACK_EXTENSIONS: &[&str] = &["dxil", "views", "interface", "cbvs", "srvs", "tsrvs", "tuavs"];
-
 fn emit_shipped_shaders() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let shaders_dir = manifest_dir.join("../../shaders/replace");
-    println!("cargo:rerun-if-changed=../../crates/larp-gpu/src/retired_shaders.rs");
     println!("cargo:rerun-if-changed={}", shaders_dir.display());
 
     let mut names: Vec<String> = Vec::new();
@@ -22,7 +17,7 @@ fn emit_shipped_shaders() {
             };
             let shipped = match ext.to_ascii_lowercase().as_str() {
                 "hlsl" => path.with_extension("dxil"),
-                ext if ext != "dxil" && PACK_EXTENSIONS.contains(&ext) => path,
+                "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs" => path,
                 _ => continue,
             };
             if let Some(name) = shipped.file_name().and_then(|n| n.to_str()) {
@@ -30,33 +25,36 @@ fn emit_shipped_shaders() {
             }
         }
     }
-    // Retired sources may already be gone. Recognize their old files for
-    // cleanup without requiring them in the current release pack.
-    for stem in RETIRED {
-        for ext in PACK_EXTENSIONS {
-            names.push(format!("{stem}.{ext}"));
-        }
-    }
     names.sort();
     names.dedup();
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let mut code = format!("pub(crate) const PACK_EXTENSIONS: &[&str] = &{PACK_EXTENSIONS:?};\n");
-    code.push_str("pub(crate) const SHIPPED_SHADERS: &[&str] = &[\n");
+    let mut code = String::from("pub(crate) const SHIPPED_SHADERS: &[&str] = &[\n");
     for name in &names {
         code.push_str(&format!("    {name:?},\n"));
     }
     code.push_str("];\n");
-    code.push_str("pub(crate) const RELEASE_SHADERS: &[&str] = &[\n");
-    for name in &names {
-        if let Some((stem, _)) = name.rsplit_once('.') && !RETIRED.contains(&stem) {
-            code.push_str(&format!("    {name:?},\n"));
-        }
+    // Raw shadow programs (apps/larp/build.rs raw_set), packaged under raw/.
+    let raw_dir = shaders_dir.join("raw");
+    println!("cargo:rerun-if-changed={}", raw_dir.display());
+    let mut raw: Vec<String> = fs::read_dir(&raw_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_ascii_lowercase))
+        .filter(|n| n.ends_with(".compute.hlsl"))
+        .map(|n| n.replace(".hlsl", ".dxil"))
+        .collect();
+    raw.sort();
+    code.push_str("pub(crate) const RAW_SHADERS: &[&str] = &[\n");
+    for name in &raw {
+        code.push_str(&format!("    {name:?},\n"));
     }
     code.push_str("];\n");
     fs::write(out_dir.join("shipped_shaders.rs"), code).unwrap();
 }
 
+// Ported from VK 1b58668 (GPL-3.0-or-later).
 /// Loads every static import from System32 (`LOAD_LIBRARY_SEARCH_SYSTEM32`),
 /// never from the launcher's folder, where game mods may have left their own
 /// `winmm.dll` or `dxgi.dll`. Windows applies it before `main`, which limits
@@ -70,14 +68,15 @@ fn limit_imports_to_system32() {
 
 fn main() {
     println!("cargo:rerun-if-changed=icons/icon.ico");
-    println!("cargo:rerun-if-changed=icons/icon.png");
-    // Release identity checked by scripts/build-release.ps1 (see apps/larp/build.rs).
-    println!("cargo:rerun-if-env-changed=VODKA_BUILD_ID");
-    let id = env::var("VODKA_BUILD_ID").ok().filter(|v| !v.is_empty());
-    println!("cargo:rustc-env=VODKA_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
-    println!("cargo:rerun-if-env-changed=VODKA_SOURCE_COMMIT");
-    let commit = env::var("VODKA_SOURCE_COMMIT").unwrap_or_else(|_| "dev".into());
-    println!("cargo:rustc-env=VODKA_SOURCE_COMMIT={commit}");
+    // Release identity checked by build scripts (see apps/larp/build.rs).
+    println!("cargo:rerun-if-env-changed=TEQUILA_BUILD_ID");
+    println!("cargo:rerun-if-env-changed=TEQUILA_DISCORD_APP_ID");
+    println!("cargo:rerun-if-env-changed=TEQUILA_DISCORD_CONFIG_URL");
+    let id = env::var("TEQUILA_BUILD_ID")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let fallback = concat!(env!("CARGO_PKG_VERSION"), "-dev");
+    println!("cargo:rustc-env=TEQUILA_BUILD_ID={}", id.as_deref().unwrap_or(fallback));
     emit_shipped_shaders();
     limit_imports_to_system32();
     tauri_build::build();

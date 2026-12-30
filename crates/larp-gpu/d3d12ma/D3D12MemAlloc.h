@@ -1036,6 +1036,39 @@ public:
     */
     LPCWSTR GetName() const;
 
+    /** \brief larp: the completely empty blocks the pool holds now, but for those made ahead
+    (`GetAheadBlockCount`). The pool releases no block when it empties; the layer releases them
+    with `ReleaseOldestEmptyBlock`. */
+    size_t GetEmptyBlockCount();
+
+    /** \brief larp: the blocks made ahead (`AddEmptyBlock`) that nothing was placed in yet.
+    Takes no lock. */
+    size_t GetAheadBlockCount();
+
+    /** \brief larp: when (`GetTickCount64()`, ms) the block that has been completely empty the
+    longest became empty, but for those made ahead. FALSE if the pool holds no such block. */
+    BOOL GetOldestEmptySince(UINT64* pSinceMs);
+
+    /** \brief larp: releases the block that has been completely empty the longest, never below
+    the pool's minimum block count. With `Ahead` it is one of those made ahead, else none of
+    them. FALSE if it released none. */
+    BOOL ReleaseOldestEmptyBlock(BOOL Ahead);
+
+    /** \brief larp: adds a completely empty block, `Ahead` where nothing needs it yet. The system
+    makes its heap with the pool's lock let go, so that allocations in the other blocks and frees
+    go on meanwhile. */
+    HRESULT AddEmptyBlock(BOOL Ahead);
+
+    /** \brief larp: whether a block of the pool has at least `FreeBytes` free. */
+    BOOL HasBlockWithFree(UINT64 FreeBytes);
+
+    HRESULT AllocateDenser(
+        const ALLOCATION_DESC* pAllocDesc,
+        const D3D12_RESOURCE_ALLOCATION_INFO* pAllocInfo,
+        ID3D12Heap* excludeHeap,
+        UINT64 minTakenBytes,
+        Allocation** ppAllocation);
+
     /** \brief Begins defragmentation process of the current pool.
 
     \param pDesc Structure filled with parameters of defragmentation.
@@ -1492,6 +1525,10 @@ public:
     become outdated.
     */
     void GetBudget(Budget* pLocalBudget, Budget* pNonLocalBudget);
+
+    /** \brief larp: the statistics of `GetBudget`'s local budget alone, which asks the system for
+    nothing (`GetBudget` does after every 30 allocations and frees). */
+    void GetLocalStatistics(Statistics* pStats);
 
     /** \brief Retrieves statistics from current state of the allocator.
 

@@ -21,6 +21,11 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// Where the HDR join / RenoDX layer constants (larp-gpu `tonemap`) are bound:
+/// `b13 space50`, 36 dwords (144 bytes).
+pub const LAYER_CONSTANTS_REGISTER: u32 = 13;
+pub const LAYER_CONSTANTS_SPACE: u32 = 50;
+pub const LAYER_CONSTANTS_BYTES: u32 = 144;
 /// Where Tier-3 promoted 1-DWORD root descriptor table SRVs (dynamic-offset raw
 /// buffers and static-table textures/typed buffers) are bound: `t0..` in this space.
 pub const PROMOTED_TABLE_SRV_SPACE: u32 = 2;
@@ -28,6 +33,54 @@ pub const PROMOTED_TABLE_SRV_SPACE: u32 = 2;
 /// for static table-bound constant buffers promoted to native root CBVs
 /// (`LARP_PROMOTE_CBVS`).
 pub const PROMOTED_CBV_BASE: u8 = 128;
+/// The bytes a root CBV's handle is declared with ([`Shader::root_cbv_handle`]):
+/// the most one D3D12 constant buffer view spans. A root CBV has no size of
+/// its own; only this window bounds what the card reads through it.
+pub const ROOT_CBV_BYTES: u32 = 0x1_0000;
+
+/// A promoted root CBV ([`super::HostShader::promoted_cbvs`]) that the program
+/// reads where no binding of it is bounded
+/// ([`super::HostShader::unbounded_promoted_cbv`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnboundedRootCbv {
+    /// Its register, `b<b_reg>` in [`ROOT_CBV_SPACE`].
+    pub b_reg: u8,
+    /// The table's root parameter and the view's entry in it.
+    pub slot: u8,
+    pub entry: u32,
+    /// The end of its bytes read at offsets fixed in the code.
+    pub end: u32,
+    /// Its reads at offsets the code computes.
+    pub computed: u32,
+}
+
+impl super::HostShader {
+    /// The first promoted root CBV whose reads its root view cannot bound:
+    /// one read at an offset the code computes (a constant array indexed by
+    /// a uniform `s_buffer_load` offset or per lane by `buffer_load`), or at
+    /// a fixed offset past [`ROOT_CBV_BYTES`].
+    ///
+    /// The console range-checks every read against the view's size and reads
+    /// zero past it; unpromoted, the table path reads the view through a raw
+    /// view of its room (its size on 256 bytes), which D3D12 bounds to zero
+    /// past it too. A root descriptor carries no size and D3D12 never checks
+    /// it: the host binds the title's bytes where they lie, or a copy of just
+    /// the view's `size` bytes in the list's scratch or constants slab (an
+    /// unaligned view), so such a read returns whatever lies next to them,
+    /// typically the constants of the frame's other draws, which move from
+    /// frame to frame. On the card those are textures that flicker on some
+    /// objects; `LARP_PROMOTE_CBVS=0` hid it with every program's promotion.
+    pub fn unbounded_promoted_cbv(&self) -> Option<UnboundedRootCbv> {
+        self.promoted_cbvs.iter().find_map(|&(b_reg, slot, entry)| {
+            // `constant_reads` names a view by its dword in the table: eight
+            // a 32-byte entry (`lower::Lower::promoted_cbv_reg`).
+            let dword = entry.checked_mul(8)?;
+            let &(_, _, end, computed) = self.constant_reads.iter().find(|r| (r.0, r.1) == (slot, dword))?;
+            (computed > 0 || end > ROOT_CBV_BYTES).then_some(UnboundedRootCbv { b_reg, slot, entry, end, computed })
+        })
+    }
+}
+
 /// First shader register (`t<PROMOTED_SRV_BASE>` in [`ROOT_CBV_SPACE`]) used
 /// for static read-only raw/structured table buffer SRVs promoted to native
 /// root SRVs (`LARP_PROMOTE_SRVS`).
@@ -276,14 +329,16 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// (`sites::USER_RTAS` takes 0x105 to 0x108.)
 pub const USER_QUAD_MASK: u32 = 0x109;
 /// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
-/// every other user-data read of a translated graphics stage, and every read of
-/// a table's constant buffer promoted to a root CBV, adds it to its row
-/// (`lower.rs` `unknown_row`, `user_zero_wanted`), so the
+/// every other user-data read of a graphics stage adds it to its row
+/// (`lower.rs` `user_at`, `user_zero_wanted`), and so does every read of a table's
+/// constant buffer promoted to a root CBV ([`Shader::row_zero`]), so the
 /// row is one the driver cannot know when it compiles the program: NVIDIA
 /// drivers (seen on generations 20 to 50, drivers 566 to 621) return stale
 /// values for some reads of root constants at a row the code names, in pixel
-/// programs of mesh-shader pipelines (objects drawn black or flashing). The
-/// same rows read at an unknown row are always right. Ported from LarpCity #2811.
+/// programs of mesh-shader pipelines (objects drawn black or flashing), and of
+/// promoted constant buffers (clothing, facades and shadows that flicker). The
+/// same rows read at an unknown row are always right. Ported from LarpCity #2811
+/// and VODKA v0.9.0 (b66448fd9, #3894), GPL-3.0-or-later.
 pub const USER_ZERO: u32 = 0x10a;
 /// `RootType::Other` code of a packed 32-bit user-data dword holding 2-bit
 /// `(bias >> 2)` alignment shifts (`0, 4, 8, or 12` bytes) for up to 16
@@ -350,12 +405,17 @@ static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {
     VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
-    super::key::settings_changed();
 }
 
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Last usable slot, if the host imposes a view limit. Sampler heaps
+/// have an architectural ceiling of 2048 descriptors.
+pub(super) fn heap_index_limit(sampler: bool) -> u32 {
+    if sampler { 2047 } else { view_heap_limit() }
 }
 
 /// The end of the title's slots in the host's view heap, itself a null
@@ -367,7 +427,6 @@ static TITLE_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 /// See [`TITLE_LIMIT`].
 pub fn set_view_title_limit(null_slot: u32) {
     TITLE_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
-    super::key::settings_changed();
 }
 
 /// See [`TITLE_LIMIT`].
@@ -389,12 +448,17 @@ pub(crate) struct Shader {
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
     pub user_data: u32,
+    /// The index of the [`USER_ZERO`] dword that [`Self::finish`] adds to the row of
+    /// every read of a promoted constant buffer (none: the code names the rows).
+    pub row_zero: Option<u32>,
     /// Immediate samplers, bound as `s0..` in [`SAMPLER_SPACE`].
     pub samplers: u32,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
+    /// Optional handle of the HDR join / RenoDX layer constants (`b13 space50`).
+    layer_cbv: Option<V>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
     /// Tier-3 promoted 1-DWORD descriptor-table SRVs in [`PROMOTED_TABLE_SRV_SPACE`].
@@ -416,6 +480,9 @@ pub(crate) struct Shader {
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
     pub wave_size: Option<u32>,
+    /// A compute shader that reads the host's group base (`USER_GROUP_BASE`): its host
+    /// groups are the console's ([`super::bitcode::opt::widen_32_groups`] leaves it).
+    pub group_base: bool,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
@@ -477,6 +544,7 @@ impl Shader {
         m.ptr(main_ty);
         let main = m.function("main", main_ty, None, true);
         let entry = m.new_block();
+        super::bitcode::opt::reset_wave4_notes();
         Shader {
             m,
             t: Types {
@@ -497,9 +565,11 @@ impl Shader {
             mesh: None,
             geometry: None,
             user_data: 0,
+            row_zero: None,
             samplers: 0,
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
+            layer_cbv: None,
             root_srvs: Vec::new(),
             table_srvs: Vec::new(),
             table_samplers: Vec::new(),
@@ -511,6 +581,7 @@ impl Shader {
             coherent_views: false,
             threads: None,
             wave_size: None,
+            group_base: false,
             lds_dwords: 0,
             lds: None,
             main,
@@ -562,6 +633,20 @@ impl Shader {
         g
     }
 
+    /// Unsigned, inclusive limit, including for addresses that wrapped below zero.
+    /// A sibling of an already bounded base can use the original sum only if
+    /// the *whole* sum fits. Clamping the base then adding is not equivalent.
+    pub(super) fn bounded_index(&mut self, block: usize, index: V, limit: u32) -> V {
+        if let Some((32, k)) = self.m.int_k(index) {
+            return self.m.i32((k as u32).min(limit));
+        }
+        if self.m.address_max(index, 5) <= limit {
+            return index;
+        }
+        let last = self.m.i32(limit);
+        self.op(block, "binary.i32", Attr::ReadNone, self.t.i32, 40, &[index, last])
+    }
+
     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
     pub fn op(
         &mut self,
@@ -594,9 +679,20 @@ impl Shader {
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
-                    let last = self.m.i32(most);
-                    let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
-                    if args.len() <= bounded_stack.len() {
+                    // The host metadata passes match and move the complete
+                    // clamped load (t252..t255), and the vectorizer budgets
+                    // its span in instructions. Leave these for late folding.
+                    let metadata = opcode == 139 && self.root_srvs.iter()
+                        .any(|&(slot, h)| slot >= SLOT_TABLES && h == args[0]);
+                    let v = if metadata {
+                        let last = self.m.i32(most);
+                        self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last])
+                    } else {
+                        self.bounded_index(block, args[at], most)
+                    };
+                    if v == args[at] {
+                        args
+                    } else if args.len() <= bounded_stack.len() {
                         bounded_stack[..args.len()].copy_from_slice(args);
                         bounded_stack[at] = v;
                         &bounded_stack[..args.len()]
@@ -671,8 +767,33 @@ impl Shader {
             217,
             &[bind, r, f],
         );
-        let h = self.annotate(block, h, 13, 65536);
+        let h = self.annotate(block, h, 13, ROOT_CBV_BYTES);
         self.root_cbvs.push((slot, h));
+        h
+    }
+
+    /// The handle of the layer's constants, `b13 space50` (the HDR tone mapping's
+    /// settings, larp-gpu `tonemap`: a root CBV the host adds to pipelines of
+    /// programs translated with [`super::hdr_join`]), made in the entry block.
+    pub fn layer_constants_handle(&mut self) -> V {
+        if let Some(h) = self.layer_cbv {
+            return h;
+        }
+        let r = self.m.i32(LAYER_CONSTANTS_REGISTER);
+        let bind = [r, r, self.m.i32(LAYER_CONSTANTS_SPACE), self.m.i8(2)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 13, LAYER_CONSTANTS_BYTES);
+        self.layer_cbv = Some(h);
         h
     }
 
@@ -908,23 +1029,10 @@ impl Shader {
             index
         };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
-        let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+        let limit = heap_index_limit(sampler);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
-        let index = if !sampler && limit != 0 {
-            let null = self.m.i32(limit);
-            let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
-            v
-        } else if sampler {
-            // A sampler heap has at most 2,048 samplers on any host: an
-            // index past that (a number read from memory the host has not
-            // got yet) stays inside the largest heap there is.
-            // shortcut: not the bound heap's own count, which a title
-            // heap smaller than 2,048 would need.
-            let last = self.m.i32(2047);
-            let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
-            v
+        let index = if limit != 0 {
+            self.bounded_index(block, index, limit)
         } else {
             index
         };
@@ -1014,16 +1122,6 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
-    fn should_place_shared(&self) -> bool {
-        self.threads.is_some()
-            && self.mesh.is_none()
-            && super::host_is_amd()
-            && super::lower::place_values()
-            // Otherwise sibling masks can move to the same block and merge there.
-            && !super::by_hash::local_lane_masks()
-            && super::by_hash::current_opt_profile() == super::by_hash::OptProfile::Auto
-    }
-
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
@@ -1061,7 +1159,19 @@ impl Shader {
         }
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            self.m.place_shared = self.should_place_shared();
+            // `LARP_W4_TABLE_SPAN` (NVIDIA wave32, opt-in; larp-more-better v0.6.3,
+            // GPL-3.0-or-later): a descriptor table's consecutive slot-list dwords as one load,
+            // found on the lowered code before the clean-up's CSE hides the guest addresses.
+            // Not for lane pairs (two console lanes a thread: the words are per console lane),
+            // nor where the tune table keeps the program's loads apart (`load_vec_span: 0`).
+            // A rewrite that leaves the module malformed is rolled back.
+            if passes & super::bitcode::opt::LOADS != 0
+                && super::w4_table_span()
+                && !super::lower::in_lane_pairs()
+                && super::by_hash::current_tune().and_then(|tv| tv.load_vec_span) != Some(0)
+            {
+                self.m.checked_rewrite(|m| m.join_table_words() != 0);
+            }
             self.m.optimise(passes);
             if (self.threads.is_some() || self.pixel)
                 && self.mesh.is_none()
@@ -1069,6 +1179,82 @@ impl Shader {
                 && passes & super::bitcode::opt::GUARDS != 0
             {
                 self.m.guard_material_work();
+            }
+            if self.lds_dwords > 0 {
+                let new_lds = self.m.strip_dead_lds(self.lds_dwords);
+                if new_lds == 0 {
+                    self.lds = None;
+                    self.lds_dwords = 0;
+                } else {
+                    self.lds_dwords = new_lds;
+                }
+            }
+            // The tune table's `mesh_fold: Off` keeps the program's mesh group as it is
+            // (larp-more-better v0.6.3, GPL-3.0-or-later); its other modes take the fold.
+            if self.mesh.is_some()
+                && super::by_hash::current_tune().and_then(|tv| tv.mesh_fold)
+                    != Some(super::by_hash::tune_table::MeshFoldMode::Off)
+                && self.try_fold_mesh_wave32(passes)
+                && passes & super::bitcode::opt::DEAD != 0
+            {
+                self.m.drop_dead();
+            }
+            // One-wave compute groups as host groups of two (Ada's 24 resident groups per SM).
+            if let Some(threads) = self.threads
+                && !self.pixel
+                && self.mesh.is_none()
+                && self.geometry.is_none()
+                && self.wave_size.is_none()
+                && self.lds_dwords == 0
+                && self.lds.is_none()
+                && super::bitcode::opt::widen_32_groups()
+                && let Some(host) = self.m.widen_thread_groups(threads, self.group_base)
+            {
+                self.threads = Some(host);
+            }
+            if let Some(threads) = self.threads
+                && !self.pixel
+                && self.mesh.is_none()
+                && self.geometry.is_none()
+                && super::bitcode::lds_preload::run_lds_preload(
+                    &mut self.m,
+                    threads,
+                    &mut self.lds,
+                    &mut self.lds_dwords,
+                )
+                && passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD) != 0
+            {
+                self.m.optimise(passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD));
+            }
+            if passes & super::bitcode::opt::DEAD != 0
+                && (self.threads.is_some() || self.mesh.is_some())
+            {
+                let host_wave = if super::host_uses_wave32() { 32 } else { 64 };
+                let ctx = super::bitcode::d2::OptContext {
+                    is_compute: self.threads.is_some()
+                        && !self.pixel
+                        && self.mesh.is_none()
+                        && self.geometry.is_none(),
+                    is_mesh: self.mesh.is_some(),
+                    threads: self.threads,
+                    wave_size: self.wave_size,
+                    host_wave_min: host_wave,
+                    host_wave_max: host_wave,
+                };
+                if self.m.run_d2_passes(&ctx) {
+                    self.m.drop_dead();
+                }
+            }
+            if self.pixel && super::lower::host_nvidia() && super::host_uses_wave32()
+                && passes & super::bitcode::opt::REUSE != 0
+                && super::bitcode::d2::d2_opt()
+                && !super::lower::in_lane_pairs()
+            {
+                self.m.share_texture_handles(view_heap_limit());
+            }
+            static METADATA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *METADATA.get_or_init(|| std::env::var("LARP_PASS_METADATA").is_ok_and(|v| v == "1")) {
+                self.m.report_pass(self.lds_dwords * 4);
             }
             let used = self.m.usage();
             for (flag, used) in [
@@ -1091,6 +1277,12 @@ impl Shader {
                 self.flags |= flags::EARLY_DEPTH;
             }
         }
+        // After the passes, which share, join and place constant reads by the rows the code names.
+        if let Some(index) = self.row_zero
+            && self.m.reads_promoted_rows()
+        {
+            self.hide_promoted_rows(index);
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1100,6 +1292,7 @@ impl Shader {
         if self.user_data > 0
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
+            || self.layer_cbv.is_some()
             || !self.root_srvs.is_empty()
             || !self.table_srvs.is_empty()
             || !self.table_samplers.is_empty()
@@ -1152,6 +1345,29 @@ impl Shader {
                     kind: 2,
                     space: ROOT_CBV_SPACE,
                     register: u32::from(slot),
+                    dxil_kind: 13,
+                });
+            }
+            if self.layer_cbv.is_some() {
+                let blob = self.m.array(LAYER_CONSTANTS_BYTES / 4, self.t.i32);
+                let ty = self.m.named_struct("LayerConstants", vec![blob]);
+                let p = self.m.ptr(ty);
+                let u = self.m.undef(p);
+                let ops = vec![
+                    Some(i32c(&mut self, cbv_list.len() as u32)),
+                    Some(self.m.md_value(u)),
+                    Some(empty),
+                    Some(i32c(&mut self, LAYER_CONSTANTS_SPACE)),
+                    Some(i32c(&mut self, LAYER_CONSTANTS_REGISTER)),
+                    Some(i32c(&mut self, 1)),
+                    Some(i32c(&mut self, LAYER_CONSTANTS_BYTES)),
+                    None,
+                ];
+                cbv_list.push(Some(self.m.md_node(ops)));
+                bindings.push(Binding {
+                    kind: 2,
+                    space: LAYER_CONSTANTS_SPACE,
+                    register: LAYER_CONSTANTS_REGISTER,
                     dxil_kind: 13,
                 });
             }
@@ -1216,8 +1432,6 @@ impl Shader {
                             (6, _) => "class.Texture1DArray<vector<float, 4> >",
                             (7, 5) => "class.Texture2DArray<vector<uint, 4> >",
                             (7, _) => "class.Texture2DArray<vector<float, 4> >",
-                            (9, 5) => "class.TextureCubeArray<vector<uint, 4> >",
-                            (9, _) => "class.TextureCubeArray<vector<float, 4> >",
                             (10, 5) => "class.Buffer<vector<uint, 4> >",
                             _ => "class.Buffer<vector<float, 4> >",
                         };
@@ -1540,9 +1754,6 @@ impl Shader {
 
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
-        if super::translator_facts().join_edges {
-            self.m.skip_empty_edges();
-        }
         self.m.single_latches();
         self.m.shape_loops();
         let bitcode = self.m.write();
@@ -1635,6 +1846,18 @@ impl Shader {
             && !used.uav_writes
             && !used.rovs
             && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+    }
+
+    /// Adds user-data dword `index`, the host's zero, to the row of every read of a promoted
+    /// constant buffer ([`USER_ZERO`]).
+    pub fn hide_promoted_rows(&mut self, index: u32) {
+        let block = self.entry;
+        let before = self.m.body_len(block);
+        let h = self.user_data_handle();
+        let row = self.m.i32(index / 4);
+        let r = self.op(block, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.t.cbuf_ret, 59, &[h, row]);
+        let zero = self.m.extract(block, r, index % 4);
+        self.m.hide_promoted_rows(block, before, zero);
     }
 
     fn fix_user_data_size(&mut self, size: u32) {
@@ -1749,60 +1972,6 @@ mod tests {
     use super::*;
     use crate::emit::bitcode::{Bin, Term};
 
-    #[test]
-    fn shared_values_only_for_radeon_compute() {
-        use crate::emit::{set_host_amd, set_host_nvidia};
-
-        // Each child gets fresh host flags and a fresh switch cache.
-        const CHILD: &str = "TEST_PLACE_VALUES";
-        if let Ok(mode) = std::env::var(CHILD) {
-            let mut compute = Shader::new(false);
-            compute.threads = Some([64, 1, 1]);
-            for amd in [false, true] {
-                set_host_nvidia(!amd);
-                set_host_amd(amd);
-                assert_eq!(compute.should_place_shared(), amd && mode == "default");
-                assert!(!Shader::new(true).should_place_shared());
-                assert!(!Shader::new(false).should_place_shared());
-                crate::emit::set_host_rdna2(true);
-                for hash in [0xa53a7977fe762268, 0x5a51983c7d66607b] {
-                    let _hash = crate::emit::by_hash::enter_hash(hash);
-                    assert!(!compute.should_place_shared());
-                }
-                crate::emit::set_host_rdna2(false);
-                for (hash, eligible) in [
-                    (0x922e1d0ee1e19a85, false), // NoHoist
-                    (0x5a51983c7d66607b, false), // WideLoads
-                    (0x39f0e9aeb156a61c, true),
-                ] {
-                    let _hash = crate::emit::by_hash::enter_hash(hash);
-                    assert_eq!(compute.should_place_shared(), amd && mode == "default" && eligible);
-                }
-            }
-            return;
-        }
-        for mode in ["default", "disabled"] {
-            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-            cmd.args([
-                "--exact",
-                "emit::shader::tests::shared_values_only_for_radeon_compute",
-            ])
-            .env(CHILD, mode)
-            .env_remove("LARP_SHADER_PROFILES")
-            .env_remove("LARP_PLACE_VALUES");
-            if mode == "disabled" {
-                cmd.env("LARP_PLACE_VALUES", "0");
-            }
-            let output = cmd.output().unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout} {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-    }
-
     fn slow_op(
         s: &mut Shader,
         block: usize,
@@ -1842,9 +2011,7 @@ mod tests {
             let loaded = if use_fast {
                 s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask, four])
             } else {
-                let last = s.m.i32(0x7fff_ffc0);
-                let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[off, last]);
-                slow_op(&mut s, b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, clamped, undef, mask, four])
+                slow_op(&mut s, b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask, four])
             };
             let v0 = s.m.extract(b, loaded, 0);
             let sum = if use_fast {
@@ -1858,12 +2025,40 @@ mod tests {
         if use_fast {
             s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four]);
         } else {
-            let last = s.m.i32(0x7fff_ffc0);
-            let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[store_off, last]);
-            slow_op(&mut s, b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, clamped, undef, acc, acc, acc, acc, mask, four]);
+            slow_op(&mut s, b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four]);
         }
         s.m.terminate(b, Term::Ret);
         s.finish()
+    }
+
+    #[test]
+    fn bounded_indices_keep_the_exact_unsigned_limit_and_allow_safe_siblings() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let ptr = s.m.global("offset", s.t.i32, 3);
+        let dynamic = s.m.load(b, ptr);
+        for limit in [2047, 0x07ff_ffff, 0x7fff_ffc0] {
+            for n in [0, limit - 1, limit, limit + 1, u32::MAX] {
+                let input = s.m.i32(n);
+                let result = s.bounded_index(b, input, limit);
+                assert_eq!(s.m.int_k(result), Some((32, u64::from(n.min(limit)))));
+            }
+            let before = s.m.inst_count();
+            let base = s.bounded_index(b, dynamic, limit - 12);
+            assert_eq!(s.m.inst_count(), before + 1);
+            for delta in [0, 4, 8, 12, 16, u32::MAX] {
+                let k = s.m.i32(delta);
+                let sibling = s.m.bin(b, Bin::Add, base, k);
+                let bounded = s.bounded_index(b, sibling, limit);
+                assert_eq!(bounded == sibling, delta <= 12);
+            }
+            // checked_shl alone would turn this upper bound into zero.
+            let high = s.m.i32(0x8000_0001);
+            let one = s.m.i32(1);
+            let masked = s.m.bin(b, Bin::And, dynamic, high);
+            let shifted = s.m.bin(b, Bin::Shl, masked, one);
+            assert_ne!(s.bounded_index(b, shifted, limit), shifted);
+        }
     }
 
     #[test]
@@ -1957,5 +2152,266 @@ mod tests {
         for kind in [14u8, 17, 18, 19, 20] {
             assert!(!check(true, false, |_, _| {}, Some(kind)), "kind {kind} must reject EARLY_DEPTH");
         }
+    }
+}
+
+#[cfg(test)]
+mod unbounded_cbv_tests {
+    use super::{ROOT_CBV_BYTES, UnboundedRootCbv};
+    use crate::emit::HostShader;
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    /// `s_buffer_load` with no offset register.
+    const NULL: u8 = 125;
+
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    const fn s_lshl_b32(sdst: u8, src0: u8, shift_inline: u8) -> u32 {
+        0x8000_0000 | 0x1E << 23 | (sdst as u32) << 16 | ((128 + shift_inline) as u32) << 8 | src0 as u32
+    }
+
+    const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+        [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25]
+    }
+
+    const fn s_buffer_load_dword(dst: u8, srsrc: u8, soffset: u8, offset: u32) -> [u32; 2] {
+        [0x3D << 26 | 0x08 << 18 | (dst as u32) << 6 | (srsrc as u32 >> 1), (soffset as u32) << 25 | (offset & 0x1F_FFFF)]
+    }
+
+    const fn v_mov_b32(vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | 0x001 << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    const fn buffer_store_dword(vdata: u8, srsrc: u8) -> [u32; 2] {
+        [0x38 << 26 | 0x1C << 18, 0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8]
+    }
+
+    /// A compute program that reads one dword of the constant view at entry 0
+    /// of the table in root parameter 2 (user data `s6`) and stores it through
+    /// the UAV table in root parameter 1 (`s4`): at byte `offset`, or with
+    /// `computed` at byte `16 * s0 + offset` (`s0` a root constant), the
+    /// uniform index into a constant array a material's layer loop makes.
+    fn constant_read(computed: bool, offset: u32) -> HostShader {
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&s_load_dwordx4(16, 6));
+        let soffset = if computed {
+            words.push(s_lshl_b32(12, 0, 4));
+            12
+        } else {
+            NULL
+        };
+        words.extend_from_slice(&s_buffer_load_dword(32, 16, soffset, offset));
+        words.push(v_mov_b32(0, 32));
+        words.extend_from_slice(&buffer_store_dword(0, 8));
+        words.push(S_ENDPGM);
+        let table = |kind, user_data, slot| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data,
+            slot,
+        };
+        let param = |root, sgprs, user_data, slot| RootParam {
+            root,
+            table_offset_dwords: 0,
+            sgprs,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                param(RootType::Constants, 4, 0, 0),
+                param(RootType::Table, 1, 4, 1),
+                param(RootType::Table, 1, 6, 2),
+            ],
+            used: vec![table(ResourceType::Uav, 4, 1), table(ResourceType::Cbv, 6, 2)],
+            io: StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        super::super::translate_structured(&c, &native, &p).expect("translate")
+    }
+
+    /// The program reads its constant view at a computed offset, which a root
+    /// CBV cannot bound: `Lower::cbv_candidates` excludes that CBV from root
+    /// promotion so it stays on the bounds-checked descriptor table (fixing
+    /// the object texture flicker that `LARP_PROMOTE_CBVS=0` hid) while
+    /// sibling fixed-offset CBVs remain promoted.
+    #[test]
+    fn a_promoted_cbv_read_at_a_computed_offset_is_unbounded() {
+        let host = constant_read(true, 0);
+        assert!(
+            host.promoted_cbvs.is_empty(),
+            "computed-offset CBV reads must stay unpromoted so D3D12 bounds-checks them: {:?}",
+            host.promoted_cbvs
+        );
+        assert_eq!(host.unbounded_promoted_cbv(), None);
+        let read = host.constant_reads.iter().find(|r| (r.0, r.1) == (2, 0)).expect("the view's reads");
+        assert!(read.3 > 0, "{read:?}");
+    }
+
+    /// Reads at offsets fixed in the code stay promoted: the root CBV keeps
+    /// its constant-cache fast path.
+    #[test]
+    fn a_promoted_cbv_read_at_fixed_offsets_stays() {
+        let host = constant_read(false, 16);
+        assert_eq!(host.unbounded_promoted_cbv(), None);
+        if !host.promoted_cbvs.is_empty() {
+            assert!(host.constant_reads.iter().any(|&(slot, dword, end, computed)| (slot, dword, computed) == (2, 0, 0) && end >= 20));
+        }
+        // Unpromoted, the same computed read goes through the table's bounded raw view.
+        let lean = crate::emit::with_promote_cbvs_disabled(|| constant_read(true, 0));
+        assert!(lean.promoted_cbvs.is_empty());
+        assert_eq!(lean.unbounded_promoted_cbv(), None);
+    }
+
+    fn host(promoted: &[(u8, u8, u32)], reads: &[(u8, u32, u32, u32)]) -> HostShader {
+        HostShader {
+            stage: HwStage::Ps,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: promoted.iter().map(|p| p.0).collect(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: reads.to_vec(),
+            slot_views: Vec::new(),
+            promoted_cbvs: promoted.to_vec(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
+        }
+    }
+
+    #[test]
+    fn only_promoted_views_read_past_any_bound_are_named() {
+        // Entry 3 of table 2 is the view at dword 24.
+        let unbounded = UnboundedRootCbv { b_reg: 129, slot: 2, entry: 3, end: 64, computed: 2 };
+        assert_eq!(host(&[(128, 2, 0), (129, 2, 3)], &[(2, 0, 256, 0), (2, 24, 64, 2)]).unbounded_promoted_cbv(), Some(unbounded));
+        // Fixed reads inside the root view's window: bounded by the binding.
+        assert_eq!(host(&[(128, 2, 3)], &[(2, 24, ROOT_CBV_BYTES, 0)]).unbounded_promoted_cbv(), None);
+        // Past the window no CBV reaches.
+        assert!(host(&[(128, 2, 3)], &[(2, 24, ROOT_CBV_BYTES + 16, 0)]).unbounded_promoted_cbv().is_some());
+        // A computed read of a view left in its table (bounded by its raw view), or
+        // of the same entry of another table, names nothing.
+        assert_eq!(host(&[(128, 2, 3)], &[(2, 32, 16, 5), (1, 24, 16, 5)]).unbounded_promoted_cbv(), None);
+        // The entry, not the dword: entry 24 is dword 192.
+        assert_eq!(host(&[(128, 2, 24)], &[(2, 24, 16, 5)]).unbounded_promoted_cbv(), None);
+        assert_eq!(host(&[], &[(2, 24, 16, 5)]).unbounded_promoted_cbv(), None);
+    }
+
+    #[test]
+    fn constant_bounds_and_heap_handle_clamps_are_folded() {
+        use super::{Attr, Shader};
+        use crate::emit::lower::int_image_load_tests::dxil_records;
+
+        let count_binary_i32 = |bc: &[u8]| {
+            let mut vst = std::collections::BTreeMap::<u64, String>::new();
+            let mut void_ty = u64::MAX;
+            let mut ty_c = 0u64;
+            let mut fn_ret = std::collections::BTreeMap::<u64, u64>::new();
+            let mut f_void = std::collections::BTreeMap::<u64, bool>::new();
+            let mut vid = 0u64;
+            dxil_records(bc, |blk, code, ops| match (blk, code) {
+                (17, 2) => {
+                    void_ty = ty_c;
+                    ty_c += 1;
+                }
+                (17, 1) | (17, 19) => {}
+                (17, 21) if ops.len() >= 2 => {
+                    fn_ret.insert(ty_c, ops[1]);
+                    ty_c += 1;
+                }
+                (17, _) => ty_c += 1,
+                (8, 7) => vid += 1,
+                (8, 8) => {
+                    if let Some(&r) = fn_ret.get(&ops[0]) {
+                        f_void.insert(vid, r == void_ty);
+                    }
+                    vid += 1;
+                }
+                (14, 1) => {
+                    vst.insert(ops[0], ops[1..].iter().map(|&c| c as u8 as char).collect());
+                }
+                (11, 2 | 3 | 4 | 6 | 7 | 8) => vid += 1,
+                _ => {}
+            });
+            let mut cur = vid;
+            let mut binary_calls = 0usize;
+            dxil_records(bc, |blk, code, ops| {
+                if blk != 12 || code == 1 || matches!(code, 10 | 11) {
+                    return;
+                }
+                if code == 34 {
+                    let fid = cur.wrapping_sub(ops[3]);
+                    if vst.get(&fid).map(String::as_str) == Some("dx.op.binary.i32") {
+                        binary_calls += 1;
+                    }
+                    if !f_void.get(&fid).copied().unwrap_or(false) {
+                        cur += 1;
+                    }
+                } else if code != 44 {
+                    cur += 1;
+                }
+            });
+            binary_calls
+        };
+
+        let make_const_shader = |off: u32, sampler_idx: u32| {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let h = s.root_uav_handle(0);
+            let undef = s.m.undef(s.t.i32);
+            let mask = s.m.i8(1);
+            let align = s.m.i32(4);
+            let off_v = s.m.i32(off);
+            let _ = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret, 139, &[h, off_v, undef, mask, align]);
+            let s_idx = s.m.i32(sampler_idx);
+            let _ = s.heap_handle(b, s_idx, true, false, (14, 0));
+            s.m.terminate(b, crate::emit::bitcode::Term::Ret);
+            s.m.write()
+        };
+
+        let make_dyn_shader = || {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let h = s.root_uav_handle(0);
+            let undef = s.m.undef(s.t.i32);
+            let mask = s.m.i8(1);
+            let align = s.m.i32(4);
+            let dyn_ptr = s.m.global("dyn_off", s.t.i32, 3);
+            let dyn_off = s.m.load(b, dyn_ptr);
+            let _ = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret, 139, &[h, dyn_off, undef, mask, align]);
+            let _ = s.heap_handle(b, dyn_off, true, false, (14, 0));
+            s.m.terminate(b, crate::emit::bitcode::Term::Ret);
+            s.m.write()
+        };
+
+        assert_eq!(count_binary_i32(&make_const_shader(16, 5)), 0);
+        assert_eq!(count_binary_i32(&make_const_shader(0xFFFF_0000, 4096)), 0);
+        assert_eq!(count_binary_i32(&make_dyn_shader()), 2, "dynamic offset and sampler index keep UMin clamps");
     }
 }

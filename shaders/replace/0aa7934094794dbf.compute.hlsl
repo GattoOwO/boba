@@ -8,10 +8,6 @@
 cbuffer UserData : register(b0) { uint4 user[2]; }
 ByteAddressBuffer tables : register(t252, space1);
 
-uint descriptor(uint entry) {
-    return min(tables.Load((user[1].x >> 5) * 4 + entry * 4), NULL_SLOT);
-}
-
 float roundHalf(float x) { return f16tof32(f32tof16(x)); }
 
 float evaluate(uint opcode, float x, float y) {
@@ -56,20 +52,23 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
     uint groupBase = (group.x + user[1].y) * GroupSize;
     uint id = groupBase + thread;
     // The constant view can be stored in the shared constant-buffer heap.
-    uint cbWord = tables.Load((user[1].x >> 5) * 4 + 7 * 4);
+    uint tableBase = (user[1].x >> 5) * 4;
+    uint4 tail = tables.Load4(tableBase + 16);
+    uint cbWord = tail.w;
     bool inHeap = (cbWord >> 31) != 0;
     ByteAddressBuffer cb = ResourceDescriptorHeap[inHeap ? HEAP_VIEW_SLOT : min(cbWord, NULL_SLOT)];
     uint base = inHeap ? cbWord << 4 : 0;
     uint4 offsets = cb.Load4(base);
     uint4 entry = cb.Load4(base + 16);
 
-    RWBuffer<uint4> packedWorkspace = ResourceDescriptorHeap[descriptor(0)];
-    RWBuffer<uint4> headers = ResourceDescriptorHeap[descriptor(1)];
-    RWBuffer<uint4> constants4 = ResourceDescriptorHeap[descriptor(2)];
-    globallycoherent RWBuffer<uint> workspace = ResourceDescriptorHeap[descriptor(3)];
-    RWBuffer<uint4> controls4 = ResourceDescriptorHeap[descriptor(4)];
-    RWBuffer<uint> output = ResourceDescriptorHeap[descriptor(5)];
-    RWBuffer<uint> program = ResourceDescriptorHeap[descriptor(6)];
+    uint4 slots = min(tables.Load4(tableBase), NULL_SLOT);
+    RWBuffer<uint4> packedWorkspace = ResourceDescriptorHeap[slots.x];
+    RWBuffer<uint4> headers = ResourceDescriptorHeap[slots.y];
+    RWBuffer<uint4> constants4 = ResourceDescriptorHeap[slots.z];
+    globallycoherent RWBuffer<uint> workspace = ResourceDescriptorHeap[slots.w];
+    RWBuffer<uint4> controls4 = ResourceDescriptorHeap[min(tail.x, NULL_SLOT)];
+    RWBuffer<uint> output = ResourceDescriptorHeap[min(tail.y, NULL_SLOT)];
+    RWBuffer<uint> program = ResourceDescriptorHeap[min(tail.z, NULL_SLOT)];
 
     uint4 header = headers[entry.x * 2];
     uint controls = (header.x + 3) / 4;
@@ -100,26 +99,29 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
     uint table = entry.x * 8;
     uint start = program[table + 8 + id / width];
     uint streamRounds = program[table + start];
-    uint pc = start + 1;
+    uint pc = table + start + 1;
     uint workBase = entry.y * 8;
     for (uint round = 0; round < header.w; ++round) {
         AllMemoryBarrierWithGroupSync();
         if (round >= streamRounds) continue;
-        uint operations = program[table + pc++];
+        uint operations = program[pc++];
         for (uint i = 0; i < operations; ++i) {
+            // The table base is eight-word aligned, so align the absolute PC directly.
             pc = (pc + 7) & ~7u;
             // Each expression begins with an 8-bit opcode, a 16-bit
             // destination and a 16-bit length, followed by operand indices.
-            uint a = program[table + pc];
-            uint b = program[table + pc + 1];
-            uint c = program[table + pc + 2];
+            uint a = program[pc];
+            uint b = program[pc + 1];
+            uint c = program[pc + 2];
             uint opcode = a & 255;
             uint dest = (a >> 8) | ((b & 255) << 8);
             uint count = (b >> 8) | ((c & 255) << 8);
-            uint arity = (opcode >= 2 && opcode <= 6) || opcode == 9 || opcode == 10 ? 2 :
-                         opcode >= 7 && opcode <= 14 ? 1 : 0;
-            if (lane < count && arity != 0) {
-                uint cursor = table + pc + 2 + arity * lane;
+            // Opcodes 2..14 take one operand, plus one for 2..6 and 9..10.
+            bool binary = (opcode - 2u <= 4u) | (opcode - 9u <= 1u);
+            bool valid = opcode - 2u <= 12u;
+            uint arity = uint(valid) + uint(binary);
+            if ((lane < count) & valid) {
+                uint cursor = pc + 2 + arity * lane;
                 uint low = program[cursor];
                 uint high = program[cursor + 1];
                 uint first = (low >> 8) | ((high & 255) << 8);

@@ -55,8 +55,8 @@
 //! difference is a write with no event.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, RwLock};
 
 /// Every creation seen in the two heaps and the misses named by them.
 #[cfg(feature = "diagnostics")]
@@ -65,18 +65,33 @@ pub(crate) mod seen;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod rings;
 
-/// `LARP_OBJECT_DIRECT=1` (opt-in, default off; LarpCity #5707): an
-/// object's copy in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`),
-/// written in place at first use and a write lock's close where safe
-/// (`crate::shadow::objdirect`). Read once.
+/// `LARP_OBJECT_DIRECT` (on by default, `0|off|false|no` turns it off;
+/// LarpCity #5707): an object's copy in CPU-mapped card memory
+/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`), written in place at first use and a write
+/// lock's close where safe (`crate::shadow::objdirect`). Read once.
 pub(crate) fn direct_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_OBJECT_DIRECT").is_ok_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        })
-    })
+    *ON.get_or_init(|| crate::optimization("LARP_OBJECT_DIRECT"))
+}
+
+/// `LARP_OBJECT_SLAB` (on by default, `0|off|false|no` turns it off): the
+/// mapped copy of a small object is a slice of a shared buffer
+/// (`crate::directslab`), not a buffer of its own. Read once.
+pub(crate) fn slab_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_OBJECT_SLAB"))
+}
+
+/// `LARP_OBJECT_ONCE` (off by default, `1|on|true|yes` turns it on): an
+/// object used under an open write lock is not read again for a submission
+/// that an earlier submission's read of it covers ([`send_at_submission`]).
+/// Read once.
+fn once_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::abtest::pick(
+        "LARP_OBJECT_ONCE",
+        crate::perf_flags::env_bool_default_off(&ON, "LARP_OBJECT_ONCE", "locked buffer objects read once for the submissions queued by then"),
+    )
 }
 
 /// The heap an object of the class lies in.
@@ -162,6 +177,9 @@ pub(crate) struct Object {
     open: AtomicU32,
     /// Lock openings, closes and uploads so far (the check's generation).
     events: AtomicU64,
+    /// When a submission last began to read the bytes it sent up. Used
+    /// under the submission lock only.
+    read_at: std::sync::Mutex<crate::submitahead::Moment>,
     /// Registered by the API's creation inside the title's call.
     by_api: bool,
     /// Its memory is the caller's (the creation's memory field), not
@@ -203,6 +221,7 @@ impl Object {
             left: AtomicU8::new(0),
             open: AtomicU32::new(0),
             events: AtomicU64::new(0),
+            read_at: Default::default(),
             by_api,
             borrowed,
             used: AtomicBool::new(false),
@@ -511,46 +530,10 @@ pub(crate) fn destination(at: usize, len: usize) {
 /// count ([`opened`]).
 static OPENED: AtomicU64 = AtomicU64::new(0);
 
-/// Number of buffer objects currently tracked in [`OPEN_LOCKED`].
-static OPEN_NOW: AtomicUsize = AtomicUsize::new(0);
-
-/// Buffer objects currently holding at least one open write lock (`open > 0`),
-/// keyed by `Arc::as_ptr(object) as usize` (ported from VIctory Bogdy PR #654
-/// by `@EmoIce`, GPL-3.0-or-later). Leaf lock: never acquires another lock or
-/// drops a strong `Arc<Object>` while held.
-static OPEN_LOCKED: std::sync::Mutex<Option<crate::host::FastMap<usize, Weak<Object>>>> =
-    std::sync::Mutex::new(None);
-
-impl Drop for Object {
-    fn drop(&mut self) {
-        if *self.open.get_mut() > 0 {
-            let mut guard = OPEN_LOCKED.lock().unwrap_or_else(|e| e.into_inner());
-            if guard
-                .as_mut()
-                .and_then(|map| map.remove(&(std::ptr::from_ref(self) as usize)))
-                .is_some()
-            {
-                OPEN_NOW.fetch_sub(1, std::sync::atomic::Ordering::Release);
-            }
-        }
-    }
-}
-
 /// A write lock (any mode but read) was opened on `object` (`tex_lock`
 /// returned true).
-pub(crate) fn lock_opened(object: &Arc<Object>) {
-    let prev = object.open.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    if prev == 0 {
-        let mut guard = OPEN_LOCKED.lock().unwrap_or_else(|e| e.into_inner());
-        if object.open.load(std::sync::atomic::Ordering::Acquire) > 0
-            && guard
-                .get_or_insert_with(Default::default)
-                .insert(Arc::as_ptr(object) as usize, Arc::downgrade(object))
-                .is_none()
-        {
-            OPEN_NOW.fetch_add(1, std::sync::atomic::Ordering::Release);
-        }
-    }
+pub(crate) fn lock_opened(object: &Object) {
+    object.open.fetch_add(1, Relaxed);
     OPENED.fetch_add(1, std::sync::atomic::Ordering::Release);
     object.events.fetch_add(1, Relaxed);
     add(LOCKS, 1);
@@ -570,54 +553,12 @@ pub(crate) fn opened() -> u64 {
 /// A write lock on `object` closes (`tex_unlock` at entry): whether one
 /// was seen open.
 pub(crate) fn lock_closing(object: &Object) -> bool {
-    let prev = object.open.fetch_update(
-        std::sync::atomic::Ordering::AcqRel,
-        std::sync::atomic::Ordering::Acquire,
-        |n| n.checked_sub(1),
-    );
-    let seen = prev.is_ok();
-    if prev == Ok(1) {
-        let mut guard = OPEN_LOCKED.lock().unwrap_or_else(|e| e.into_inner());
-        if object.open.load(std::sync::atomic::Ordering::Acquire) == 0
-            && guard
-                .as_mut()
-                .and_then(|map| map.remove(&(std::ptr::from_ref(object) as usize)))
-                .is_some()
-        {
-            OPEN_NOW.fetch_sub(1, std::sync::atomic::Ordering::Release);
-        }
-    }
+    let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
     object.events.fetch_add(1, Relaxed);
     if !seen {
         add(CLOSES_UNSEEN, 1);
     }
     seen
-}
-
-/// Returns every buffer object currently holding an open write lock whose
-/// `Arc::as_ptr` pointer satisfies `want`, in O(#open_locks) time.
-/// Drops `OPEN_LOCKED` before checking/retaining strong references so no
-/// `Object::drop` can ever run while `OPEN_LOCKED` is held.
-#[cfg_attr(feature = "diagnostics", allow(dead_code))]
-pub(crate) fn open_locks_matching(mut want: impl FnMut(usize) -> bool) -> Vec<Arc<Object>> {
-    if OPEN_NOW.load(std::sync::atomic::Ordering::Acquire) == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    {
-        let guard = OPEN_LOCKED.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(map) = guard.as_ref() {
-            for (&ptr, weak) in map {
-                if want(ptr)
-                    && let Some(obj) = weak.upgrade()
-                {
-                    out.push(obj);
-                }
-            }
-        }
-    }
-    out.retain(|obj| obj.lock_open());
-    out
 }
 
 /// What a close of a write lock did with the object's bytes.
@@ -680,16 +621,69 @@ pub(crate) fn lock_event(object: &Object) {
     object.events.fetch_add(1, Relaxed);
 }
 
-/// An object's bytes went up at the submission of a list that used it
-/// under an open write lock (counted).
-pub(crate) fn sent_at_submission(bytes: u64) {
-    add(AT_SUBMIT, 1);
-    add(AT_SUBMIT_BYTES, bytes);
+/// `object` was used by a submission's lists while a write lock on it was
+/// open: its bytes as they are now go up ahead of them.
+///
+/// But for bytes an earlier submission read when these lists, of the title's
+/// call `call` (`crate::submitahead::sending`), had been queued already: what
+/// they read was written by then. Those went up ahead of that submission, and
+/// every later one, on either host queue, goes behind them.
+pub(crate) fn send_at_submission(object: &Arc<Object>, call: u64) {
+    let mut read_at = object.read_at.lock().unwrap_or_else(|e| e.into_inner());
+    // Counted with the switch off too, as if the read were left out.
+    let covered = read_at.covers(call);
+    let count = &SUBMITTED[usize::from(covered)];
+    count[0].fetch_add(1, Relaxed);
+    count[1].fetch_add(object.len as u64, Relaxed);
+    if covered && once_wanted() {
+        return;
+    }
+    lock_event(object);
+    // Before the read begins.
+    let now = crate::submitahead::Moment::now();
+    let failed = EVER[NO_UPLOAD].load(Relaxed);
+    if matches!(crate::shadow::object_written(object), Closed::Sent) {
+        add(AT_SUBMIT, 1);
+        add(AT_SUBMIT_BYTES, object.len as u64);
+        // Not if they found no upload memory.
+        if !covered && EVER[NO_UPLOAD].load(Relaxed) == failed {
+            *read_at = now;
+        }
+    }
 }
 
-/// An upload of an object's bytes found no upload memory (counted).
-pub(crate) fn no_upload() {
-    add(NO_UPLOAD, 1);
+/// Since the last line, uses of objects under an open write lock at
+/// submissions: not covered by an earlier submission's read, and covered
+/// (count, bytes).
+static SUBMITTED: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+
+/// [`SUBMITTED`]'s line with the frame line, if there were any.
+pub(crate) fn line(frames: f64) {
+    let [[own, own_bytes], [covered, covered_bytes]] =
+        SUBMITTED.each_ref().map(|c| c.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames));
+    if own + covered > 0.0 {
+        tracing::info!(
+            "buffer objects under an open write lock, at submissions per frame: {own:.1} ({:.2} MB) read; \
+             {covered:.1} ({:.2} MB) covered by an earlier submission's read, {} (LARP_OBJECT_ONCE)",
+            own_bytes / 1e6,
+            covered_bytes / 1e6,
+            if once_wanted() { "left out" } else { "read again" },
+        );
+    }
+}
+
+/// An upload of the bytes of the object at `[start, start + len)` found no
+/// upload memory (counted; said at 1, 2, 4, 8 ...). At a lock's close its
+/// copy keeps the old bytes until the next close; a first use asks again.
+pub(crate) fn no_upload(start: u64, len: u64) {
+    if let Some(n) = crate::nth_said(&EVER[NO_UPLOAD]) {
+        tracing::warn!(
+            n,
+            start = format_args!("{start:#x}"),
+            len,
+            "buffer object: its bytes could not go up to its copy, no upload buffer (said at 1, 2, 4, 8 ...)"
+        );
+    }
 }
 
 /// An upload arena was made (`crate::shadow`'s upload memory), or an
@@ -1179,73 +1173,4 @@ pub(crate) fn report(frames: f64) {
         ever[CHANGED],
         ever[UNREADABLE],
     );
-}
-
-#[cfg(test)]
-mod open_lock_tests {
-    use super::*;
-
-    #[test]
-    fn open_locks_matching_tracks_nested_locks_unseen_closes_and_drop() {
-        let a = Object::new(0x1000, 256, 0, 0, Heap::WcHeap, false, false);
-        let b = Object::new(0x2000, 256, 0, 0, Heap::Coherent, false, false);
-        let a_ptr = Arc::as_ptr(&a) as usize;
-        let b_ptr = Arc::as_ptr(&b) as usize;
-        let ours = |p: usize| p == a_ptr || p == b_ptr;
-
-        assert!(open_locks_matching(ours).is_empty());
-        assert!(!lock_closing(&a));
-
-        lock_opened(&a);
-        lock_opened(&a);
-        lock_opened(&b);
-        let mut got: Vec<usize> = open_locks_matching(ours)
-            .iter()
-            .map(|o| Arc::as_ptr(o) as usize)
-            .collect();
-        got.sort_unstable();
-        let mut expected = vec![a_ptr, b_ptr];
-        expected.sort_unstable();
-        assert_eq!(got, expected);
-
-        assert!(lock_closing(&a));
-        assert!(a.lock_open());
-        assert_eq!(open_locks_matching(|p| p == a_ptr).len(), 1);
-
-        assert!(lock_closing(&a));
-        assert!(!a.lock_open());
-        assert!(open_locks_matching(|p| p == a_ptr).is_empty());
-        assert_eq!(open_locks_matching(|p| p == b_ptr).len(), 1);
-
-        // Dropping an object while still write-locked removes its entry cleanly.
-        drop(b);
-        assert!(open_locks_matching(|p| p == b_ptr).is_empty());
-    }
-
-    #[test]
-    fn open_locks_concurrent_open_close_leaves_no_stale_or_missing_entry() {
-        let obj = Object::new(0x3000, 512, 0, 0, Heap::WcHeap, false, false);
-        let ptr = Arc::as_ptr(&obj) as usize;
-        let threads: Vec<_> = (0..4)
-            .map(|_| {
-                let obj = obj.clone();
-                std::thread::spawn(move || {
-                    for _ in 0..2_000 {
-                        lock_opened(&obj);
-                        assert!(obj.lock_open());
-                        assert!(lock_closing(&obj));
-                    }
-                })
-            })
-            .collect();
-        for t in threads {
-            t.join().unwrap();
-        }
-        assert!(!obj.lock_open());
-        assert!(open_locks_matching(|p| p == ptr).is_empty());
-        lock_opened(&obj);
-        assert_eq!(open_locks_matching(|p| p == ptr).len(), 1);
-        assert!(lock_closing(&obj));
-        assert!(open_locks_matching(|p| p == ptr).is_empty());
-    }
 }

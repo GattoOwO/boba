@@ -34,6 +34,8 @@
 //   v4 to t. v14 counts iterations from 0 (0x180, 0x894); the code after X takes
 //   a count past 0xfffe as a hit.
 
+// Table offsets (uint >> 5) << 2 and shift offsets (slot <= 0x1fffff) << 2
+// are already aligned and below the translated 0x7fffffc0 byte limit.
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
 cbuffer _36_38 : register(b0, space0)
@@ -50,11 +52,9 @@ ByteAddressBuffer heap_ByteAddressBuffer(uint i) { ByteAddressBuffer r = Resourc
 RWByteAddressBuffer heap_RWByteAddressBuffer(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 
 static uint3 gl_WorkGroupID;
-static uint gl_LocalInvocationIndex;
 struct SPIRV_Cross_Input
 {
     uint3 gl_WorkGroupID : SV_GroupID;
-    uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
 static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _241;
@@ -67,38 +67,38 @@ uint spvPackHalf2x16(float2 value)
 
 float2 spvUnpackHalf2x16(uint value)
 {
-    return f16tof32(uint2(value & 0xffff, value >> 16));
+    // f16tof32 consumes only the low 16 bits of each component.
+    return f16tof32(uint2(value, value >> 16));
 }
 
 void comp_main()
 {
     uint4 _51 = asuint(_38_m0[1u]);
-    uint _56 = WaveReadLaneFirst(gl_LocalInvocationIndex);
     uint _64 = _51.y;
-    uint _67 = ((gl_WorkGroupID.x + _51.z) << 5u) + (((_56 & 4294967264u) + WaveGetLaneIndex()) % 32u);
+    // Wave32 leaves the mask word uniform even when the record index wraps.
+    uint group = (gl_WorkGroupID.x + _51.z) & 0x7ffffffu;
+    uint lane = WaveGetLaneIndex();
+    uint _67 = (group << 5u) + lane;
     uint _264;
-    if (0u != (asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min(((_64 >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(min((_67 >> 5u), 134217727u)).x) & (1u << (_67 & 31u))))
+    if (0u != (asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>(((_64 >> 5u) << 2u)))), 999999u)).Load(group).x) & (1u << lane)))
     {
-        uint _108 = min((((_51.x + 160u) >> 5u) << 2u), 2147483584u);
-        uint _113 = asuint(asfloat(table_lists.Load<uint>((_108 >> 2u) * 4 + 0)));
+        uint _108 = ((_51.x + 160u) >> 5u) << 2u;
+        uint _113 = asuint(asfloat(table_lists.Load<uint>(_108)));
         uint _114 = min(_113, 999999u);
-        uint _125 = asuint(asfloat(view_shifts.Load<uint>((min((min(_113, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+        uint _125 = asuint(asfloat(view_shifts.Load<uint>(min(_113, 2097151u) << 2u)));
         uint _126 = _67 * 512u;
         uint _128 = _126 + _125;
         uint _132 = min(((_128 < _125) ? _126 : _128), 2147483584u) >> 2u;
-        float4 _145 = asfloat(uint4(heap_ByteAddressBuffer(_114).Load<uint>(_132 * 4 + 0), heap_ByteAddressBuffer(_114).Load<uint>((_132 + 1u) * 4 + 0), heap_ByteAddressBuffer(_114).Load<uint>((_132 + 2u) * 4 + 0), heap_ByteAddressBuffer(_114).Load<uint>((_132 + 3u) * 4 + 0)));
+        float4 _145 = asfloat(heap_ByteAddressBuffer(_114).Load4(_132 * 4u));
         float _146 = _145.x;
         float _147 = _145.y;
         float _148 = _145.z;
         float2 _156 = spvUnpackHalf2x16((asuint(_145.w) >> 16u) & 65535u);
         float _157 = _156.x;
         uint _159 = _126 + 20u;
-        uint _165 = asuint(asfloat(table_lists.Load<uint>((_108 >> 2u) * 4 + 0)));
-        uint _173 = asuint(asfloat(view_shifts.Load<uint>((min((min(_165, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint _174 = _159 + _173;
-        uint _177 = min(_165, 999999u);
-        uint _180 = min(((_174 < _173) ? _159 : _174), 2147483584u) >> 2u;
-        float2 _188 = asfloat(uint2(heap_ByteAddressBuffer(_177).Load<uint>(_180 * 4 + 0), heap_ByteAddressBuffer(_177).Load<uint>((_180 + 1u) * 4 + 0)));
+        uint _174 = _159 + _125;
+        uint _180 = min(((_174 < _125) ? _159 : _174), 2147483584u) >> 2u;
+        float2 _188 = asfloat(heap_ByteAddressBuffer(_114).Load2(_180 * 4u));
         uint _190 = asuint(_188.x);
         float2 _194 = spvUnpackHalf2x16(_190 >> 16u);
         float _195 = _194.x;
@@ -140,8 +140,8 @@ void comp_main()
         _264 = 2139095039u;
     }
     uint _265 = _67 * 8u;
-    uint _271 = asuint(asfloat(table_lists.Load<uint>((min((((_64 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-    uint _279 = asuint(asfloat(view_shifts.Load<uint>((min((min(_271, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+    uint _271 = asuint(asfloat(table_lists.Load<uint>((((_64 + 64u) >> 5u) << 2u))));
+    uint _279 = asuint(asfloat(view_shifts.Load<uint>(min(_271, 2097151u) << 2u)));
     uint _280 = _265 + _279;
     uint _283 = min(_271, 999999u);
     heap_RWByteAddressBuffer(_283).Store<uint>((min(((_280 < _279) ? _265 : _280), 2147483584u) >> 2u) * 4 + 0, _264);
@@ -152,6 +152,5 @@ void comp_main()
 void main(SPIRV_Cross_Input stage_input)
 {
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
-    gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();
 }

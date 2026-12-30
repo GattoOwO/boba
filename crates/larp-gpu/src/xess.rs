@@ -654,9 +654,11 @@ pub(crate) fn dispatch(
     } else {
         std::ptr::null_mut()
     };
+    // The colour and the motion vectors without their broken texels.
+    let cleaned = crate::dlss::cleaned_inputs(list, state, ctx.flags, color, vectors, d.render, d.upscale);
     let params = ExecuteParams {
-        color: color.as_raw(),
-        velocity: vectors.as_raw(),
+        color: cleaned[0].as_ref().unwrap_or(color).as_raw(),
+        velocity: cleaned[1].as_ref().unwrap_or(vectors).as_raw(),
         depth: depth.as_raw(),
         exposure_scale: exposure_texture,
         responsive_mask: std::ptr::null_mut(),

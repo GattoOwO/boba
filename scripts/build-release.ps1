@@ -1,57 +1,53 @@
 <#
 .SYNOPSIS
-Builds and packages the portable Windows x64 release (vodka.exe and vodka-launcher.exe).
+Builds and packages the portable Windows x64 release (tequila.exe, tequila-launcher.exe and the
+native version's own files in native\).
 .DESCRIPTION
 Both programs are built from the current checkout with a fresh build ID (commit + time) that is
 compiled into them (apps/larp/build.rs, launcher/src-tauri/build.rs). Before and after zipping,
 the script checks that both executables carry that ID, so an executable left over from an
-earlier build or another target folder can never be packaged (v0.4.14 shipped a stale
-vodka.exe that way). It also refuses a checkout with uncommitted changes and versions that
-disagree between the launcher manifests and CHANGELOG.md.
+earlier build or another target folder can never be packaged. It also refuses a dirty checkout
+or versions that disagree between the launcher manifests and CHANGELOG.md.
 .PARAMETER TargetDir
 Cargo output directory. Defaults to CARGO_TARGET_DIR, then the checkout's target directory.
 The launcher is built into <TargetDir>\launcher.
-.PARAMETER PgoProfdata
-Merged LLVM profile for vodka.exe only. The runtime toolchain needs llvm-tools to verify it.
-.PARAMETER Toolchain
-Optional rustup toolchain for vodka.exe only (for example, stable).
-.PARAMETER SkipBuild
-Packages existing builds. Both must carry a build ID of the current commit, from the same run
-of this script.
-.PARAMETER SkipManifestCheck
-For packaging tests with dummy executables only. Requires -SkipBuild.
-.PARAMETER SkipInstaller
-Builds only portable packages and removes any previous installer from dist.
-.PARAMETER WithLinux
-Also package vodka-linux-x86_64.tar.gz for Wine or Proton using Python 3.10+ on PATH.
-Omitting this switch removes any previous Linux archive from dist.
-.PARAMETER LinuxLauncher
-Path to the native x86-64 Tauri launcher from a trusted Linux build of this commit.
-.PARAMETER LinuxLauncherSha256
-SHA-256 supplied by that build, verified before and after packing.
+The native version (native/, a workspace of its own) is built into <TargetDir>\native.
+.PARAMETER D3D12Core
+Microsoft's D3D12Core.dll of the Agility SDK 1.620.2, with its LICENSE.txt beside it. It goes into
+native\D3D12 of the package, where the game's program looks for it. Defaults to
+TEQUILA_D3D12CORE, then D3D12\D3D12Core.dll in the checkout. Never downloaded here: the launcher's
+Runtimes page or scripts\get-runtimes.ps1 installs one.
+.PARAMETER Lto
+How the programs are linked: fat, as every published build is, or thin, which takes minutes instead of
+the better part of an hour and is for trying the package only. The closing line names it.
+.PARAMETER PipelineList
+A list of the engine's pipelines for tequila.exe to carry (apps/larp/src/native/list.rs), made with
+"tequila pipeline-list --carry <file> <render.pipelines>". With it a player's first native session has
+them compiled before play; without it only those that need no list, and the first session stutters. It
+holds hashes of the game's programs and states, none of the programs. Defaults to TEQUILA_NATIVE_LIST.
 .PARAMETER BuildId
-Shared <commit12>-<yyyyMMddHHmmss> identity. Required for a fresh -WithLinux build.
-With -SkipBuild the staged Windows executables provide the identity.
+Explicit build ID (<commit12>-<yyyyMMddHHmmss>) to stamp in build mode or require in -SkipBuild mode.
+When omitted, build mode generates a fresh UTC timestamp and -SkipBuild accepts any ID matching HEAD.
+.PARAMETER SkipBuild
+Packages existing builds. All must carry a build ID of the current commit, from the same run
+of this script.
+.PARAMETER SkipInstaller
+Builds only the portable package and removes any previous installer from dist.
 .PARAMETER AllowDirty
 Packages a checkout with uncommitted changes, including untracked files (test builds only).
 .EXAMPLE
-.\scripts\build-release.ps1 -TargetDir ..\vodka-fat
-.EXAMPLE
-.\scripts\build-release.ps1 -Toolchain stable -PgoProfdata path\to\merged.profdata
+.\scripts\build-release.ps1 -TargetDir F:\DevCaches\tequila-fat
 #>
 [CmdletBinding()]
 param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
+    [string]$D3D12Core = $env:TEQUILA_D3D12CORE,
+    [ValidateSet('fat', 'thin')][string]$Lto = 'fat',
+    [string]$PipelineList = $env:TEQUILA_NATIVE_LIST,
+    [string]$BuildId = '',
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
-    [switch]$WithLinux,
-    [string]$LinuxLauncher,
-    [string]$LinuxLauncherSha256,
-    [string]$BuildId,
     [switch]$AllowDirty,
-    [string]$PgoProfdata,
-    [string]$Toolchain,
-    [switch]$SkipManifestCheck,
     [switch]$Help
 )
 
@@ -59,94 +55,6 @@ $ErrorActionPreference = 'Stop'
 if ($Help) {
     Get-Help $PSCommandPath -Detailed
     return
-}
-if ($SkipManifestCheck -and -not $SkipBuild) {
-    throw '-SkipManifestCheck requires -SkipBuild and is only for packaging tests.'
-}
-if ($SkipBuild -and ($PSBoundParameters.ContainsKey('Toolchain') -or $PSBoundParameters.ContainsKey('PgoProfdata'))) {
-    throw '-Toolchain and -PgoProfdata cannot be used with -SkipBuild.'
-}
-if ($PSBoundParameters.ContainsKey('Toolchain') -and $Toolchain -cnotmatch '\A[A-Za-z0-9._-]+\z') {
-    throw 'Invalid -Toolchain. Use only letters, digits, dots, underscores and hyphens.'
-}
-
-function Find-LlvmProfdata([string]$Sysroot) {
-    $rustlib = Join-Path $Sysroot 'lib\rustlib'
-    foreach ($dir in (Get-ChildItem -LiteralPath $rustlib -Directory -ErrorAction SilentlyContinue)) {
-        $tool = Join-Path $dir.FullName 'bin\llvm-profdata.exe'
-        if ([IO.File]::Exists($tool)) { return $tool }
-    }
-}
-
-function Assert-PgoProfdataCompatible([string]$ProfilePath, [string]$Toolchain) {
-    $selector = @(if ($Toolchain) { "+$Toolchain" })
-    # Match Cargo's working directory so rustup sees the checkout's override.
-    Push-Location -LiteralPath $repo
-    try {
-        $sysroot = & rustc @selector --print sysroot
-        if ($LASTEXITCODE -ne 0 -or -not $sysroot) { throw 'Could not determine the runtime rustc sysroot.' }
-        $effective = if ($Toolchain) { $Toolchain } else { Split-Path -Leaf $sysroot }
-        $llvmProfdata = Find-LlvmProfdata $sysroot
-        if (-not $llvmProfdata) {
-            throw "Missing llvm-profdata.exe for $effective. Run: rustup component add llvm-tools --toolchain $effective"
-        }
-
-        # Windows PowerShell treats redirected native stderr as errors under Stop.
-        $ErrorActionPreference = 'Continue'
-        $global:LASTEXITCODE = $null
-        $output = & $llvmProfdata show $ProfilePath 2>&1
-        if ($LASTEXITCODE -eq 0) {
-            $count = if (($output -join "`n") -match '(?m)^Total functions:\s*(\d+)') {
-                ' ({0:N0} functions)' -f [long]$Matches[1]
-            }
-            Write-Host "Verified PGO profile with $effective$count."
-            return
-        }
-
-        $version = & rustc @selector --version
-        $message = "Cannot use -PgoProfdata with $effective ($version).`n$($output -join "`n")"
-        if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) { throw $message }
-        # Verbose listing includes sysroots, even for toolchains without llvm-tools.
-        foreach ($line in (& rustup toolchain list --verbose 2>$null)) {
-            if ($line -notmatch '^([A-Za-z0-9._-]+)\s+(?:\([^)]+\)\s+)?(.+)$') { continue }
-            $name = $Matches[1]
-            $root = $Matches[2]
-            if ($root -eq $sysroot) { continue }
-            $candidate = Find-LlvmProfdata $root
-            if (-not $candidate) { continue }
-            $global:LASTEXITCODE = $null
-            & $candidate show $ProfilePath *> $null
-            if ($LASTEXITCODE -eq 0) {
-                $name = $name -replace '-x86_64-pc-windows-msvc$', ''
-                $message += "`nRe-run with -Toolchain $name"
-            }
-        }
-        throw $message
-    } finally {
-        Pop-Location
-    }
-}
-
-$repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
-if ($PSBoundParameters.ContainsKey('PgoProfdata')) {
-    $profileArgument = $PgoProfdata
-    $profilePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PgoProfdata)
-    if (-not [IO.File]::Exists($profilePath)) {
-        throw "Missing -PgoProfdata file '$PgoProfdata'."
-    }
-    Assert-PgoProfdataCompatible -ProfilePath $profilePath -Toolchain $Toolchain
-    $PgoProfdata = $profilePath.Replace('\', '/')
-}
-
-# PowerShell 7 binds a $null argument to an empty string, so SetEnvironmentVariable
-# would leave a variable set to "" instead of removing it. Cargo rejects an empty
-# CARGO_PROFILE_RELEASE_CODEGEN_UNITS, so remove the variable explicitly.
-function Set-ProcessEnvironmentVariable([string]$Name, $Value) {
-    if ($null -eq $Value) {
-        Remove-Item -LiteralPath "Env:$Name" -ErrorAction SilentlyContinue
-    } else {
-        [Environment]::SetEnvironmentVariable($Name, [string]$Value, 'Process')
-    }
 }
 
 function Find-Dxc {
@@ -194,10 +102,10 @@ function Find-Makensis {
     throw 'NSIS makensis.exe could not be found. Install NSIS, set MAKENSIS, or pass -SkipInstaller.'
 }
 
-# The build IDs (`VODKA-BUILD-ID:<commit12>-<yyyyMMddHHmmss>;`) found in an executable's bytes.
+# The build IDs (`TEQUILA-BUILD-ID:<commit12>-<yyyyMMddHHmmss>;`) found in an executable's bytes.
 function Get-BuildIds([byte[]]$Bytes) {
     $text = [Text.Encoding]::GetEncoding(28591).GetString($Bytes)
-    @([regex]::Matches($text, 'VODKA-BUILD-ID:([0-9a-f]{12}-\d{14});') | ForEach-Object { $_.Groups[1].Value } |
+    @([regex]::Matches($text, 'TEQUILA-BUILD-ID:([0-9a-f]{12}-[0-9]{14});') | ForEach-Object { $_.Groups[1].Value } |
         Select-Object -Unique)
 }
 
@@ -213,9 +121,9 @@ function Assert-BuildId([string]$Name, [byte[]]$Bytes, [string]$Expected) {
 # Read only the launcher's [package] or [[package]] table, never a dependency's version.
 function Get-LauncherVersion([string]$Path) {
     $packages = @((Get-Content -LiteralPath $Path -Raw) -csplit '(?m)^(?=\[)' |
-        Where-Object { $_ -cmatch '^(?:\[package\]|\[\[package\]\])\s' -and $_ -cmatch '(?m)^name\s*=\s*"larp-launcher"\s*$' })
+        Where-Object { $_ -cmatch '^(?:\[package\]|\[\[package\]\])\s' -and $_ -cmatch '(?m)^name\s*=\s*"boba-launcher"\s*$' })
     if ($packages.Count -ne 1 -or $packages[0] -cnotmatch '(?m)^version\s*=\s*"([^"]+)"\s*$') {
-        throw "Expected one larp-launcher package with a version in '$Path'."
+        throw "Expected one boba-launcher package with a version in '$Path'."
     }
     $Matches[1]
 }
@@ -223,27 +131,48 @@ function Get-LauncherVersion([string]$Path) {
 # Runs a native command in a folder with extra environment variables, restoring them after.
 function Invoke-Build([string]$Dir, [hashtable]$Env, [scriptblock]$Command) {
     $previous = @{}
+    foreach ($name in $Env.Keys) {
+        $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+        [Environment]::SetEnvironmentVariable($name, $Env[$name], 'Process')
+    }
     Push-Location -LiteralPath $Dir
+    # cargo and pnpm report progress on stderr; with output redirected, Windows PowerShell
+    # turns each line into an error record, so failure is judged by the exit code alone.
+    $ErrorActionPreference = 'Continue'
     try {
-        foreach ($name in $Env.Keys) {
-            $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
-            Set-ProcessEnvironmentVariable $name $Env[$name]
-        }
-        # Windows PowerShell sets $? to false on redirected stderr, even
-        # for successful runs. Clear the previous native exit code so a
-        # command that fails to launch cannot inherit success.
-        $ErrorActionPreference = 'Continue'
-        $global:LASTEXITCODE = $null
         & $Command
         if ($LASTEXITCODE -ne 0) { throw "Build step in '$Dir' failed with exit code $LASTEXITCODE." }
     } finally {
         Pop-Location
         foreach ($name in $previous.Keys) {
-            Set-ProcessEnvironmentVariable $name $previous[$name]
+            if ($null -eq $previous[$name]) {
+                Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            }
         }
     }
 }
 
+# The compiler writes the source path of every panic into the program, and with it the name of the
+# Windows account of whoever builds (Cargo's and rustup's folders are below it). They are shortened.
+# Joined by 0x1F, as CARGO_ENCODED_RUSTFLAGS wants it: a path may hold spaces.
+function Join-RustFlags([string]$Repo, [string[]]$Flags) {
+    $user = [Environment]::GetFolderPath('UserProfile')
+    $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $user '.cargo' }
+    $rustup = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $user '.rustup' }
+    # (of several that fit, the compiler takes the last)
+    $remap = "--remap-path-prefix=$user=~", "--remap-path-prefix=$Repo=boba",
+        "--remap-path-prefix=$rustup=rustup", "--remap-path-prefix=$cargo=cargo"
+    (@($Flags) + $remap | Where-Object { $_ }) -join [string][char]0x1F
+}
+
+# The same for the C sources (libopus names its file in every check): MSVC takes the checkout off
+# the front of __FILE__. Quoted, and read so by the cc crate with CC_SHELL_ESCAPED_FLAGS, for a
+# path with spaces.
+$plainPaths = @{ CC_SHELL_ESCAPED_FLAGS = '1'; CFLAGS = "'/d1trimfile:$((Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName)\'" }
+
+$repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 if (-not $TargetDir) { $TargetDir = Join-Path $repo 'target' }
 $TargetDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDir)
 $launcherTargetDir = Join-Path $TargetDir 'launcher'
@@ -264,61 +193,61 @@ if (-not $AllowDirty) {
 }
 
 # One version everywhere: the launcher reads its own to offer updates.
-# Supports stable X.Y.Z and SemVer prereleases X.Y.Z-beta.N / X.Y.Z-rc.N (where
-# CHANGELOG.md may already carry the base X.Y.Z section header).
 $version = Get-LauncherVersion (Join-Path $launcherDir 'src-tauri\Cargo.toml')
-$baseVersion = ($version -split '-', 2)[0]
-$changelogVersion = ([regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $repo 'CHANGELOG.md')), '(?m)^## (\d\S*)')).Groups[1].Value
 $versions = [ordered]@{
     'launcher/src-tauri/Cargo.toml' = $version
     'launcher/src-tauri/Cargo.lock' = Get-LauncherVersion (Join-Path $launcherDir 'src-tauri\Cargo.lock')
-    'launcher/src-tauri/tauri.conf.json' = (Get-Content -Raw -LiteralPath (Join-Path $launcherDir 'src-tauri\tauri.conf.json') | ConvertFrom-Json).version
-    'launcher/package.json' = (Get-Content -Raw -LiteralPath (Join-Path $launcherDir 'package.json') | ConvertFrom-Json).version
+    'launcher/src-tauri/tauri.conf.json' = (Get-Content -Raw (Join-Path $launcherDir 'src-tauri\tauri.conf.json') | ConvertFrom-Json).version
+    'launcher/package.json' = (Get-Content -Raw (Join-Path $launcherDir 'package.json') | ConvertFrom-Json).version
+    # (What F1 and the performance overlay of the native version show.)
+    'native/crates/tequila-overlay/Cargo.toml' = ([regex]::Match((Get-Content -Raw (Join-Path $repo 'native\crates\tequila-overlay\Cargo.toml')), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+    'Cargo.toml' = ([regex]::Match((Get-Content -Raw (Join-Path $repo 'Cargo.toml')), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+    'CHANGELOG.md' = ([regex]::Match((Get-Content -Raw (Join-Path $repo 'CHANGELOG.md')), '(?m)^## (?:BOBA |v?)(\d\S*)')).Groups[1].Value
 }
 $mismatches = @($versions.Values | Where-Object { $_ -isnot [string] -or $_ -cne $version })
-$changelogOk = ($changelogVersion -ceq $version) -or ($version -cmatch '-(?:beta|rc)\.\d+$' -and $changelogVersion -ceq $baseVersion)
-if ($version -cnotmatch '^\d+\.\d+\.\d+(?:-(?:beta|rc)\.\d+)?$' -or $mismatches.Count -or -not $changelogOk) {
-    $versions['CHANGELOG.md'] = $changelogVersion
+# (a test build carries a suffix: 0.6.0-test.1 is offered 0.6.0 later, and never an older release)
+if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9a-z]+(\.[0-9a-z]+)*)?$' -or $mismatches.Count) {
     throw "Versions disagree: $(($versions.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')."
 }
 
-# Resolve the installer tool before the long build: a missing NSIS should fail now,
-# not after the fat-LTO link and shader pass (the pnpm check below does the same).
-$makensis = if (-not $SkipInstaller) { Find-Makensis } else { $null }
-if ($BuildId -and $BuildId -cnotmatch ('^' + $commit.Substring(0, 12) + '-[0-9]{14}$')) {
-    throw 'BuildId must match the current commit and a 14-digit UTC timestamp.'
+$exe = Join-Path $TargetDir "$targetTriple\release\boba.exe"
+$launcherExe = Join-Path $launcherTargetDir 'release\boba-launcher.exe'
+
+# The native version: the library the game's program begins in, the tool that makes that program on
+# the player's PC, and Microsoft's Direct3D runtime. Nothing made from the game (render.pack,
+# native\tequila.exe) is ever packaged. The launcher's updater takes exactly these three
+# (launcher/src-tauri/src/native.rs, SHIPPED).
+$nativeTargetDir = Join-Path $TargetDir 'native'
+$nativeOutput = Join-Path $nativeTargetDir "$targetTriple\release"
+$nativeBuilt = @('tequila_native.dll', 'tequila-native.exe')
+if (-not $D3D12Core) { $D3D12Core = Join-Path $repo 'D3D12\D3D12Core.dll' }
+$D3D12Core = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($D3D12Core)
+$d3d12License = Join-Path (Split-Path -Parent $D3D12Core) 'LICENSE.txt'
+foreach ($path in @($D3D12Core, $d3d12License)) {
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "Missing '$path'. Pass -D3D12Core with the D3D12Core.dll of the Agility SDK 1.620.2, its LICENSE.txt beside it."
+    }
 }
-if ($WithLinux) {
-    if (-not $LinuxLauncher -or $LinuxLauncherSha256 -notmatch '^[a-f0-9]{64}$') {
-        throw 'Pass -LinuxLauncher and -LinuxLauncherSha256 from the trusted native build.'
-    }
-    if (-not $SkipBuild -and -not $BuildId) { throw 'Pass the matching Linux -BuildId.' }
-    $LinuxLauncher = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LinuxLauncher)
-    if (-not (Test-Path -LiteralPath $LinuxLauncher -PathType Leaf)) {
-        throw "Missing Linux Tauri launcher '$LinuxLauncher'. Build it with bash linux/build-native.sh."
-    }
-    $nativeFile = Get-Item -LiteralPath $LinuxLauncher -Force
-    if ($nativeFile.PSIsContainer -or ($nativeFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw 'Linux launcher must be a regular file.'
-    }
-    if ((Get-FileHash -LiteralPath $LinuxLauncher -Algorithm SHA256).Hash -ne $LinuxLauncherSha256) {
-        throw 'Linux launcher SHA-256 mismatch.'
-    }
-    $python = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $python) { throw 'Packaging with -WithLinux requires Python 3.10+ on PATH.' }
-    & $python.Source -B -c 'import sys; sys.exit(sys.version_info < (3, 10))'
-    if ($LASTEXITCODE -ne 0) { throw 'Packaging with -WithLinux requires Python 3.10+ on PATH.' }
-    $linuxPackager = Join-Path $repo 'linux\package.py'
-    if (-not (Test-Path -LiteralPath $linuxPackager -PathType Leaf)) {
-        throw "Missing Linux packaging input '$linuxPackager'."
-    }
+# (the same file the launcher installs: launcher/src-tauri/src/runtimes.rs)
+if ((Get-FileHash -LiteralPath $D3D12Core -Algorithm SHA256).Hash -ne '70A6D47D335B4A15180544C01A35B84474522A369DC582D85FE057313A3AEAA0') {
+    throw "'$D3D12Core' is not the D3D12Core.dll of the Agility SDK 1.620.2, which the native version asks Windows for."
+}
+if ($PipelineList) {
+    $PipelineList = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PipelineList)
+    if (-not (Test-Path -LiteralPath $PipelineList -PathType Leaf)) { throw "Missing '$PipelineList' (-PipelineList)." }
+}
+$nativeFiles = [ordered]@{
+    'native/tequila_native.dll' = Join-Path $nativeOutput 'tequila_native.dll'
+    'native/tequila-native.exe' = Join-Path $nativeOutput 'tequila-native.exe'
+    'native/D3D12/D3D12Core.dll' = $D3D12Core
 }
 
-$exe = Join-Path $TargetDir "$targetTriple\release\vodka.exe"
-$launcherExe = Join-Path $launcherTargetDir 'release\larp-launcher.exe'
+if ($BuildId -and ($BuildId -notmatch '^[0-9a-f]{12}-[0-9]{14}$' -or -not $BuildId.StartsWith($commit.Substring(0, 12) + '-'))) {
+    throw "BuildId '$BuildId' must match '$($commit.Substring(0, 12))-<yyyyMMddHHmmss>'."
+}
 
 if ($SkipBuild) {
-    foreach ($path in @($exe, $launcherExe)) {
+    foreach ($path in @($exe, $launcherExe) + @($nativeFiles.Values)) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
             throw "Release executable missing at '$path'. Run the script without -SkipBuild first."
         }
@@ -327,102 +256,122 @@ if ($SkipBuild) {
     if ($ids.Count -ne 1 -or -not $ids[0].StartsWith($commit.Substring(0, 12) + '-')) {
         throw "'$exe' was not built by this script from commit $($commit.Substring(0, 12)). Run without -SkipBuild."
     }
-    if ($BuildId -and $BuildId -cne $ids[0]) { throw 'BuildId differs from the staged Windows build.' }
+    if ($BuildId -and $ids[0] -ne $BuildId) {
+        throw "'$exe' has build ID $($ids[0]), expected $BuildId. Refusing to package a stale or foreign build."
+    }
     $buildId = $ids[0]
 } else {
-    if (-not $BuildId) {
-        $buildId = $commit.Substring(0, 12) + '-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
-    }
+    $buildId = if ($BuildId) { $BuildId } else { $commit.Substring(0, 12) + '-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss') }
     $dxc = Find-Dxc
     & $dxc -help | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "DXC failed to start at '$dxc'." }
 
-    # Probe from the same folder and with the same non-interactive environment
-    # as install/build. A pnpm shim on PATH can itself be backed by Corepack.
-    $uiEnv = @{ COREPACK_ENABLE_AUTO_PIN = '0'; COREPACK_ENABLE_DOWNLOAD_PROMPT = '0'; CI = 'true' }
-    $pnpm = $null
-    foreach ($name in 'pnpm', 'corepack') {
-        $runner = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if (-not $runner) { continue }
-        $pnpmArgs = @(if ($name -eq 'corepack') { 'pnpm' })
-        try {
-            Invoke-Build $launcherDir $uiEnv { & $runner.Source @pnpmArgs --version } | Out-Null
-            $pnpm = $runner.Source
-            break
-        } catch {
-            Write-Verbose "Failed to probe pnpm via '$($runner.Source)': $_"
-        }
+    # pnpm builds the launcher's web UI (falls back to npm.cmd before corepack if pnpm is absent).
+    $useNpm = $false
+    $pnpm = @(if (Get-Command pnpm.cmd -ErrorAction SilentlyContinue) {
+        'pnpm.cmd'
+    } elseif (Get-Command pnpm -ErrorAction SilentlyContinue) {
+        'pnpm'
+    } elseif (Get-Command npm.cmd -ErrorAction SilentlyContinue) {
+        $useNpm = $true
+        'npm.cmd'
+    } elseif (Get-Command corepack -ErrorAction SilentlyContinue) {
+        'corepack', 'pnpm'
+    } else {
+        throw "Neither pnpm nor npm.cmd found on PATH. Install Node.js/pnpm before building a release."
+    })
+    $pnpmArgs = @($pnpm | Select-Object -Skip 1)
+    # (judged by the exit code alone, as Invoke-Build does: corepack's pnpm writes a download
+    # notice to stderr on first use)
+    $preference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $pnpm[0] @pnpmArgs --version | Out-Null
+    } finally {
+        $ErrorActionPreference = $preference
     }
-    if (-not $pnpm) { throw 'Cannot run pnpm non-interactively. Install pnpm or enable Corepack.' }
+    if ($LASTEXITCODE -ne 0) { throw "Package manager failed to start ('$($pnpm -join ' ') --version')." }
 
     # Fail on dependency or UI errors before spending minutes linking the runtime.
-    Invoke-Build $launcherDir $uiEnv { & $pnpm @pnpmArgs install --frozen-lockfile }
-    Invoke-Build $launcherDir $uiEnv { & $pnpm @pnpmArgs run build }
+    if ($useNpm) {
+        if (-not (Test-Path -LiteralPath (Join-Path $launcherDir 'node_modules') -PathType Container)) {
+            Invoke-Build $launcherDir @{} { & $pnpm[0] ci }
+        }
+        Invoke-Build $launcherDir @{} { & $pnpm[0] run build }
+    } else {
+        Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs install --frozen-lockfile --config.strict-dep-builds=false }
+        Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs run build }
+    }
 
-    # vodka.exe: fat LTO and one codegen unit, as the published builds are.
-    $selector = @(if ($Toolchain) { "+$Toolchain" })
-    $flags = @('-C', 'target-cpu=x86-64-v3')
-    if ($PgoProfdata) { $flags += @('-C', "profile-use=$PgoProfdata") }
-    $runtimeEnv = @{
+    # The native version first: tequila.exe carries its two files too (apps/larp/build.rs), for
+    # players who get tequila.exe alone and for launchers whose updater does not know native\ yet.
+    # Library and tool one after the other: at once they write over each other's files.
+    $nativeEnv = @{
         DXC = $dxc
-        RUSTFLAGS = $flags -join ' '
-        CARGO_ENCODED_RUSTFLAGS = $null
-        CARGO_TARGET_DIR = $TargetDir
-        CARGO_PROFILE_RELEASE_LTO = 'fat'
-        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
-        VODKA_BUILD_ID = $buildId
-    }
-    # Cargo splits RUSTFLAGS on whitespace, even inside quotes.
-    if ($PgoProfdata -match '\s') {
-        $runtimeEnv.RUSTFLAGS = $null
-        $runtimeEnv.CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
-    }
-    # Bind the optional runtime inputs to this build in the checked build log.
-    $inputs = [ordered]@{ buildId = $buildId }
-    if ($Toolchain) { $inputs.toolchain = $Toolchain }
-    if ($PgoProfdata) {
-        $inputs.pgoProfdata = $profileArgument
-        $inputs.pgoProfdataSha256 = (Get-FileHash -LiteralPath $profilePath -Algorithm SHA256).Hash.ToLowerInvariant()
-    }
-    Invoke-Build $repo $runtimeEnv { cargo @selector build --release --locked -p larp --target $targetTriple }
-    if ($PgoProfdata -and (Get-FileHash -LiteralPath $profilePath -Algorithm SHA256).Hash -ne $inputs.pgoProfdataSha256) {
-        throw 'PGO profile changed during the runtime build.'
-    }
-    if ($Toolchain -or $PgoProfdata) {
-        Write-Host "Runtime build inputs: $($inputs | ConvertTo-Json -Compress)"
-    }
-
-    # Embed the web UI built above.
-    Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
         RUSTFLAGS = $null
-        CARGO_ENCODED_RUSTFLAGS = $null
-        CARGO_TARGET_DIR = $launcherTargetDir
-        VODKA_BUILD_ID = $buildId
-    } { cargo build --release --locked }
-}
-
-Assert-BuildId 'vodka.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
-if (-not $SkipManifestCheck) {
-    $cleanEnv = @{}
-    foreach ($variable in Get-ChildItem Env: | Where-Object Name -Like 'LARP_*') {
-        $cleanEnv[$variable.Name] = $null
-    }
-    Invoke-Build $repo $cleanEnv {
-        $PSNativeCommandUseErrorActionPreference = $false
-        & $exe shader-key
-        if ($LASTEXITCODE -ne 0) {
-            throw "vodka.exe shader-key failed (exit $LASTEXITCODE). The embedded translation manifest is stale or invalid. Regenerate it with shader-manifest and rebuild vodka.exe before packaging."
+        CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo @('-C', 'target-cpu=x86-64-v3')
+        CARGO_TARGET_DIR = $nativeTargetDir
+        CARGO_PROFILE_RELEASE_LTO = $Lto
+        TEQUILA_BUILD_ID = $buildId
+    } + $plainPaths
+    # One codegen unit with fat LTO, as tequila.exe has below.
+    if ($Lto -eq 'fat') { $nativeEnv.CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1' }
+    Invoke-Build (Join-Path $repo 'native') $nativeEnv { cargo build --release --locked -p tequila-game --lib --target $targetTriple }
+    Invoke-Build (Join-Path $repo 'native') $nativeEnv { cargo build --release --locked -p tequila-game --bin tequila-native --target $targetTriple }
+    foreach ($name in $nativeBuilt) {
+        if (-not (Test-Path -LiteralPath (Join-Path $nativeOutput $name) -PathType Leaf)) {
+            throw "The native build made no $name in '$nativeOutput'."
         }
     }
+
+    # tequila.exe: fat LTO and one codegen unit, as the published builds are (-Lto thin: a test's). native-pack: it can make
+    # the native version's render.pack from the player's game.
+    Invoke-Build $repo ($plainPaths + @{
+        TEQUILA_NATIVE_DIR = $nativeOutput
+        TEQUILA_NATIVE_LIST = $PipelineList
+        TEQUILA_NATIVE_D3D12 = $D3D12Core
+        DXC = $dxc
+        RUSTFLAGS = $null
+        CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo @('-C', 'target-cpu=x86-64-v3')
+        CARGO_TARGET_DIR = $TargetDir
+        CARGO_PROFILE_RELEASE_LTO = $Lto
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = if ($Lto -eq 'fat') { '1' } else { '16' }
+        TEQUILA_BUILD_ID = $buildId
+    }) { cargo build --release --locked -p larp --bin boba --features native-pack --target $targetTriple }
+
+    # Embed the web UI built above.
+    $launcherEnv = @{
+        RUSTFLAGS = $null
+        CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo @()
+        CARGO_TARGET_DIR = $launcherTargetDir
+        TEQUILA_BUILD_ID = $buildId
+    }
+    if ($env:TEQUILA_DISCORD_APP_ID) { $launcherEnv['TEQUILA_DISCORD_APP_ID'] = $env:TEQUILA_DISCORD_APP_ID }
+    if ($env:TEQUILA_DISCORD_CONFIG_URL) { $launcherEnv['TEQUILA_DISCORD_CONFIG_URL'] = $env:TEQUILA_DISCORD_CONFIG_URL }
+    Invoke-Build (Join-Path $launcherDir 'src-tauri') $launcherEnv { cargo build --release --locked }
 }
-Assert-BuildId 'vodka-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
+
+Assert-BuildId 'boba.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
+Assert-BuildId 'boba-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
+# (The native library holds the ID as plain text, for its log.)
+$text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($nativeFiles['native/tequila_native.dll']))
+if ($text.IndexOf($buildId, [StringComparison]::Ordinal) -lt 0) {
+    throw "tequila_native.dll is not of build $buildId. Refusing to package a stale or foreign build."
+}
+$profileName = Split-Path -Leaf ([Environment]::GetFolderPath('UserProfile'))
+foreach ($path in @($exe, $launcherExe) + @($nativeBuilt | ForEach-Object { Join-Path $nativeOutput $_ })) {
+    $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($path))
+    if ($text.IndexOf("\Users\$profileName\", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        Write-Warning "'$path' still holds a path below this Windows account's folder."
+    }
+}
 
 # build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
 $shaderSource = Join-Path $repo 'shaders\replace'
 $shaderOutput = Join-Path $repo 'target\shader-replace'
 # Exclude shaders listed in RETIRED (crates/larp-gpu/src/retired_shaders.rs) so clean installs
-# do not ship retired replacements or log "is retired" lines on boot (#227).
-$shaderReplaceRs = Get-Content -Raw -LiteralPath (Join-Path $repo 'crates\larp-gpu\src\retired_shaders.rs')
+# do not ship unused graphics-stage replacements or log "is retired" lines on boot (#227).
+$shaderReplaceRs = Get-Content -Raw (Join-Path $repo 'crates\larp-gpu\src\retired_shaders.rs')
 # Fail closed if the Rust format changes, even if some entries still look valid.
 $retiredBlocks = [regex]::Matches(($shaderReplaceRs -replace '(?m)//.*$', ''),
     '(?ms)^[ \t]*const RETIRED:\s*&\[&str\]\s*=\s*&\[(.*?)\];')
@@ -446,7 +395,24 @@ $sources = @(Get-ChildItem -LiteralPath $shaderSource -File |
     })
 if (-not ($sources | Where-Object Extension -EQ '.hlsl')) { throw 'No replacement shader sources found.' }
 
-function Get-ShaderOutput([IO.FileInfo]$source, [string]$name) {
+# Use the same relative names as the launcher, including the separate -Od
+# variant produced by apps/larp/build.rs for affected NVIDIA drivers.
+$shadowVariant = 'nvidia-od/191ecaed66eea3b1.compute.dxil'
+# Opt-in variants (apps/larp/build.rs VARIANTS): a source naming the define is
+# also built with it set into <folder>/. The loader reads them only while the
+# matching LARP_* switch is on.
+$variantDirs = [ordered]@{}
+# Raw shadow programs (apps/larp/build.rs raw_set): shaders/replace/raw/*.compute.hlsl
+# into raw/. The loader reads them only while LARP_RAW_SHADOWS is set.
+$rawSources = @(Get-ChildItem -LiteralPath (Join-Path $shaderSource 'raw') -File -Filter '*.compute.hlsl' -ErrorAction SilentlyContinue)
+$extraDirs = @($variantDirs.Keys) + 'raw'
+$shaderFiles = [ordered]@{}
+foreach ($source in $sources) {
+    $name = if ($source.Extension -eq '.hlsl') {
+        [IO.Path]::ChangeExtension($source.Name, '.dxil')
+    } else {
+        $source.Name
+    }
     $path = Join-Path $shaderOutput $name
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing shader output '$path'." }
     $output = Get-Item -LiteralPath $path
@@ -458,96 +424,74 @@ function Get-ShaderOutput([IO.FileInfo]$source, [string]$name) {
     } elseif ((Get-FileHash -LiteralPath $path).Hash -ne (Get-FileHash -LiteralPath $source.FullName).Hash) {
         throw "Shader metadata '$path' differs from its source. Rebuild before packaging."
     }
-    $output
-}
-
-# Only this compute shader has an unoptimized Blackwell variant. Keep the
-# relative paths explicit so an old or unrelated output cannot enter the ZIP.
-$shadowName = '191ecaed66eea3b1.compute.dxil'
-$shaderFiles = [ordered]@{}
-foreach ($source in $sources) {
-    $name = if ($source.Extension -eq '.hlsl') {
-        [IO.Path]::ChangeExtension($source.Name, '.dxil')
-    } else {
-        $source.Name
-    }
-    $shaderFiles[$name] = Get-ShaderOutput $source $name
-    if ($name -eq $shadowName) {
-        $odName = "nvidia-od/$shadowName"
-        $od = Get-ShaderOutput $source $odName
-        if ((Get-FileHash -LiteralPath $od.FullName).Hash -eq (Get-FileHash -LiteralPath $shaderFiles[$name].FullName).Hash) {
-            throw "Blackwell shader '$odName' is identical to the optimized shader. Rebuild before packaging."
+    $shaderFiles[$name] = $output
+    if ("nvidia-od/$name" -eq $shadowVariant) {
+        $variant = Get-Item -LiteralPath (Join-Path $shaderOutput $shadowVariant)
+        if ($variant.Length -lt 32 -or $variant.LastWriteTimeUtc -lt $source.LastWriteTimeUtc -or
+            ($latestInclude -and $variant.LastWriteTimeUtc -lt $latestInclude.LastWriteTimeUtc)) {
+            throw "Shader output '$variant' is incomplete or stale. Rebuild before packaging."
         }
-        $shaderFiles[$odName] = $od
+        $shaderFiles[$shadowVariant] = $variant
+    }
+    if ($source.Extension -eq '.hlsl') {
+        $text = [IO.File]::ReadAllText($source.FullName)
+        foreach ($sub in $variantDirs.Keys) {
+            if (-not $text.Contains($variantDirs[$sub])) { continue }
+            $variantPath = Join-Path $shaderOutput "$sub\$name"
+            if (-not (Test-Path -LiteralPath $variantPath -PathType Leaf)) { throw "Missing shader output '$variantPath'." }
+            $variant = Get-Item -LiteralPath $variantPath
+            if ($variant.Length -lt 32 -or $variant.LastWriteTimeUtc -lt $source.LastWriteTimeUtc -or
+                ($latestInclude -and $variant.LastWriteTimeUtc -lt $latestInclude.LastWriteTimeUtc)) {
+                throw "Shader output '$variantPath' is incomplete or stale. Rebuild before packaging."
+            }
+            $shaderFiles["$sub/$name"] = $variant
+        }
     }
 }
-
-# Verify launcher/src-tauri/src/pcsetup.rs SHADER_PACK_SHA256 matches the compiled
-# shader pack (name, NUL, raw file SHA-256 in ordinal byte order) so a release can
-# never ship with a stale fingerprint that flags healthy installs as "Fix needed".
-$pcsetupPath = Join-Path $launcherDir 'src-tauri\src\pcsetup.rs'
-$pcsetupMatches = [regex]::Matches(
-    (Get-Content -Raw -LiteralPath $pcsetupPath),
-    '(?m)^[ \t]*const SHADER_PACK_SHA256:\s*&str\s*=\s*"([0-9a-f]{64})";'
-)
-if ($pcsetupMatches.Count -ne 1) {
-    throw "Expected one SHADER_PACK_SHA256 constant in '$pcsetupPath'."
-}
-$pinnedShaderPack = $pcsetupMatches[0].Groups[1].Value
-$sortedShaderNames = [string[]]@($shaderFiles.Keys)
-[Array]::Sort($sortedShaderNames, [StringComparer]::Ordinal)
-$packHasher = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
-$fileHasher = [Security.Cryptography.SHA256]::Create()
-try {
-    $nulByte = [byte[]]@(0)
-    foreach ($shaderName in $sortedShaderNames) {
-        $nameBytes = [Text.Encoding]::UTF8.GetBytes($shaderName)
-        $stream = [IO.File]::OpenRead($shaderFiles[$shaderName].FullName)
-        try { $digest = $fileHasher.ComputeHash($stream) } finally { $stream.Dispose() }
-        $packHasher.AppendData($nameBytes)
-        $packHasher.AppendData($nulByte)
-        $packHasher.AppendData($digest)
+foreach ($source in $rawSources) {
+    $name = [IO.Path]::ChangeExtension($source.Name, '.dxil')
+    $rawPath = Join-Path $shaderOutput "raw\$name"
+    if (-not (Test-Path -LiteralPath $rawPath -PathType Leaf)) { throw "Missing shader output '$rawPath'." }
+    $raw = Get-Item -LiteralPath $rawPath
+    if ($raw.Length -lt 32 -or $raw.LastWriteTimeUtc -lt $source.LastWriteTimeUtc -or
+        ($latestInclude -and $raw.LastWriteTimeUtc -lt $latestInclude.LastWriteTimeUtc)) {
+        throw "Shader output '$rawPath' is incomplete or stale. Rebuild before packaging."
     }
-    $actualShaderPack = ([BitConverter]::ToString($packHasher.GetHashAndReset()) -replace '-', '').ToLowerInvariant()
-} finally {
-    $packHasher.Dispose()
-    $fileHasher.Dispose()
-}
-if ($actualShaderPack -cne $pinnedShaderPack) {
-    throw "SHADER_PACK_SHA256 in '$pcsetupPath' ($pinnedShaderPack) disagrees with compiled shader-replace ($actualShaderPack). Update SHADER_PACK_SHA256 before packaging."
+    # 0.5.1: built into tequila.exe (apps/larp/build.rs built_in_raw), not shipped as files: the
+    # 0.4.3 updater refuses any shader-replace/raw/ entry and so the whole update. Still checked
+    # fresh above, as tequila.exe embeds these outputs.
 }
 
-$package = 'vodka-win64'
+$package = 'boba-win64'
 $zipName = "$package.zip"
-$setupName = 'VODKA-Setup.exe'
-$linuxName = 'vodka-linux-x86_64.tar.gz'
+$setupName = 'BOBA-Setup.exe'
 $dist = Join-Path $repo 'dist'
 $release = Join-Path $dist $package
 $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part')
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
+$makensis = if (-not $SkipInstaller) { Find-Makensis } else { $null }
 
-$rootFiles = @('vodka.exe', 'vodka-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
+$rootFiles = @('boba.exe', 'boba-launcher.exe', 'LICENSE', 'ATTRIBUTION.md', 'README.md', 'CHANGELOG.md')
 $subfolders = @{
-    'linux' = '^((setup|run|common)\.sh|README\.md)$'
     'scripts' = '^get-runtimes\.ps1$'
-    'licenses' = '^(Archivo-OFL|D3D12MA-(LICENSE|NOTICES)|NIS-LICENSE|VI-Ultrawide-CREDITS)\.txt$'
+    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|(D3D12|libdeflate|opus|RenoDX|faster-startup)-LICENSE)\.txt$'
+    'native' = '^(tequila_native\.dll|tequila-native\.exe)$'
     'shader-replace' = '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface|cbvs|srvs|tsrvs|tuavs)$'
 }
 $copies = [ordered]@{
-    'linux/run.sh' = 'linux\run.sh'
-    'linux/setup.sh' = 'linux\setup.sh'
-    'linux/common.sh' = 'linux\common.sh'
-    'linux/README.md' = 'linux\README.md'
     'LICENSE' = 'LICENSE'
+    'ATTRIBUTION.md' = 'ATTRIBUTION.md'
     'README.md' = 'README.md'
     'CHANGELOG.md' = 'CHANGELOG.md'
     'scripts/get-runtimes.ps1' = 'scripts\get-runtimes.ps1'
-    'licenses/Archivo-OFL.txt' = 'crates\larp-overlay\assets\OFL.txt'
     'licenses/D3D12MA-LICENSE.txt' = 'crates\larp-gpu\d3d12ma\LICENSE.txt'
     'licenses/D3D12MA-NOTICES.txt' = 'crates\larp-gpu\d3d12ma\NOTICES.txt'
-    'licenses/NIS-LICENSE.txt' = 'crates\larp-gpu\src\nis\LICENSE.txt'
     'licenses/VI-Ultrawide-CREDITS.txt' = 'crates\larp-ultrawide\CREDITS.txt'
+    'licenses/libdeflate-LICENSE.txt' = 'native\third-party\libdeflate-1.27\COPYING'
+    'licenses/opus-LICENSE.txt' = 'native\third-party\opus-1.5.2\COPYING'
+    'licenses/RenoDX-LICENSE.txt' = 'third-party\renodx\LICENSE'
+    'licenses/faster-startup-LICENSE.txt' = 'native\third-party\faster-startup\LICENSE'
 }
 
 # A release folder where someone installed runtimes or copied personal data is in use.
@@ -563,12 +507,32 @@ if (Test-Path -LiteralPath $release) {
         }
         if ($item.PSIsContainer -and $subfolders.ContainsKey($item.Name)) {
             foreach ($file in Get-ChildItem -LiteralPath $item.FullName -Force) {
-                if ($item.Name -eq 'shader-replace' -and $file.PSIsContainer -and $file.Name -eq 'nvidia-od' -and
-                    -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                    foreach ($od in Get-ChildItem -LiteralPath $file.FullName -Force) {
-                        if ($od.PSIsContainer -or ($od.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-                            $od.Name -ne $shadowName) {
-                            throw "Move '$($od.FullName)' out of the release folder before rebuilding."
+                if ($item.Name -eq 'shader-replace' -and $file.Name -eq 'nvidia-od' -and
+                    $file.PSIsContainer -and -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    foreach ($variant in Get-ChildItem -LiteralPath $file.FullName -Force) {
+                        if ($variant.PSIsContainer -or ($variant.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                            "nvidia-od/$($variant.Name)" -ne $shadowVariant) {
+                            throw "Move '$($variant.FullName)' out of the release folder before rebuilding."
+                        }
+                    }
+                    continue
+                }
+                if ($item.Name -eq 'native' -and $file.Name -eq 'D3D12' -and
+                    $file.PSIsContainer -and -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    foreach ($runtime in Get-ChildItem -LiteralPath $file.FullName -Force) {
+                        if ($runtime.PSIsContainer -or ($runtime.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                            $runtime.Name -ne 'D3D12Core.dll') {
+                            throw "Move '$($runtime.FullName)' out of the release folder before rebuilding."
+                        }
+                    }
+                    continue
+                }
+                if ($item.Name -eq 'shader-replace' -and $extraDirs -contains $file.Name -and
+                    $file.PSIsContainer -and -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    foreach ($variant in Get-ChildItem -LiteralPath $file.FullName -Force) {
+                        if ($variant.PSIsContainer -or ($variant.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                            $variant.Name -notmatch '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.dxil$') {
+                            throw "Move '$($variant.FullName)' out of the release folder before rebuilding."
                         }
                     }
                     continue
@@ -584,26 +548,52 @@ if (Test-Path -LiteralPath $release) {
     }
 }
 
+# The launcher restores lost declarations only in the pack it knows by its fingerprint
+# (launcher/src-tauri/src/pcsetup.rs): the same sum here, over the names in the order of their bytes,
+# each with a NUL and the SHA-256 of its file. Another compiler (dxc) makes another one.
+function Get-PackFingerprint([string[]]$Names) {
+    $sorted = [string[]]$Names.Clone()
+    [Array]::Sort($sorted, [StringComparer]::Ordinal)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $rows = New-Object IO.MemoryStream
+        foreach ($name in $sorted) {
+            $row = [Text.Encoding]::ASCII.GetBytes("$name`0") + $sha.ComputeHash([IO.File]::ReadAllBytes($shaderFiles[$name].FullName))
+            $rows.Write($row, 0, $row.Length)
+        }
+        [BitConverter]::ToString($sha.ComputeHash($rows.ToArray())).Replace('-', '').ToLowerInvariant()
+    } finally { $sha.Dispose() }
+}
+$pinSource = Get-Content -Raw (Join-Path $launcherDir 'src-tauri\src\pcsetup.rs')
+$stalePins = @(foreach ($pin in @(
+        @{ Name = 'PACK_SHA256'; Files = @($shaderFiles.Keys | Where-Object { $_ -notlike '*/*' }) }
+        @{ Name = 'PACK_OD_SHA256'; Files = @($shaderFiles.Keys | Where-Object { $_ -notlike '*/*' -or $_ -eq $shadowVariant }) })) {
+    $made = Get-PackFingerprint $pin.Files
+    if ($pinSource -cnotmatch "const $($pin.Name): &str = `"$made`";") { "$($pin.Name) = $made" }
+})
+
 try {
     New-Item -ItemType Directory -Path $payload -Force | Out-Null
     foreach ($folder in $subfolders.Keys) {
         New-Item -ItemType Directory -Path (Join-Path $payload $folder) | Out-Null
     }
-    Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'vodka.exe')
-    Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'vodka-launcher.exe')
+    Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'boba.exe')
+    Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'boba-launcher.exe')
     foreach ($name in $copies.Keys) {
         Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination (Join-Path $payload $name)
     }
-    # Updaters through v0.7.7 only install known notice filenames. Include
-    # both new licenses in the notices file those updaters already install.
-    $notices = Join-Path $payload 'licenses/D3D12MA-NOTICES.txt'
-    $archivo = [IO.File]::ReadAllText((Join-Path $payload 'licenses/Archivo-OFL.txt'))
-    [IO.File]::AppendAllText($notices, "`r`n`r`nArchivo`r`n`r`n$archivo")
-    $nis = [IO.File]::ReadAllText((Join-Path $payload 'licenses/NIS-LICENSE.txt'))
-    $nis = $nis -replace '(?m)^// ?', ''
-    [IO.File]::AppendAllText($notices, "`r`n`r`nNVIDIA Image Scaling (NIS)`r`n`r`n$nis")
-    if ($shaderFiles.Contains("nvidia-od/$shadowName")) {
-        New-Item -ItemType Directory -Path (Join-Path $payload 'shader-replace\nvidia-od') | Out-Null
+    Copy-Item -LiteralPath $d3d12License -Destination (Join-Path $payload 'licenses/D3D12-LICENSE.txt')
+    New-Item -ItemType Directory -Path (Join-Path $payload 'native/D3D12') | Out-Null
+    foreach ($name in $nativeFiles.Keys) {
+        Copy-Item -LiteralPath $nativeFiles[$name] -Destination (Join-Path $payload $name)
+    }
+    if ($shaderFiles.Contains($shadowVariant)) {
+        New-Item -ItemType Directory -Path (Join-Path $payload 'shader-replace/nvidia-od') | Out-Null
+    }
+    foreach ($sub in $extraDirs) {
+        if ($shaderFiles.Keys | Where-Object { $_.StartsWith("$sub/") }) {
+            New-Item -ItemType Directory -Path (Join-Path $payload "shader-replace/$sub") | Out-Null
+        }
     }
     foreach ($name in $shaderFiles.Keys) {
         Copy-Item -LiteralPath $shaderFiles[$name].FullName -Destination (Join-Path $payload "shader-replace/$name")
@@ -612,7 +602,8 @@ try {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
-    $entryNames = @('vodka.exe', 'vodka-launcher.exe') + @($copies.Keys) +
+    $entryNames = @('boba.exe', 'boba-launcher.exe') + @($nativeFiles.Keys) + @($copies.Keys) +
+        @('licenses/D3D12-LICENSE.txt') +
         @($shaderFiles.Keys | ForEach-Object { "shader-replace/$_" })
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {
@@ -627,11 +618,31 @@ try {
     # Check what was zipped, not only what was built: every file present, both programs this build.
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
-        $entries = @{}
-        foreach ($entry in $archive.Entries) { $entries[$entry.FullName] = $entry }
+        $entries = [hashtable]::new([StringComparer]::Ordinal)
+        foreach ($entry in $archive.Entries) { $entries.Add($entry.FullName, $entry) }
         $missing = @($entryNames | Where-Object { -not $entries.ContainsKey($_) })
         if ($missing) { throw "The zip is missing: $($missing -join ', ')." }
-        foreach ($name in @('vodka.exe', 'vodka-launcher.exe')) {
+        # Verify every non-retired DXIL and declaration against the build outputs,
+        # independently of the list used to create the archive.
+        foreach ($name in $shaderFiles.Keys) {
+            $entry = $entries["shader-replace/$name"]
+            if (-not $entry) { throw "Missing zipped shader-replace/$name." }
+            $stream = $entry.Open()
+            try { $actual = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+            finally { $stream.Dispose() }
+            if ($actual -ne (Get-FileHash -LiteralPath $shaderFiles[$name].FullName -Algorithm SHA256).Hash) {
+                throw "Zipped shader-replace/$name differs from its build output."
+            }
+        }
+        foreach ($name in $nativeFiles.Keys) {
+            $stream = $entries[$name].Open()
+            try { $actual = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+            finally { $stream.Dispose() }
+            if ($actual -ne (Get-FileHash -LiteralPath $nativeFiles[$name] -Algorithm SHA256).Hash) {
+                throw "Zipped $name differs from its build output."
+            }
+        }
+        foreach ($name in @('boba.exe', 'boba-launcher.exe')) {
             $memory = New-Object IO.MemoryStream
             $stream = $entries[$name].Open()
             try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
@@ -647,7 +658,9 @@ try {
 
     $setup = $null
     if ($makensis) {
-        $nsi = Join-Path $PSScriptRoot 'vodka-setup.nsi'
+        $template = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'tequila-setup.nsi')
+        $nsi = Join-Path $stage 'tequila-setup.nsi'
+        Set-Content -LiteralPath $nsi -Value $template -Encoding UTF8
         $icon = Join-Path $launcherDir 'src-tauri\icons\icon.ico'
         $setup = Join-Path $stage $setupName
         # Derive the uninstaller from the ZIP allowlist. User scripts and
@@ -659,9 +672,20 @@ try {
             }
             'Delete "$INSTDIR\' + $entryName.Replace('/', '\') + '"'
         }
-        if ($shaderFiles.Contains("nvidia-od/$shadowName")) {
-            $deletes += 'RMDir "$INSTDIR\shader-replace\nvidia-od"'
+        $deletes += 'RMDir "$INSTDIR\shader-replace\nvidia-od"'
+        foreach ($sub in $extraDirs) {
+            $deletes += 'RMDir "$INSTDIR\shader-replace\' + $sub + '"'
         }
+        # What native starts made from the player's game, gigabytes of it, is no use without
+        # TEQUILA (the launcher's list: launcher/src-tauri/src/native.rs, MADE and WORK).
+        foreach ($made in @('render.pack', 'render.pack.from', 'render.pack.missing.txt', 'render.pipelines',
+                'render.pipelines.from', 'tequila.exe', 'prepared.txt', 'preparing.lock', 'preparing.stop',
+                'render.pack*.part', 'render.pipelines*.part', 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll')) {
+            $deletes += 'Delete "$INSTDIR\native\' + $made + '"'
+        }
+        $deletes += 'RMDir /r "$INSTDIR\native\making"'
+        $deletes += 'RMDir "$INSTDIR\native\D3D12"'
+        $deletes += 'RMDir "$INSTDIR\native"'
         Set-Content -LiteralPath $uninstallFiles -Value $deletes -Encoding ascii
         Invoke-Build $repo @{} {
             & $makensis /V2 "/DVERSION=$version" "/DPAYLOAD=$payload" "/DICON=$icon" "/DOUTFILE=$setup" "/DUNINSTALL_FILES=$uninstallFiles" $nsi
@@ -673,17 +697,6 @@ try {
         $sumLines.Add("$setupHash  $setupName")
     }
 
-    if ($WithLinux) {
-        $linuxArchive = Join-Path $stage $linuxName
-        Invoke-Build $repo @{} {
-            & $python.Source -B $linuxPackager $payload $linuxArchive --native $LinuxLauncher --sha256 $LinuxLauncherSha256 --commit $commit --version $version --build-id $buildId
-        }
-        if (-not (Test-Path -LiteralPath $linuxArchive -PathType Leaf) -or (Get-Item -LiteralPath $linuxArchive).Length -eq 0) {
-            throw "Linux archive '$linuxArchive' is missing or empty."
-        }
-        $linuxHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $linuxArchive).Hash.ToLowerInvariant()
-        $sumLines.Add("$linuxHash  $linuxName")
-    }
     $sums = Join-Path $stage 'SHA256SUMS.txt'
     Set-Content -LiteralPath $sums -Value $sumLines -Encoding ascii
 
@@ -692,7 +705,6 @@ try {
         # A locked old installer must stop a portable-only release before the new
         # folder or zip appears. File.Delete is a no-op when no installer exists.
         if ($SkipInstaller) { [IO.File]::Delete((Join-Path $dist $setupName)) }
-        if (-not $WithLinux) { [IO.File]::Delete((Join-Path $dist $linuxName)) }
         [IO.Directory]::Move($payload, $release)
     } catch {
         if (Test-Path -LiteralPath $backup) { [IO.Directory]::Move($backup, $release) }
@@ -701,9 +713,6 @@ try {
     Move-Item -LiteralPath $zip -Destination (Join-Path $dist $zipName) -Force
     if ($setup) {
         Move-Item -LiteralPath $setup -Destination (Join-Path $dist $setupName) -Force
-    }
-    if ($WithLinux) {
-        Move-Item -LiteralPath $linuxArchive -Destination (Join-Path $dist $linuxName) -Force
     }
     Move-Item -LiteralPath $sums -Destination (Join-Path $dist 'SHA256SUMS.txt') -Force
 } finally {
@@ -718,6 +727,11 @@ try {
     }
 }
 
+if ($stalePins) {
+    Write-Warning ("launcher/src-tauri/src/pcsetup.rs does not know this shader pack: its launcher cannot restore lost " +
+        "declarations. For a release, set these there and build again: $($stalePins -join ', ').")
+}
 $installerNote = if ($makensis) { ", $(Join-Path $dist $setupName)" } else { '' }
-$linuxNote = if ($WithLinux) { ", $(Join-Path $dist $linuxName)" } else { '' }
-Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote$linuxNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files)."
+$ltoNote = if ($Lto -ne 'fat' -and -not $SkipBuild) { " Linked with $Lto LTO: for a test, not for a release." } else { '' }
+$listNote = if ($SkipBuild) { '' } elseif ($PipelineList) { ' boba.exe carries a list of pipelines.' } else { ' boba.exe carries no list of pipelines (-PipelineList).' }
+Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files).$ltoNote$listNote"

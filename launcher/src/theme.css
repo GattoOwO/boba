@@ -1,5 +1,5 @@
 /* ============================================================================
- * VODKA Launcher Design Tokens
+ * LARP Launcher — Monochrome Design Token System
  * ----------------------------------------------------------------------------
  * Edit any block below (or use the in-app Palette Studio) to re-skin the
  * entire desktop launcher. Every surface, border, ink, control, and status
@@ -23,6 +23,24 @@
  * ============================================================================ */
 
 :root,
+:root[data-theme="sunset"] {
+  color-scheme: dark;
+  --bg: #07080d;
+  --bg-elevated: #0c0e16;
+  --surface: #131622;
+  --surface-hover: #1b2032;
+  --border: #23283b;
+  --border-strong: #3c4666;
+  --fg: #f4f6fb;
+  --fg-muted: #a6b0c4;
+  --fg-subtle: #6d7790;
+  --accent: #ff74be;
+  --accent-fg: #07080d;
+  --ok: #5eead4;
+  --warn: #fbbf24;
+  --danger: #fb7185;
+}
+
 :root[data-theme="ember"] {
   color-scheme: dark;
   --bg: #0c0b0a;
@@ -73,65 +91,10 @@
   --accent: #141413;
   --accent-fg: #fdfdfc;
   --ok: #3f6b4b;
-  --warn: #7e5b20;
+  --warn: #8f6c2e;
   --danger: #943d3d;
 }
 
-:root[data-theme="vice"] {
-  color-scheme: dark;
-  --bg: #0b0714;
-  --bg-elevated: #140d21;
-  --surface: #1d132e;
-  --surface-hover: #291c40;
-  --border: #32224c;
-  --border-strong: #5a3880;
-  --fg: #fff6fb;
-  --fg-muted: #c4b1d8;
-  --fg-subtle: #8771a1;
-  --accent: #ff4d8d;
-  --accent-fg: #160510;
-  --ok: #2ee6c5;
-  --warn: #ffb454;
-  --danger: #ff5c6c;
-}
-
-:root[data-theme="ocean"] {
-  color-scheme: dark;
-  --bg: #06111a;
-  --bg-elevated: #0b1b29;
-  --surface: #112638;
-  --surface-hover: #19354d;
-  --border: #1f3f59;
-  --border-strong: #32688f;
-  --fg: #eef9ff;
-  --fg-muted: #9dc3d8;
-  --fg-subtle: #6289a1;
-  --accent: #18e0d0;
-  --accent-fg: #04151a;
-  --ok: #3ef0a8;
-  --warn: #ffc266;
-  --danger: #ff667a;
-}
-
-:root[data-theme="leonida"] {
-  color-scheme: dark;
-  --bg: #120a0d;
-  --bg-elevated: #1c1015;
-  --surface: #28171e;
-  --surface-hover: #362029;
-  --border: #472a36;
-  --border-strong: #754356;
-  --fg: #fff5ee;
-  --fg-muted: #d1aeb9;
-  --fg-subtle: #966e7b;
-  --accent: #ff9442;
-  --accent-fg: #1a0a04;
-  --ok: #34e0b8;
-  --warn: #ffd166;
-  --danger: #ff4f79;
-}
-
-/* Earlier palettes still used by saved configurations. */
 :root[data-theme="zinc"] {
   color-scheme: dark;
   --bg: #18181b;
@@ -147,7 +110,7 @@
   --accent-fg: #18181b;
   --ok: #7ea68d;
   --warn: #c2a46e;
-  --danger: #c67d81;
+  --danger: #c2787c;
 }
 
 :root[data-theme="chalk"] {
@@ -164,7 +127,7 @@
   --accent: #1a1a1a;
   --accent-fg: #f5f5f3;
   --ok: #386144;
-  --warn: #755318;
+  --warn: #876428;
   --danger: #8c3838;
 }
 
@@ -184,4 +147,197 @@
   --ok: #ffffff;
   --warn: #b8b8b8;
   --danger: #ffffff;
+}
+
+/* ============================================================================
+ * Derived tokens
+ * ----------------------------------------------------------------------------
+ * Computed from the 14 tokens above, so every theme and every custom colour
+ * stays coherent. The rest of the interface only uses these and the 14. The
+ * Vice theme, at the end, gives the ones that carry colour the pink, magenta
+ * and cobalt of the cover.
+ * ============================================================================ */
+
+:root {
+  /* the window: header, and the page behind the content */
+  --header: var(--bg);
+  --page: color-mix(in srgb, var(--bg-elevated) 82%, var(--surface));
+
+  /* secondary text, both readable at 12 px on every surface */
+  --text-2: var(--fg-muted);
+  --text-3: color-mix(in srgb, var(--fg-muted) 84%, var(--bg));
+
+  /* hairlines, wells, tints */
+  --line: color-mix(in srgb, var(--fg) 9%, transparent);
+  --line-strong: color-mix(in srgb, var(--fg) 17%, transparent);
+  --ring: color-mix(in srgb, var(--fg) 48%, transparent);
+  --well-hi: color-mix(in srgb, var(--fg) 12%, transparent);
+  --row-hi: color-mix(in srgb, var(--fg) 2.4%, transparent);
+  --accent-hi: color-mix(in srgb, var(--accent) 84%, #ffffff);
+  --accent-soft: color-mix(in srgb, var(--accent) 13%, transparent);
+
+  /* accent and status colours that stay readable as text */
+  --accent-ink: var(--accent);
+  --ok-ink: var(--ok);
+  --warn-ink: var(--warn);
+  --danger-ink: var(--danger);
+
+  /* what is live: engine badge */
+  --live-ink: #5eead4;
+  --live-soft: rgba(94, 234, 212, 0.1);
+
+  /* main buttons (Play, Import, Install), at rest and under the pointer */
+  --main: var(--accent);
+  --main-hi: var(--accent-hi);
+  --main-fg: var(--accent-fg);
+  --main-fg-hi: var(--main-fg);
+  --main-rim: none;
+  --main-rim-hi: 0 6px 22px color-mix(in srgb, var(--accent) 28%, transparent);
+  --main-ink-shadow: none;
+  --main-lift: 0px;
+  --play-spacing: 0.16em;
+
+  /* wells: segmented controls, lists, text fields; and the text in them */
+  --track: var(--bg);
+  --track-hi: color-mix(in srgb, var(--bg) 70%, var(--surface));
+  --track-rim: none;
+  --track-fg: var(--fg-muted);
+  --track-fg-hi: var(--fg);
+  --track-option-hi: color-mix(in srgb, var(--fg) 6%, transparent);
+
+  /* the chosen option: fill, shadow, text, and its flash while it glides */
+  --thumb: var(--accent);
+  --thumb-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
+  --thumb-fg: var(--accent-fg);
+  --thumb-flash: none;
+
+  /* the current tab: wash of light, line under it, glow of the line, icon */
+  --tab-wash: none;
+  --tab-wash-hi: linear-gradient(180deg, transparent 34%, color-mix(in srgb, var(--accent) 12%, transparent) 100%);
+  --tab-line: var(--accent);
+  --tab-glow: none;
+  --tab-icon: var(--accent);
+
+  /* switches that are on, progress, messages */
+  --switch-knob: var(--accent-fg);
+  --switch-glow: none;
+  --progress: var(--accent);
+  --note: linear-gradient(var(--accent-soft), var(--accent-soft));
+
+  /* glass sheets: body, one-pixel edge, line of light along the top, and what
+     the pointer light adds to body and edge */
+  --sheet-base: var(--bg-elevated);
+  --sheet: color-mix(in srgb, var(--sheet-base) 86%, transparent);
+  --sheet-solid: color-mix(in srgb, var(--sheet-base) 96%, transparent);
+  --sheet-edge: color-mix(in srgb, var(--fg) 11%, transparent);
+  --sheet-rim: inset 0 1px 0 color-mix(in srgb, var(--fg) 8%, transparent);
+  --sheet-glow: color-mix(in srgb, var(--fg) 34%, transparent);
+  --blur: blur(22px) saturate(1.25);
+
+  /* the same bodies as pictures: cards, sheets made of rows, solid ones; and
+     the coloured line some cards have along their top */
+  --fill-card: linear-gradient(var(--sheet), var(--sheet));
+  --fill-rows: var(--fill-card);
+  --fill-solid: linear-gradient(var(--sheet-solid), var(--sheet-solid));
+  --crest: none;
+
+  /* shape */
+  --rad-l: 16px;
+  --rad-m: 10px;
+  --rad-s: 7px;
+
+  /* type */
+  --fs-s: 13px;
+  --fs-m: 14px;
+  --fs-l: 15px;
+
+  /* motion */
+  --t-fast: 0.15s;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root[data-theme="paper"],
+:root[data-theme="chalk"] {
+  --ok-ink: color-mix(in srgb, var(--ok) 72%, var(--fg));
+  --warn-ink: color-mix(in srgb, var(--warn) 62%, var(--fg));
+  --danger-ink: color-mix(in srgb, var(--danger) 80%, var(--fg));
+  --live-ink: #245735;
+  --live-soft: #e1efe5;
+  --sheet: color-mix(in srgb, var(--sheet-base) 92%, transparent);
+  --sheet-solid: color-mix(in srgb, var(--sheet-base) 97%, transparent);
+  --sheet-edge: color-mix(in srgb, var(--fg) 13%, transparent);
+  --sheet-rim: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  --sheet-glow: rgba(255, 255, 255, 0.9);
+}
+
+:root[data-theme="obsidian"] {
+  --warn-ink: color-mix(in srgb, var(--warn) 78%, var(--fg));
+  --danger-ink: color-mix(in srgb, var(--danger) 78%, var(--fg));
+}
+
+:root[data-theme="ink"] {
+  --sheet: color-mix(in srgb, var(--bg) 88%, transparent);
+  --line: color-mix(in srgb, var(--fg) 13%, transparent);
+}
+
+/* Vice: night blue surfaces, and the light of the cover on everything that is
+   chosen, pressed or switched on. */
+:root[data-theme="sunset"] {
+  --horizon: linear-gradient(90deg, #1d4ed8 0%, #60a5fa 26%, #ffffff 50%, #ff88ca 74%, #ec4899 100%);
+  --header: #080c1d;
+  --page:
+    radial-gradient(ellipse 60% 48% at 88% 82%, rgba(226, 68, 158, 0.16) 0%, transparent 70%),
+    radial-gradient(ellipse 64% 54% at 14% 88%, rgba(28, 86, 214, 0.22) 0%, transparent 72%),
+    linear-gradient(180deg, #080d22 0%, #090e26 55%, #0e0b22 100%);
+
+  --line: rgba(188, 208, 255, 0.1);
+  --row-hi: rgba(150, 172, 255, 0.045);
+  --accent-soft: rgba(255, 116, 190, 0.13);
+
+  --main: linear-gradient(135deg, #ff74be 0%, #e046b2 48%, #2563eb 100%);
+  --main-hi: linear-gradient(135deg, #ff8fca 0%, #ec5ac1 48%, #3b82f6 100%);
+  --main-fg: #ffffff;
+  --main-fg-hi: #07080f;
+  --main-rim: inset 0 1px 0 rgba(255, 255, 255, 0.34), 0 4px 20px rgba(255, 116, 190, 0.32);
+  --main-rim-hi: inset 0 1px 0 rgba(255, 255, 255, 0.48), 0 8px 28px rgba(255, 116, 190, 0.46);
+  --main-ink-shadow: 0 1px 2px rgba(7, 16, 40, 0.42);
+  --main-lift: -1px;
+  --play-spacing: 0.02em;
+
+  --track: #080c20;
+  --track-hi: rgba(11, 28, 64, 0.9);
+  --track-rim: inset 0 1px 3px rgba(3, 5, 16, 0.72);
+  --track-fg: #8f9dc4;
+  --track-fg-hi: #eef2fc;
+  --track-option-hi: transparent;
+
+  --thumb-body: linear-gradient(135deg, #1b2a52 0%, #21214e 52%, #322249 100%);
+  --thumb:
+    var(--thumb-body) padding-box,
+    linear-gradient(135deg, rgba(162, 202, 255, 0.48) 0%, rgba(255, 255, 255, 0.12) 44%, rgba(255, 148, 214, 0.42) 100%) border-box,
+    var(--thumb-body) border-box;
+  --thumb-shadow: 0 2px 10px rgba(4, 6, 22, 0.42);
+  --thumb-fg: #ffffff;
+  --thumb-flash: linear-gradient(135deg, rgba(148, 192, 255, 0.25) 0%, rgba(196, 160, 255, 0.22) 52%, rgba(255, 152, 214, 0.25) 100%);
+
+  --tab-wash: linear-gradient(180deg, transparent 18%, rgba(168, 85, 247, 0.13) 64%, rgba(255, 116, 190, 0.22) 100%);
+  --tab-wash-hi: linear-gradient(180deg, transparent 34%, rgba(124, 140, 255, 0.12) 100%);
+  --tab-line: linear-gradient(90deg, #3b82f6 0%, #a855f7 38%, #f9a8d4 70%, #ff74be 100%);
+  --tab-glow: 0 0 12px rgba(255, 116, 190, 0.72);
+  --tab-icon: #ff9ed2;
+
+  --switch-knob: #ffffff;
+  --switch-glow: 0 0 12px rgba(255, 116, 190, 0.42);
+  --progress: var(--horizon);
+  --note: linear-gradient(90deg, rgba(255, 116, 190, 0.16) 0%, rgba(37, 99, 235, 0.12) 100%);
+
+  /* navy into violet into plum, and the page still shows through */
+  --sheet-alpha: 0.88;
+  --sheet-base: #10163a;
+  --sheet-edge: rgba(188, 206, 255, 0.13);
+  --sheet-rim: inset 0 1px 0 rgba(226, 208, 255, 0.1);
+  --sheet-glow: rgba(255, 190, 226, 0.46);
+  --fill-card: linear-gradient(165deg, rgb(11 16 48 / var(--sheet-alpha)) 0%, rgb(27 15 52 / var(--sheet-alpha)) 55%, rgb(64 22 56 / var(--sheet-alpha)) 100%);
+  --fill-rows: linear-gradient(90deg, rgb(13 21 51 / var(--sheet-alpha)) 0%, rgb(16 22 56 / var(--sheet-alpha)) 46%, rgb(26 19 53 / var(--sheet-alpha)) 80%, rgb(34 20 54 / var(--sheet-alpha)) 100%);
+  --fill-solid: linear-gradient(165deg, rgb(11 16 48 / 0.96) 0%, rgb(27 15 52 / 0.96) 55%, rgb(64 22 56 / 0.96) 100%);
 }

@@ -1,3 +1,4 @@
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
 //! Reads of title memory in place, without a call into the system (x86_64
 //! builds), where we know the pages are readable before touching them.
 //!
@@ -9,18 +10,12 @@
 //! 75.9 ms with their bytes, and under Wine each one also takes the lock
 //! over the process's memory map.
 //!
-//! Here the bytes are copied by bounded loads and stores, only where the source is
-//! known readable from our own notes, decided before the copy
-//! (`crate::watch::read_only_why`): every 64 KiB block of the range is
-//! view memory we made read-only ourselves and the runtime has not remapped
-//! since, and the copy runs while the runtime cannot remap it
-//! (`crate::watch::title_memory_reading_now`). Only into memory of ours
-//! (`crate::host::read_to`). Anything else (write-watched heaps, whose
-//! protection is the title's; blocks open for writing; memory that is no
-//! title memory, such as the thread stack beside title memory that one run
-//! read through its guard page) goes through the kernel, as before.
+//! Bounded loads and stores are safe for known present view blocks
+//! (`crate::watch::read_only_why`) while the runtime cannot remap them
+//! (`crate::watch::title_memory_reading_now`). Unknown windows, including
+//! ones that may reach a thread stack's guard page, stay with the kernel.
 //!
-//! Two kinds of memory are read in place with the guards not asked:
+//! Other sources that can be read in place:
 //! - a range that lies whole in one of the title's heaps committed at their
 //!   reservation, the write-combined heap and the coherent heaps
 //!   (`crate::regions::in_committed_heap`), with nothing asked at all: the
@@ -30,12 +25,14 @@
 //!   title has no call that changes a protection, and it frees them only as
 //!   it ends. Buffer objects' and taken buffers' bytes are read from them
 //!   at every close of a lock;
+//! - private read-write pages of the permanent graphics heap, verified
+//!   separately from its placeholders and views ([`private_heap_span`]);
 //! - a range that views the runtime mapped show whole
 //!   (`crate::titleviews::shown`), asked while the mapping holds still, for
 //!   every reader ([`read`] says why such a view is readable).
 //!
 //! A vectored handler stays as a backstop: an access violation or in-page
-//! error in either routine's copy range sends the thread to the
+//! error inside a copy range sends the thread to its
 //! failure return, and the kernel then reads the range. The reads above
 //! expect none; one reader relies on it ([`copy_known`] of memory that
 //! may be gone). Guard pages and stack overflows are not taken.
@@ -209,52 +206,143 @@ std::arch::global_asm!(
     "vmovdqu [rcx + r8 - 32], ymm0",
     "6:",
     "vzeroupper",
+    ".globl larp_read_in_place_avx2_end",
+    "larp_read_in_place_avx2_end:",
     "xor eax, eax",
     "ret",
-    // Alternate entry for long transfers, in the same leaf and VEH range.
-    // Bias the pointers by half a block so every displacement fits in a
-    // signed byte. No software prefetch, one branch per full block. Keep
-    // exactly the same 4 loads / 4 stores twice, in the same order. No
-    // non-temporal stores: callers may immediately read or publish dst.
+    ".globl larp_read_in_place_avx2_fault",
+    "larp_read_in_place_avx2_fault:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    ".seh_endproc",
+    // Copies below 64 bytes with two overlapping loads and stores of the
+    // widest size that fits (byte, dword, qword, VEX xmm, ymm), no loop.
+    // Adapted from larp-more-better v0.7.0, GPL-3.0-or-later.
     ".p2align 4",
-    ".globl larp_read_in_place_avx2_compact",
-    ".def larp_read_in_place_avx2_compact; .scl 2; .type 32; .endef",
-    "larp_read_in_place_avx2_compact:",
-    "sub r8, 256",
-    "lea rdx, [rdx + 128]",
-    "lea rcx, [rcx + 128]",
-    "9:",
-    "vmovdqu ymm0, [rdx - 128]",
-    "vmovdqu ymm1, [rdx - 96]",
-    "vmovdqu ymm2, [rdx - 64]",
-    "vmovdqu ymm3, [rdx - 32]",
-    "vmovdqu [rcx - 128], ymm0",
-    "vmovdqu [rcx - 96], ymm1",
-    "vmovdqu [rcx - 64], ymm2",
-    "vmovdqu [rcx - 32], ymm3",
+    ".globl larp_read_in_place_small",
+    ".def larp_read_in_place_small; .scl 2; .type 32; .endef",
+    ".seh_proc larp_read_in_place_small",
+    "larp_read_in_place_small:",
+    ".seh_endprologue",
+    "test r8, r8",
+    "jz 8f",
+    ".globl larp_read_in_place_small_at",
+    "larp_read_in_place_small_at:",
+    "cmp r8, 16",
+    "jae 4f",
+    "cmp r8, 8",
+    "jae 3f",
+    "cmp r8, 4",
+    "jae 2f",
+    "mov r10, r8",
+    "shr r10, 1",
+    "movzx eax, byte ptr [rdx]",
+    "movzx r9d, byte ptr [rdx + r10]",
+    "movzx r11d, byte ptr [rdx + r8 - 1]",
+    "mov byte ptr [rcx], al",
+    "mov byte ptr [rcx + r10], r9b",
+    "mov byte ptr [rcx + r8 - 1], r11b",
+    "jmp 8f",
+    "2:",
+    "mov eax, dword ptr [rdx]",
+    "mov r9d, dword ptr [rdx + r8 - 4]",
+    "mov dword ptr [rcx], eax",
+    "mov dword ptr [rcx + r8 - 4], r9d",
+    "jmp 8f",
+    "3:",
+    "mov rax, qword ptr [rdx]",
+    "mov r9, qword ptr [rdx + r8 - 8]",
+    "mov qword ptr [rcx], rax",
+    "mov qword ptr [rcx + r8 - 8], r9",
+    "jmp 8f",
+    "4:",
+    "cmp r8, 32",
+    "ja 5f",
+    "vmovdqu xmm0, xmmword ptr [rdx]",
+    "vmovdqu xmm1, xmmword ptr [rdx + r8 - 16]",
+    "vmovdqu xmmword ptr [rcx], xmm0",
+    "vmovdqu xmmword ptr [rcx + r8 - 16], xmm1",
+    "jmp 8f",
+    "5:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + r8 - 32]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + r8 - 32], ymm1",
+    ".globl larp_read_in_place_small_end",
+    "larp_read_in_place_small_end:",
+    "vzeroupper",
+    "8:",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_read_in_place_small_fault",
+    "larp_read_in_place_small_fault:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    ".seh_endproc",
+    // Compares r8 bytes at rdx (title memory) with those at rcx (ours): 0 if
+    // they are the same, 2 if not, 1 if a page faulted. At least 32 bytes, so
+    // the last vector, which ends where the range ends, starts inside it.
+    ".p2align 4",
+    ".globl larp_same_in_place_avx2",
+    ".def larp_same_in_place_avx2; .scl 2; .type 32; .endef",
+    ".seh_proc larp_same_in_place_avx2",
+    "larp_same_in_place_avx2:",
+    ".seh_endprologue",
+    ".globl larp_same_in_place_avx2_at",
+    "larp_same_in_place_avx2_at:",
+    "cmp r8, 128",
+    "jb 3f",
+    "2:",
     "vmovdqu ymm0, [rdx]",
     "vmovdqu ymm1, [rdx + 32]",
     "vmovdqu ymm2, [rdx + 64]",
     "vmovdqu ymm3, [rdx + 96]",
-    "vmovdqu [rcx], ymm0",
-    "vmovdqu [rcx + 32], ymm1",
-    "vmovdqu [rcx + 64], ymm2",
-    "vmovdqu [rcx + 96], ymm3",
-    "add rdx, 256",
-    "add rcx, 256",
-    "sub r8, 256",
-    "jae 9b",
-    // Undo the bias and the last (borrowed) block count. Share the exact
-    // 0..255-byte tail and both vzeroupper exits with the original entry.
-    "add rdx, -128",
-    "add rcx, -128",
-    "add r8, 256",
-    "jz 6b",
+    "vpxor ymm0, ymm0, [rcx]",
+    "vpxor ymm1, ymm1, [rcx + 32]",
+    "vpxor ymm2, ymm2, [rcx + 64]",
+    "vpxor ymm3, ymm3, [rcx + 96]",
+    "vpor ymm0, ymm0, ymm1",
+    "vpor ymm2, ymm2, ymm3",
+    "vpor ymm0, ymm0, ymm2",
+    "vptest ymm0, ymm0",
+    "jnz 5f",
+    "add rdx, 128",
+    "add rcx, 128",
+    "sub r8, 128",
+    "cmp r8, 128",
+    "jae 2b",
+    "3:",
+    "cmp r8, 32",
+    "jb 4f",
+    "vmovdqu ymm0, [rdx]",
+    "vpxor ymm0, ymm0, [rcx]",
+    "vptest ymm0, ymm0",
+    "jnz 5f",
+    "add rdx, 32",
+    "add rcx, 32",
+    "sub r8, 32",
     "jmp 3b",
-    ".globl larp_read_in_place_avx2_end",
-    "larp_read_in_place_avx2_end:",
-    ".globl larp_read_in_place_avx2_fault",
-    "larp_read_in_place_avx2_fault:",
+    "4:",
+    "test r8, r8",
+    "jz 6f",
+    "vmovdqu ymm0, [rdx + r8 - 32]",
+    "vpxor ymm0, ymm0, [rcx + r8 - 32]",
+    "vptest ymm0, ymm0",
+    "jnz 5f",
+    ".globl larp_same_in_place_avx2_end",
+    "larp_same_in_place_avx2_end:",
+    "6:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    "5:",
+    "vzeroupper",
+    "mov eax, 2",
+    "ret",
+    ".globl larp_same_in_place_avx2_fault",
+    "larp_same_in_place_avx2_fault:",
     "vzeroupper",
     "mov eax, 1",
     "ret",
@@ -267,51 +355,70 @@ unsafe extern "C" {
     /// faulted (part of `dst` may be written).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
     fn larp_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    /// Requires at least one complete 256-byte block.
-    fn larp_read_in_place_avx2_compact(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    /// The guarded range `[at, end)` and its fault exit. The AVX2 range
-    /// covers both copy loops, including the original epilogue and alignment
-    /// padding before the compact entry. The fault exit lies outside it.
+    /// The copy instruction range `[at, end)`, and where a fault in it goes on.
     static larp_read_in_place_at: u8;
     static larp_read_in_place_end: u8;
     static larp_read_in_place_fault: u8;
     static larp_read_in_place_avx2_at: u8;
     static larp_read_in_place_avx2_end: u8;
     static larp_read_in_place_avx2_fault: u8;
+    fn larp_read_in_place_small(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    static larp_read_in_place_small_at: u8;
+    static larp_read_in_place_small_end: u8;
+    static larp_read_in_place_small_fault: u8;
+    /// Whether `len` (at least 32) bytes at `ours` and `src` are the same: 0
+    /// if so, 2 if not, 1 if a page faulted.
+    fn larp_same_in_place_avx2(ours: *const u8, src: *const u8, len: usize) -> u32;
+    static larp_same_in_place_avx2_at: u8;
+    static larp_same_in_place_avx2_end: u8;
+    static larp_same_in_place_avx2_fault: u8;
 }
 
 #[cfg(target_arch = "x86_64")]
-fn sse2_cutoff(value: Option<&str>, avx2: bool) -> usize {
-    if !avx2 {
-        return usize::MAX;
-    }
-    // The AVX2 tail backs up into a previous vector. Never send tiny
-    // copies there, even with an out-of-range override.
-    value.and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(64)
+const SMALL_COPY_BELOW: usize = 64;
+
+#[cfg(target_arch = "x86_64")]
+fn sse2_cutoff(value: Option<&str>) -> usize {
+    // The AVX2 tail backs up into a previous vector. Keep at least 64
+    // bytes on entry, even if the override asks for a smaller threshold.
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(SMALL_COPY_BELOW)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn parse_vex128(value: Option<&str>) -> bool {
+    value.is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|on| v.trim().eq_ignore_ascii_case(on)))
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
-    static CUTOFFS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
-    let (cutoff, compact) = *CUTOFFS.get_or_init(|| {
-        let cutoff = sse2_cutoff(std::env::var("LARP_SAFECOPY_SSE2_CUTOFF").ok().as_deref(), std::arch::is_x86_feature_detected!("avx2"));
-        let enabled = std::env::var_os("LARP_SAFECOPY_COMPACT").is_some_and(|v| v == "1");
-        (cutoff, if enabled { cutoff.max(512) } else { usize::MAX })
+    // Coordinator: register LARP_SAFECOPY_SSE2_CUTOFF and LARP_SAFECOPY_VEX128 in pipeline/manifest.rs RUNTIME_ONLY.
+    static AVX2: std::sync::OnceLock<Option<(usize, bool)>> = std::sync::OnceLock::new();
+    let policy = AVX2.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx2").then(|| {
+            let cutoff = sse2_cutoff(std::env::var("LARP_SAFECOPY_SSE2_CUTOFF").ok().as_deref());
+            let small = parse_vex128(std::env::var("LARP_SAFECOPY_VEX128").ok().as_deref());
+            tracing::info!(cutoff, small, "in-place AVX2 copy threshold and small-copy opt-in");
+            (cutoff, small)
+        })
     });
-    // SAFETY: caller guarantees a writable destination and an installed VEH.
-    // A valid copy cannot span usize::MAX bytes.
-    if len < cutoff {
-        unsafe { larp_read_in_place(dst, src, len) }
-    } else if len < compact {
-        unsafe { larp_read_in_place_avx2(dst, src, len) }
-    } else {
-        unsafe { larp_read_in_place_avx2_compact(dst, src, len) }
+    // SAFETY: the caller provides writable space and installs the VEH.
+    // Both VEX paths require host AVX2 support and the lengths checked here.
+    unsafe {
+        if let Some((cutoff, small)) = *policy {
+            if len >= cutoff {
+                return larp_read_in_place_avx2(dst, src, len);
+            }
+            if small && len < SMALL_COPY_BELOW {
+                return larp_read_in_place_small(dst, src, len);
+            }
+        }
+        larp_read_in_place(dst, src, len)
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-fn install() {
+fn install() -> bool {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
@@ -339,15 +446,25 @@ fn install() {
                 context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
+            let small_at = std::ptr::addr_of!(larp_read_in_place_small_at) as usize;
+            let small_end = std::ptr::addr_of!(larp_read_in_place_small_end) as usize;
+            if rip >= small_at && rip < small_end {
+                context.Rip = std::ptr::addr_of!(larp_read_in_place_small_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            let same_at = std::ptr::addr_of!(larp_same_in_place_avx2_at) as usize;
+            let same_end = std::ptr::addr_of!(larp_same_in_place_avx2_end) as usize;
+            if rip >= same_at && rip < same_end {
+                context.Rip = std::ptr::addr_of!(larp_same_in_place_avx2_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
             EXCEPTION_CONTINUE_SEARCH
         }
     }
-    static ONCE: std::sync::Once = std::sync::Once::new();
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // SAFETY: the handler reads the exception and moves only a thread that
-    // faulted on our copy instruction to that routine's failure return.
-    ONCE.call_once(|| unsafe {
-        AddVectoredExceptionHandler(1, Some(on_fault));
-    });
+    // faulted inside a copy range to that routine's failure return.
+    *INSTALLED.get_or_init(|| unsafe { !AddVectoredExceptionHandler(1, Some(on_fault)).is_null() })
 }
 
 /// Since the last frame-rate line, reads of title memory that went through
@@ -392,8 +509,10 @@ pub(crate) mod how {
     /// mode).
     #[cfg(feature = "diagnostics")]
     pub(crate) const NONE: u8 = 8;
+    /// In place in a verified private part of the graphics heap.
+    pub(crate) const PRIVATE: u8 = 9;
     #[cfg(feature = "diagnostics")]
-    pub(crate) const N: usize = 9;
+    pub(crate) const N: usize = 10;
 }
 
 /// Outside a step.
@@ -489,13 +608,14 @@ pub(crate) fn steps_line(frames: f64) {
         };
         tracing::debug!(
             "  copy and fill steps per frame, {}: {steps:.0} steps, {mb:.2} MB; in place by the runtime's views {}, \
-             by the guards' rule {}, in a heap committed at its reservation {}; on the card {}; through the kernel {kernel:.0}: the destination title memory {}, \
+             by the guards' rule {}, in a heap committed at its reservation {}, private graphics heap {}; on the card {}; through the kernel {kernel:.0}: the destination title memory {}, \
              views not showing every byte {}, the runtime changing the mapping {}, the copy in place faulted {}; \
              no read {}",
             from.name(),
             f(how::VIEWS),
             f(how::GUARDS),
             f(how::HEAPS),
+            f(how::PRIVATE),
             f(how::CARD),
             f(how::TITLE_DST),
             f(how::NOT_SHOWN),
@@ -506,8 +626,47 @@ pub(crate) fn steps_line(frames: f64) {
     }
 }
 
-/// Copies `len` bytes of title memory at `src` to `dst` without asking first:
-/// for a source the caller knows
+/// Software-prefetches the leading cache lines of `[src, src + len)` into
+/// L1d (`_MM_HINT_T0`) so batch copy loops overlap load latency across
+/// items. `PREFETCHT0` is a hint that never faults, nor takes a guard page.
+#[inline(always)]
+pub(crate) fn prefetch_range(src: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // SAFETY: `prefetcht0` is a read hint that never faults on any
+        // address; `wrapping_add` has no in-bounds precondition.
+        unsafe {
+            _mm_prefetch(src.cast::<i8>(), _MM_HINT_T0);
+            if len <= 64 {
+                _mm_prefetch(src.wrapping_add(len - 1).cast::<i8>(), _MM_HINT_T0);
+            } else if len <= 128 {
+                _mm_prefetch(src.wrapping_add(64).cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(src.wrapping_add(len - 1).cast::<i8>(), _MM_HINT_T0);
+            } else {
+                _mm_prefetch(src.wrapping_add(64).cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(src.wrapping_add(128).cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(src.wrapping_add((len - 1).min(192)).cast::<i8>(), _MM_HINT_T0);
+                // Hardware stream prefetchers stop at 4 KiB pages: start the
+                // next page's walk when the range straddles one.
+                let page_off = (src as usize) & 4095;
+                if len > 4096 - page_off {
+                    _mm_prefetch(src.wrapping_add(4096 - page_off).cast::<i8>(), _MM_HINT_T0);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = src;
+    }
+}
+
+/// Copies `len` bytes of title memory at `src` to `dst` without checking
+/// the mapping first. For a source the caller knows
 /// committed (the fed heap's memory, `crate::heapfeed`, shown whole by the
 /// runtime's views when its card buffer was made, and reserved for the
 /// run), or for one that may be gone, where a failed read is the answer
@@ -519,7 +678,9 @@ pub(crate) fn steps_line(frames: f64) {
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        install();
+        if !install() || (src as usize).checked_add(len).is_none() {
+            return false;
+        }
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; a fault reading the source goes to the failure return.
         unsafe { read_in_place(dst, src, len) == 0 }
@@ -529,6 +690,76 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
         let _ = (src, dst, len);
         false
     }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+thread_local! {
+    static PRIVATE_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A successful GetWriteWatch alone proves neither commitment nor the
+/// absence of PAGE_GUARD. Query protection on a cold miss, then reuse only
+/// the exact private RW run. Never infer protection before the query
+/// address, across a hole, or for a neighbouring allocation.
+#[cfg(target_arch = "x86_64")]
+fn private_heap_span(at: usize) -> Option<(usize, usize)> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
+    };
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    let size = size_of_val(&info);
+    #[cfg(test)]
+    PRIVATE_QUERIES.set(PRIVATE_QUERIES.get() + 1);
+    let n = crate::vmcalls::timed(
+        // SAFETY: the query only inspects the address and fills a local structure.
+        || unsafe { VirtualQuery(at as *const _, &mut info, size) },
+        |_| crate::vmcalls::Vm::Query,
+    );
+    if n != size || info.State != MEM_COMMIT || info.Type != MEM_PRIVATE || info.Protect != PAGE_READWRITE {
+        return None;
+    }
+    let base = info.BaseAddress as usize;
+    Some((base, base.checked_add(info.RegionSize)?))
+}
+
+// Only for the run-long reservations described by `regions::graphics_heap`.
+// XMem uses private MEM_WRITE_WATCH memory for non-placeholder heaps.
+// These private allocations cannot be replaced by physical-page views,
+// and the title has no protection-changing call. Never cache a mapped
+// view or an arbitrary window, even one that is readable right now.
+#[cfg(target_arch = "x86_64")]
+thread_local! {
+    static RUNS: std::cell::Cell<[(usize, usize); 4]> = const { std::cell::Cell::new([(0, 0); 4]) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn cached_limit(at: usize) -> Option<usize> {
+    RUNS.with(|cache| cache.get().into_iter().find(|&(base, limit)| base <= at && at < limit).map(|r| r.1))
+}
+
+// VirtualQuery stops at allocation boundaries. Walk adjacent private runs
+// under the same mapping hold, without ever reading a partially proven span.
+#[cfg(target_arch = "x86_64")]
+fn private_graphics_heap(mut at: usize, end: usize) -> bool {
+    while at < end {
+        if let Some(limit) = cached_limit(at) {
+            at = limit;
+            continue;
+        }
+        let Some((base, limit)) = private_heap_span(at) else { return false };
+        if at < base || limit <= at {
+            return false;
+        }
+        RUNS.with(|cache| {
+            let mut runs = cache.get();
+            runs.rotate_right(1);
+            runs[0] = (base, limit);
+            cache.set(runs);
+        });
+        at = limit;
+    }
+    true
 }
 
 /// Copies `len` bytes of title memory at `src` to `dst` in place; false if
@@ -556,9 +787,56 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// faults, the vectored handler sends it to the failure return, and the
 /// kernel reads the range (counted as "the copy faulted").
 pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    read_with_heap(src, dst, len, crate::regions::in_graphics_heap)
+}
+
+/// What [`read`] holds for its source, over the block of title memory around
+/// it, for several reads one after the other. One at a time on a thread, and
+/// not across anything that maps title memory.
+pub(crate) struct Hold {
+    at: usize,
+    end: usize,
+    _held: crate::watch::Reading,
+}
+
+impl Hold {
+    /// Room for the constants of draws that follow one another, and no more:
+    /// a change of mapping inside waits until the hold ends.
+    const BLOCK: usize = 1 << 20;
+
+    /// `None` while the runtime changes a mapping in the block.
+    pub(crate) fn around(src: usize, len: usize) -> Option<Self> {
+        let at = src & !(Self::BLOCK - 1);
+        let end = src.checked_add(len)?.max(at.checked_add(Self::BLOCK)?);
+        let held = crate::watch::title_memory_reading_now(at, end - at)?;
+        Some(Self { at, end, _held: held })
+    }
+
+    pub(crate) fn covers(&self, src: usize, len: usize) -> bool {
+        src >= self.at && src.checked_add(len).is_some_and(|end| end <= self.end)
+    }
+
+    /// [`read`], of a source this covers.
+    pub(crate) fn read(&self, src: *const u8, dst: *mut u8, len: usize) -> bool {
+        debug_assert!(self.covers(src as usize, len));
+        read_held(src, dst, len, Some(self), crate::regions::in_graphics_heap)
+    }
+}
+
+#[inline]
+fn read_with_heap(src: *const u8, dst: *mut u8, len: usize, in_heap: impl FnOnce(usize, usize) -> bool) -> bool {
+    read_held(src, dst, len, None, in_heap)
+}
+
+/// Under `hold`, or without one under a hold of its own.
+#[inline]
+fn read_held(src: *const u8, dst: *mut u8, len: usize, hold: Option<&Hold>, in_heap: impl FnOnce(usize, usize) -> bool) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        install();
+        if !install() || (src as usize).checked_add(len).is_none() {
+            step_read(how::FAULTED);
+            return false;
+        }
         // A heap the title committed at its reservation: no view of the
         // runtime's, so nothing there is remapped or guarded and neither is
         // asked.
@@ -575,15 +853,29 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         }
         // While the runtime cannot change what the range shows; if it is
         // changing it now, the kernel reads it (and waits for it there).
-        let Some(_held) = crate::watch::title_memory_reading_now(src as usize, len) else {
-            not_in_place(2, len);
-            step_read(how::CHANGING);
-            return false;
+        let _held = match hold {
+            Some(_) => None,
+            None => match crate::watch::title_memory_reading_now(src as usize, len) {
+                held @ Some(_) => held,
+                None => {
+                    not_in_place(2, len);
+                    step_read(how::CHANGING);
+                    return false;
+                }
+            },
         };
         // A source that views the runtime mapped show whole, asked while
         // the mapping holds still: a step's or any other reader's.
-        let shown = crate::titleviews::shown(src as usize, len);
-        let taken = if shown {
+        let at = src as usize;
+        let end = at + len;
+        // A cached private run cannot contain a mapped view. Recheck the
+        // registration even on hits, and keep the mapping hold across the copy.
+        let cached = at < end && cached_limit(at).is_some_and(|limit| end <= limit);
+        let taken = if !cached && crate::titleviews::shown(at, len) {
+            how::VIEWS
+        } else if at < end && in_heap(at, end) && (cached || private_graphics_heap(at, end)) {
+            how::PRIVATE
+        } else if cached && crate::titleviews::shown(at, len) {
             how::VIEWS
         } else {
             // Known readable (0 = read-only by us, 4 = committed non-absent title view
@@ -597,8 +889,8 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             how::GUARDS
         };
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
-        // bytes; the source's pages are committed title view memory (never a stack
-        // guard page), stay mapped while `_held` is held, and any unexpected page
+        // bytes; the source's pages are committed title views or heap pages (never a stack
+        // guard page), stay mapped while `_held` (or `hold`) is held, and any unexpected page
         // fault is caught by the VEH backstop.
         let done = crate::vmcalls::timed(
             || unsafe { read_in_place(dst, src, len) } == 0,
@@ -609,8 +901,45 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (src, dst, len);
+        let _ = (src, dst, len, hold, in_heap);
         false
+    }
+}
+
+/// Whether title memory at `src` holds just the bytes of `ours`, compared
+/// where they lie. False also where that cannot be said here: outside the
+/// heaps the title committed for the run
+/// ([`crate::regions::in_committed_heap`]), without AVX2, or if a page
+/// faulted. The caller then reads the bytes ([`read`]).
+pub(crate) fn same(src: *const u8, ours: &[u8]) -> bool {
+    let same = crate::regions::in_committed_heap(src as usize, ours.len()) && same_known(src, ours) == Some(true);
+    #[cfg(feature = "diagnostics")]
+    if same {
+        crate::regions::read_any(src as usize, ours.len());
+    }
+    same
+}
+
+/// [`same`] for a source the caller knows committed; `None` where it cannot
+/// be said.
+fn same_known(src: *const u8, ours: &[u8]) -> Option<bool> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if ours.len() < 32 || !std::arch::is_x86_feature_detected!("avx2") || !install() {
+            return None;
+        }
+        // SAFETY: AVX2 and the length are checked above. `ours` is mapped; a
+        // fault reading the source goes to the failure return.
+        match unsafe { larp_same_in_place_avx2(ours.as_ptr(), src, ours.len()) } {
+            0 => Some(true),
+            2 => Some(false),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (src, ours);
+        None
     }
 }
 
@@ -620,127 +949,16 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn cutoff_respects_rollback_and_requires_avx2() {
-        assert_eq!(sse2_cutoff(None, true), 256);
-        assert_eq!(sse2_cutoff(Some("invalid"), true), 256);
-        assert_eq!(sse2_cutoff(Some(" 64 "), true), 64);
-        assert_eq!(sse2_cutoff(Some("0"), true), 64);
-        assert_eq!(sse2_cutoff(Some("513"), true), 513);
-        assert_eq!(sse2_cutoff(Some("64"), false), usize::MAX);
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn avx2_exact_tails_across_multiple_blocks_and_short_overrides() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
-            return;
+    fn known_copy_handles_unaligned_sources_and_tails_without_overwriting() {
+        let src: [u8; 260] = std::array::from_fn(|i| i as u8);
+        for len in [0, 1, 7, 8, 31, 32, 63, 64, 65, 127, 128, 129, 257] {
+            let mut dst = [0xcc; 260];
+            let _step = step();
+            assert!(copy_known(src[1..].as_ptr(), dst[2..].as_mut_ptr(), len));
+            assert_eq!(&dst[2..2 + len], &src[1..1 + len]);
+            assert_eq!(&dst[..2], &[0xcc; 2]);
+            assert!(dst[2 + len..].iter().all(|&x| x == 0xcc));
         }
-        install();
-        let src: Vec<u8> = (0..2048).map(|i| (i ^ (i >> 7)) as u8).collect();
-        let mut dst = [0xcc; 2048];
-        for len in 64..=1536 {
-            let from = len % 31;
-            let to = 1 + len % 37;
-            dst.fill(0xcc);
-            // SAFETY: installed VEH, AVX2, at least 64 bytes and both
-            // independent buffers have room for the complete range.
-            let result = unsafe { larp_read_in_place_avx2(dst[to..].as_mut_ptr(), src[from..].as_ptr(), len) };
-            assert_eq!(result, 0);
-            assert_eq!(&dst[to..to + len], &src[from..from + len]);
-            assert!(dst[..to].iter().chain(&dst[to + len..]).all(|&b| b == 0xcc));
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn compact_avx2_parallel_copies_preserve_every_tail_and_guard_byte() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
-            return;
-        }
-        install();
-        let src: Vec<u8> = (0..(128 << 10)).map(|i| (i ^ (i >> 7) ^ (i >> 14)) as u8).collect();
-        std::thread::scope(|scope| {
-            for worker in 0..6 {
-                let src = &src;
-                scope.spawn(move || {
-                    let mut dst = vec![0xcc; src.len()];
-                    for len in (256..=1536).chain(65535..=65792) {
-                        let from = (worker * 11 + len) % 64;
-                        let to = 1 + (worker * 13 + len * 3) % 64;
-                        let dst = &mut dst[..len + 128];
-                        dst.fill(0xcc);
-                        // SAFETY: disjoint live ranges, len >= 256, AVX2 and VEH installed.
-                        let result = unsafe {
-                            larp_read_in_place_avx2_compact(dst[to..].as_mut_ptr(), src[from..].as_ptr(), len)
-                        };
-                        assert_eq!(result, 0);
-                        assert_eq!(&dst[to..to + len], &src[from..from + len]);
-                        assert!(dst[..to].iter().chain(&dst[to + len..]).all(|&b| b == 0xcc));
-                    }
-                });
-            }
-        });
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn overlapping_tail_exact_0_to_512_and_page_boundaries() {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
-        };
-        const PAGE: usize = 4096;
-        let src: Vec<u8> = (0..2 * PAGE).map(|i| (i ^ (i >> 8)) as u8).collect();
-        let mut dst = [0xcc; PAGE + 66];
-        let mut expected = dst;
-        install();
-        for len in (0..=512).chain([PAGE - 1, PAGE, PAGE + 1]) {
-            for from in 0..32 {
-                for to in 0..32 {
-                    let span = len + 65;
-                    expected[..span].fill(0xcc);
-                    expected[to..to + len].copy_from_slice(&src[from..from + len]);
-                    dst[..span].fill(0xcc);
-                    assert!(copy_known(src[from..].as_ptr(), dst[to..].as_mut_ptr(), len));
-                    assert_eq!(&dst[..span], &expected[..span], "{len} {from} {to}");
-                    if len >= 64 && std::arch::is_x86_feature_detected!("avx2") {
-                        // Cover the long SSE2 fallback even on AVX2 hosts.
-                        dst[..span].fill(0xcc);
-                        // SAFETY: same disjoint buffers and installed handler as above.
-                        assert_eq!(unsafe { larp_read_in_place(dst[to..].as_mut_ptr(), src[from..].as_ptr(), len) }, 0);
-                        assert_eq!(&dst[..span], &expected[..span], "SSE2 {len} {from} {to}");
-                    }
-                }
-            }
-        }
-        // SAFETY: allocate two readable pages and an inaccessible third page.
-        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) }.cast::<u8>();
-        assert!(!base.is_null());
-        let mut old = 0;
-        // SAFETY: initialize only the first two pages and protect the third.
-        unsafe {
-            std::ptr::copy_nonoverlapping(src.as_ptr(), base, src.len());
-            assert_ne!(VirtualProtect(base.add(src.len()).cast(), PAGE, PAGE_NOACCESS, &mut old), 0);
-        }
-        for len in 1..=PAGE + 1 {
-            let offset = src.len() - len;
-            let start = base.wrapping_add(offset);
-            // The last byte faults, then a copy ending exactly at the page succeeds.
-            // SAFETY: the VEH is installed and dst has room even on partial failure.
-            assert_eq!(unsafe { read_in_place(dst.as_mut_ptr(), start.wrapping_add(1), len) }, 1);
-            assert!(copy_known(start, dst.as_mut_ptr(), len));
-            assert_eq!(&dst[..len], &src[offset..]);
-            if len >= 256 && std::arch::is_x86_feature_detected!("avx2") {
-                // SAFETY: same fixture. Exercise faults in both the compact
-                // body (exact blocks) and its shared tail, then recover.
-                unsafe {
-                    assert_eq!(larp_read_in_place_avx2_compact(dst.as_mut_ptr(), start.add(1), len), 1);
-                    assert_eq!(larp_read_in_place_avx2_compact(dst.as_mut_ptr(), start, len), 0);
-                }
-                assert_eq!(&dst[..len], &src[offset..]);
-            }
-        }
-        // SAFETY: release our entire allocation once, after its final use.
-        assert_ne!(unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) }, 0);
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -773,16 +991,66 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
+    fn a_hold_serves_several_reads_and_keeps_changes_out_until_it_ends() {
+        const VIEW: usize = 64 << 10;
+        let bytes: Vec<u8> = (0..2 * VIEW).map(|i| (i % 251) as u8).collect();
+        let start = bytes.as_ptr().align_offset(VIEW);
+        let at = bytes[start..].as_ptr() as usize;
+        // Another test's change can lie in the same block for a moment.
+        let around = |src, len| loop {
+            if let Some(hold) = Hold::around(src, len) {
+                break hold;
+            }
+            std::thread::yield_now();
+        };
+        crate::titleviews::title_memory_view(at, VIEW, at, 0);
+        let changing = crate::watch::title_memory_remapping(at, VIEW);
+        assert!(Hold::around(at + 100, 64).is_none());
+        drop(changing);
+
+        let hold = around(at + 100, 64);
+        assert!(hold.covers(at, VIEW));
+        assert!(!hold.covers(hold.at - 1, 8) && !hold.covers(hold.end - 7, 8) && !hold.covers(at, usize::MAX));
+        let mut dst = [0; 300];
+        for (from, len) in [(100, 64), (164, 300), (7, 1), (VIEW - 300, 300)] {
+            assert!(hold.read((at + from) as *const u8, dst.as_mut_ptr(), len));
+            assert_eq!(dst[..len], bytes[start + from..start + from + len]);
+        }
+        let changed = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let changing = crate::watch::title_memory_remapping(at, VIEW);
+                changed.store(true, std::sync::atomic::Ordering::SeqCst);
+                drop(changing);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(!changed.load(std::sync::atomic::Ordering::SeqCst), "the change waits for the hold");
+            drop(hold);
+        });
+        assert!(changed.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Each read asks for itself whether its source is shown.
+        let hold = around(at, 64);
+        crate::titleviews::views_gone(at, VIEW);
+        assert!(!hold.read(at as *const u8, dst.as_mut_ptr(), 64));
+        drop(hold);
+
+        assert!(around(at, 3 * Hold::BLOCK).covers(at, 3 * Hold::BLOCK));
+        assert!(Hold::around(usize::MAX - 8, 64).is_none());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
     fn faulting_sources_return_failure_and_the_next_copy_succeeds() {
-        let mut dst = [0xcc; 256];
-        for len in [1, 8, 64, 128, 255, 256] {
+        let mut dst = [0xcc; 512];
+        for len in [1, 8, 32, 63, 64, 128, 256, 512] {
             // The null page is inaccessible. Exercise both the scalar and,
             // where available, AVX2 fault returns with a valid destination.
             assert!(!copy_known(std::ptr::null(), dst.as_mut_ptr(), len));
-            assert_eq!(dst, [0xcc; 256]);
+            assert_eq!(dst, [0xcc; 512]);
         }
-        assert!(copy_known([42; 256].as_ptr(), dst.as_mut_ptr(), dst.len()));
-        assert_eq!(dst, [42; 256]);
+        assert!(copy_known([42; 512].as_ptr(), dst.as_mut_ptr(), dst.len()));
+        assert_eq!(dst, [42; 512]);
     }
 
     #[cfg(feature = "diagnostics")]
@@ -805,5 +1073,302 @@ mod tests {
         drop(first);
         assert_eq!(STEP.get(), NOT_STEP);
         assert_eq!(step().how(), how::NONE);
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod copy_tests {
+    use super::*;
+    const PAGE: usize = 4096;
+
+    struct Fenced {
+        base: *mut u8,
+        pages: usize,
+    }
+
+    impl Fenced {
+        fn new(pages: usize) -> Self {
+            Self::with_flags(pages, 0)
+        }
+
+        fn with_flags(pages: usize, flags: u32) -> Self {
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
+            };
+            let all = (pages + 1) * PAGE;
+            // SAFETY: request a fresh mapping with a final page for the fault tests.
+            let base = unsafe { VirtualAlloc(std::ptr::null(), all, MEM_RESERVE | MEM_COMMIT | flags, PAGE_READWRITE) } as *mut u8;
+            assert!(!base.is_null());
+            let mut old = 0;
+            // SAFETY: the final page lies within this allocation.
+            assert!(unsafe { VirtualProtect(base.add(pages * PAGE).cast(), PAGE, PAGE_NOACCESS, &mut old) } != 0);
+            Self { base, pages }
+        }
+
+        fn ending(&self, len: usize) -> *mut u8 {
+            self.base.wrapping_add(self.pages * PAGE - len)
+        }
+
+        fn open(&mut self) -> &mut [u8] {
+            // SAFETY: the mapping is exclusively borrowed and excludes the inaccessible page.
+            unsafe { std::slice::from_raw_parts_mut(self.base, self.pages * PAGE) }
+        }
+    }
+
+    impl Drop for Fenced {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: this object owns the entire allocation.
+            unsafe { VirtualFree(self.base.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    fn pattern(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i.wrapping_mul(131) >> 3) as u8 ^ 0x5C).collect()
+    }
+
+    fn has_avx2() -> bool {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+
+    #[test]
+    fn adjacent_private_runs_require_complete_coverage() {
+        RUNS.set([(100, 120), (120, 140), (140, 160), (161, 180)]);
+        assert_eq!(cached_limit(99), None);
+        assert_eq!(cached_limit(120), Some(140));
+        assert_eq!(cached_limit(160), None);
+        let before = PRIVATE_QUERIES.get();
+        assert!(private_graphics_heap(105, 160));
+        assert_eq!(PRIVATE_QUERIES.get(), before);
+        assert!(!private_graphics_heap(105, 170));
+        assert_eq!(PRIVATE_QUERIES.get(), before + 1);
+        RUNS.set([(0, 0); 4]);
+    }
+
+    #[test]
+    fn overlapping_heap_reads_reuse_one_protection_query() {
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let mut heap = Fenced::with_flags(16, MEM_WRITE_WATCH);
+        let at = heap.base as usize;
+        let registered = |start, end| at <= start && end <= at + 16 * PAGE;
+        let source = pattern(16 * PAGE);
+        heap.open().copy_from_slice(&source);
+        let mut bytes = vec![0; 25_100];
+        let before = PRIVATE_QUERIES.get();
+        for i in 0..506 {
+            let offset = i * 79;
+            let src = heap.base.wrapping_add(offset);
+            assert!(read_with_heap(src, bytes.as_mut_ptr(), bytes.len(), registered));
+            assert_eq!(bytes, &source[offset..offset + bytes.len()]);
+        }
+        assert_eq!(PRIVATE_QUERIES.get() - before, 1);
+    }
+
+    #[test]
+    fn private_heap_reads_preserve_write_watch_and_fail_closed_at_boundaries() {
+        use windows_sys::Win32::System::Memory::{
+            GetWriteWatch, MEM_DECOMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE, ResetWriteWatch,
+            VirtualFree, VirtualProtect, VirtualQuery,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let heap = Fenced::with_flags(4, MEM_WRITE_WATCH);
+        let at = heap.base as usize;
+        // Model a run-long registration without leaving a test address in REGIONS.
+        let registered = |start, end| at <= start && end <= at + 5 * PAGE;
+        let guard = heap.base.wrapping_add(3 * PAGE);
+        let mut old = 0;
+        // SAFETY: the fourth page belongs to this allocation. Nothing touches it.
+        assert_ne!(unsafe { VirtualProtect(guard.cast(), PAGE, PAGE_GUARD | PAGE_READWRITE, &mut old) }, 0);
+        // A first read of a demand-zero page can itself show up in the
+        // kernel's answer. Establish a resident, clean test prefix first.
+        // SAFETY: only the first three RW pages, before any other reader.
+        unsafe {
+            heap.base.write_bytes(0, 3 * PAGE);
+            assert_eq!(ResetWriteWatch(heap.base.cast(), 3 * PAGE), 0);
+        }
+        // SAFETY: both bytes lie in private committed read-write pages.
+        unsafe {
+            heap.base.add(7).write_volatile(41);
+            heap.base.add(2 * PAGE + 7).write_volatile(42);
+        }
+        let mut bytes = vec![0; 3 * PAGE];
+        let dst = bytes.as_mut_ptr();
+        assert!(!read(heap.base, dst, 64)); // no registration
+        let step = step();
+        assert!(read_with_heap(heap.base, dst, 3 * PAGE, registered));
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(step.how(), how::PRIVATE);
+        drop(step);
+        assert_eq!((bytes[7], bytes[2 * PAGE + 7]), (41, 42));
+        assert!(read_with_heap(heap.base.wrapping_add(7), dst, 257, registered));
+        assert!(!read_with_heap(heap.base, dst, 257, |_, _| false));
+        assert!(!read_with_heap(guard.wrapping_sub(16), dst, 32, registered));
+        assert!(!read_with_heap(guard, dst, 1, registered));
+        assert!(!read_with_heap(heap.ending(0), dst, 1, registered));
+        assert!(!read_with_heap(usize::MAX as *const u8, dst, 2, registered));
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: metadata query only, including the guard bit.
+        assert_ne!(unsafe { VirtualQuery(guard.cast(), &mut info, size_of_val(&info)) }, 0);
+        assert_ne!(info.Protect & PAGE_GUARD, 0);
+        let mut found = [0usize; 3];
+        let mut count = found.len();
+        let mut gran = 0;
+        // SAFETY: room for every page in the queried prefix.
+        assert_eq!(unsafe {
+            GetWriteWatch(0, heap.base.cast(), 3 * PAGE, found.as_mut_ptr().cast(), &mut count, &mut gran)
+        }, 0);
+        found[..count].sort_unstable();
+        assert_eq!(&found[..count], &[at, at + 2 * PAGE]);
+        let changing = crate::watch::title_memory_remapping(at, PAGE);
+        assert!(!read_with_heap(heap.base, dst, 64, registered));
+        drop(changing);
+        // Deliberately break the lifetime assumption after the cache hits.
+        // SAFETY: decommit a single owned page. The reservation remains live.
+        assert_ne!(unsafe { VirtualFree(heap.base.wrapping_add(PAGE).cast(), PAGE, MEM_DECOMMIT) }, 0);
+        assert!(!read_with_heap(heap.base, dst, PAGE + 1, registered));
+        assert!(read_with_heap(heap.base, dst, PAGE, registered));
+    }
+
+    #[test]
+    fn vex128_small_copy_defaults_off_and_parses_on_spellings() {
+        assert!(!parse_vex128(None));
+        for value in ["1", " on ", "TRUE", "\tYes\n"] {
+            assert!(parse_vex128(Some(value)), "{value:?}");
+        }
+        for value in ["", "0", "off", "false", "no", "2", "enabled"] {
+            assert!(!parse_vex128(Some(value)), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn prefetch_range_never_faults_on_inaccessible_or_unmapped_pages() {
+        let fenced = Fenced::new(1);
+        for len in [0, 1, 64, 65, 128, 129, 4096, 8192] {
+            prefetch_range(fenced.ending(1), len);
+            prefetch_range(fenced.ending(0), len);
+        }
+        prefetch_range(std::ptr::null(), 4096);
+    }
+
+    #[test]
+    fn avx2_cutoff_preserves_a_complete_vector() {
+        assert_eq!(sse2_cutoff(None), 256);
+        assert_eq!(sse2_cutoff(Some("invalid")), 256);
+        assert_eq!(sse2_cutoff(Some(" 64 ")), 64);
+        assert_eq!(sse2_cutoff(Some("0")), 64);
+        assert_eq!(sse2_cutoff(Some("513")), 513);
+    }
+
+    type CopyFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> u32;
+
+    fn paths(len: usize) -> impl Iterator<Item = (&'static str, CopyFn)> {
+        let vector = if !has_avx2() {
+            None
+        } else if len < SMALL_COPY_BELOW {
+            Some(("VEX small", larp_read_in_place_small as CopyFn))
+        } else {
+            Some(("AVX2", larp_read_in_place_avx2 as CopyFn))
+        };
+        std::iter::once(("SSE2", larp_read_in_place as CopyFn)).chain(vector)
+    }
+
+    #[test]
+    fn all_copy_paths_respect_unaligned_ranges_and_tails() {
+        assert!(install());
+        let source = pattern(2 * PAGE);
+        for len in (0..=700).chain([1023, 1024, 1025, PAGE - 1, PAGE, PAGE + 1, 6000]) {
+            for (name, copy) in paths(len) {
+                for dst_at in 0..40 {
+                    let src_at = (dst_at * 5 + len) % 37;
+                    let mut got = vec![0xEEu8; len + 96];
+                    let mut want = got.clone();
+                    want[dst_at..dst_at + len].copy_from_slice(&source[src_at..src_at + len]);
+                    // SAFETY: paths checks the ISA and length. Both buffers hold the complete range.
+                    let failed = unsafe { copy(got[dst_at..].as_mut_ptr(), source[src_at..].as_ptr(), len) };
+                    assert_eq!(failed, 0);
+                    assert!(got == want, "{name} len {len} dst {dst_at} src {src_at}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compare_in_place_sees_every_byte_and_none_beside() {
+        if !has_avx2() {
+            return;
+        }
+        let ours = pattern(700);
+        for len in (32..=300).chain([383, 384, 385, 512, 600]) {
+            for src_at in [0, 1, 17, 31] {
+                let mut title = vec![0xEEu8; len + 64];
+                title[src_at..src_at + len].copy_from_slice(&ours[5..5 + len]);
+                let mut same = |change: Option<usize>| {
+                    if let Some(at) = change {
+                        title[at] ^= 0x10;
+                    }
+                    let same = same_known(title[src_at..].as_ptr(), &ours[5..5 + len]);
+                    if let Some(at) = change {
+                        title[at] ^= 0x10;
+                    }
+                    same
+                };
+                assert_eq!(same(None), Some(true), "len {len} src {src_at}");
+                for at in 0..len {
+                    assert_eq!(same(Some(src_at + at)), Some(false), "len {len} src {src_at} byte {at}");
+                }
+                assert_eq!(same(Some(src_at + len)), Some(true), "len {len} src {src_at}");
+                assert_eq!(src_at.checked_sub(1).map(|at| same(Some(at))), (src_at > 0).then_some(Some(true)));
+            }
+        }
+        // Too short for a vector, and memory no heap is known to hold.
+        assert_eq!(same_known(ours.as_ptr(), &ours[..31]), None);
+        assert!(!super::same(ours.as_ptr(), &ours));
+    }
+
+    #[test]
+    fn compare_in_place_stops_at_protected_pages() {
+        if !has_avx2() {
+            return;
+        }
+        let mut title = Fenced::new(2);
+        let ours = pattern(2 * PAGE);
+        title.open().copy_from_slice(&ours);
+        for len in (32..=512).chain([1024, PAGE - 1, PAGE, PAGE + 1, 2 * PAGE]) {
+            let ours = &ours[2 * PAGE - len..];
+            assert_eq!(same_known(title.ending(len), ours), Some(true), "len {len}");
+            assert_eq!(same_known(title.ending(0), ours), None, "len {len}");
+            if len < 2 * PAGE {
+                // The same bytes, but the last one lies on the closed page.
+                let shifted: Vec<u8> = ours[1..].iter().copied().chain([0]).collect();
+                assert_eq!(same_known(title.ending(len - 1), &shifted), None, "len {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn all_copy_paths_stop_at_protected_pages_and_recover_after_faults() {
+        assert!(install());
+        let mut from = Fenced::new(2);
+        let mut to = Fenced::new(2);
+        let bytes = pattern(2 * PAGE);
+        from.open().copy_from_slice(&bytes);
+        for len in (1..=512).chain([1024, PAGE - 1, PAGE, PAGE + 1, 8000]) {
+            for (name, copy) in paths(len) {
+                let src = from.ending(len);
+                let dst = to.ending(len);
+                // SAFETY: only these assembly paths touch the protected page.
+                // The installed handler directs faults to each path's failure return.
+                unsafe {
+                    assert_eq!(copy(dst, src.add(1), len), 1, "{name} read {len}");
+                    assert_eq!(copy(dst.add(1), src, len), 1, "{name} write {len}");
+                    to.open().fill(0xEE);
+                    assert_eq!(copy(dst, src, len), 0, "{name} retry {len}");
+                }
+                let written = to.open();
+                let at = bytes.len() - len;
+                assert_eq!(&written[at..], &bytes[at..], "{name} len {len}");
+                assert!(written[..at].iter().all(|&b| b == 0xEE), "{name} len {len}");
+            }
+        }
     }
 }

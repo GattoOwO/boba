@@ -11,24 +11,41 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
-pub mod beer;
+// Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later): guards freed composite child
+// entities against null-vtable dereferences (`LARP_CHILD_GUARD=0` disables).
+pub mod crashguard;
+// From larp-more-better v0.9.1 (GPL-3.0-or-later): "Exit Game" in the title's own pause menu.
+pub mod exit_game;
 pub mod firstperson;
 mod host;
 pub mod joinwake;
+pub mod mapmark;
 pub mod modules;
 pub mod mouselook;
 pub mod native_actions;
-pub mod native_pause;
+pub mod color_filter;
 pub mod population;
 mod registry;
 pub mod rainrange;
+// Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later): stops the title's 16-bit record-set
+// cap truncation from writing below its buffer (`LARP_RECSET_GUARD=1|report|0`).
+pub mod recguard;
+// Adapted from larp-more-better v0.8.1 (Beer, GPL-3.0-or-later): `LARP_RR_RAW_TITLE=beer` boot
+// arm for raw reflections under DLSS RR (off by default; every refusal leaves the stock path).
+pub mod rrtitle;
+pub mod repairguard;
+// Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later): always-on Q3 ray-tracing guards (NaN
+// roughness/remap vectors, SR_UPSCALE/GI tier sync, SR_DESTROY double free) and opt-in RT tuning.
+pub mod rtultra;
 pub mod runtime;
-pub mod scriptevents;
 pub mod settings;
 // Ported from larpcity/larp v1.3.0 (#3179): rescues the title's spatial audio setup when the
 // default endpoint refuses it, which otherwise leaves the game silent.
 pub mod spatial_fallback;
 pub mod vehicle;
+pub mod viewwatch;
+// From larp-more-better v0.8.1 (GPL-3.0-or-later): the ripples and foam of small waters in order.
+pub mod water_order;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
@@ -48,7 +65,7 @@ pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::reflex;
 pub use larp_gpu::nvprofile;
-pub use modules::xmem::alias_pool_pages;
+pub use modules::xmem::{alias_pool_pages, map_alias_target};
 pub use larp_gpu::title_wc_heap;
 pub use larp_gpu::wcdemand;
 pub use larp_gpu::descriptor::view_slot_freed;
@@ -114,9 +131,13 @@ impl ImportResolver for HleResolver {
                 provenance: Provenance::Hle,
             };
         }
+        // `registry::lookup` above built the registry, which configured
+        // `LARP_CS_SPIN_FLOOR`. The floor only swaps the address of an import
+        // the host policy already allows, so a denied DLL stays denied and the
+        // import keeps host provenance.
         match self.host.resolve(dll, symbol) {
             Some(address) => Resolution::Found {
-                address,
+                address: modules::waits::spin_floor::enter_override(dll, symbol).unwrap_or(address),
                 provenance: Provenance::Host,
             },
             None => Resolution::Missing,

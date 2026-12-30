@@ -125,7 +125,7 @@ View view_of(uint e)
 {
     View v;
     v.slot = min(e, NULL_SLOT);
-    v.shift = view_shifts.Load(min(min(e, 2097151u) << 2u, MAX_BYTE));
+    v.shift = view_shifts.Load(min(e, 2097151u) << 2u);
     return v;
 }
 uint at(View v, uint off) { uint b = off + v.shift; return min(b < v.shift ? off : b, MAX_BYTE); }
@@ -146,6 +146,24 @@ uint cbv_u(Cbv c, uint off) { ByteAddressBuffer r = ResourceDescriptorHeap[c.slo
 float cbv_f(Cbv c, uint off) { return asfloat(cbv_u(c, off)); }
 float3 cbv_f3(Cbv c, uint off) { ByteAddressBuffer r = ResourceDescriptorHeap[c.slot]; return asfloat(r.Load3(min(c.base + off, MAX_BYTE))); }
 float4 cbv_f4(Cbv c, uint off) { ByteAddressBuffer r = ResourceDescriptorHeap[c.slot]; return asfloat(r.Load4(min(c.base + off, MAX_BYTE))); }
+
+// These scalar runs fit within one aligned 16-byte row. If its first
+// address clamps, all following words must repeat the same dword.
+float3 scalar_run3(Cbv c, uint off)
+{
+    uint addr = min(c.base + off, MAX_BYTE);
+    ByteAddressBuffer r = ResourceDescriptorHeap[c.slot];
+    float3 v = asfloat(r.Load3(addr));
+    return addr == MAX_BYTE ? v.xxx : v;
+}
+
+float2 scalar_run2(Cbv c, uint off)
+{
+    uint addr = min(c.base + off, MAX_BYTE);
+    ByteAddressBuffer r = ResourceDescriptorHeap[c.slot];
+    float2 v = asfloat(r.Load2(addr));
+    return addr == MAX_BYTE ? v.xx : v;
+}
 
 // The translation's float forms (the exact forms).
 float mul_legacy(float a, float b) { float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
@@ -185,18 +203,21 @@ Consts load_consts(Cbv b)
 {
     Consts k;
     k.org = cbv_f3(b, 0x10u); k.stp = cbv_f3(b, 0x20u);
-    k.s40 = cbv_f(b, 0x3e0u); k.s41 = cbv_f(b, 0x3e4u); k.s42 = cbv_f(b, 0x3e8u);
+    float3 row3e0 = scalar_run3(b, 0x3e0u);
+    k.s40 = row3e0.x; k.s41 = row3e0.y; k.s42 = row3e0.z;
     k.s43 = cbv_f(b, 0x918u);
     k.thr = cbv_f(b, 0x418u);
-    k.s72 = cbv_f(b, 0x804u); k.far_cap = cbv_f(b, 0x808u);
+    float2 row804 = scalar_run2(b, 0x804u);
+    k.s72 = row804.x; k.far_cap = row804.y;
     k.s47 = cbv_f(b, 0x3f0u);
     k.r950 = cbv_f4(b, 0x950u);
     k.w1s = cbv_f3(b, 0x7b0u); k.w2s = cbv_f3(b, 0x7c0u);
-    k.k960 = cbv_f(b, 0x960u); k.k964 = cbv_f(b, 0x964u); k.k968 = cbv_f(b, 0x968u);
+    float3 row960 = scalar_run3(b, 0x960u);
+    k.k960 = row960.x; k.k964 = row960.y; k.k968 = row960.z;
     k.w3s = cbv_f3(b, 0x7d0u);
-    k.ofs848 = float2(cbv_f(b, 0x848u), cbv_f(b, 0x84cu));
-    k.m210 = float2(cbv_f(b, 0x210u), cbv_f(b, 0x214u));
-    k.m220 = float2(cbv_f(b, 0x220u), cbv_f(b, 0x224u));
+    k.ofs848 = scalar_run2(b, 0x848u);
+    k.m210 = scalar_run2(b, 0x210u);
+    k.m220 = scalar_run2(b, 0x220u);
     k.a7c = cbv_f(b, 0xa7cu); k.a9c = cbv_f(b, 0xa9cu); k.b83c = cbv_f(b, 0x83cu);
     k.e420 = cbv_f4(b, 0x420u); k.e430 = cbv_f4(b, 0x430u);
     k.c380 = cbv_f4(b, 0x380u); k.c390 = cbv_f4(b, 0x390u); k.c3a0 = cbv_f4(b, 0x3a0u); k.c3b0 = cbv_f4(b, 0x3b0u);
@@ -210,7 +231,8 @@ float layer(Cbv b, uint base, uint wyb, float4 r950, float d, float hn, float2 n
 {
     float4 lo = cbv_f4(b, base), hi = cbv_f4(b, base + 16u);
     float dscale = cbv_f(b, base + 32u);
-    float hadd = cbv_f(b, base + 40u), hmul = cbv_f(b, base + 44u);
+    float2 height = scalar_run2(b, base + 40u);
+    float hadd = height.x, hmul = height.y;
     float3 wx = cbv_f3(b, base + 48u);
     float blo = cbv_f(b, base + 60u);
     float3 wy = cbv_f3(b, wyb);
@@ -257,17 +279,16 @@ void light(Cbv e, Buffer<float4> colours, uint i, float3 q, inout float3 s)
     float u2 = mul_legacy(c2, 1.0f / mad(sv, m3.z, 1.0f));
     float wv = mad(m3.x, u2, mad(sv, m3.w, 1.0f));
     float u0 = mul_legacy(c0, 1.0f / wv);
-    float fa, fb, fc;
+    // The three factors are exactly +0 or 1. Keep ordered comparisons
+    // so a NaN in any coordinate still gives a zero factor.
+    bool inside;
     if (((fl >> 2u) & 1u) == 1u) {
-        fa = abs(u0) < 1.0f ? 1.0f : 0.0f;
-        fb = abs(sv) < 1.0f ? 1.0f : 0.0f;
-        fc = abs(u2) < 1.0f ? 1.0f : 0.0f;
+        inside = all(abs(float3(u0, sv, u2)) < 1.0f);
     } else {
         float rr = sqrt(mad(u0, u0, mad(u2, u2, sv * sv)));
-        fa = 1.0f > rr ? 1.0f : 0.0f;
-        fb = fa; fc = fa;
+        inside = 1.0f > rr;
     }
-    float f = asfloat(0x3b808081u) * fa * fb * fc;
+    float f = inside ? asfloat(0x3b808081u) : 0.0f;
     f = f * float(cbv_u(e, ((r + 0x5a7u) << 4u) | 12u) & 0xffu);
     float lx = mul_legacy(f, col.x), ly = mul_legacy(f, col.y), lz = mul_legacy(f, col.z);
     if ((fl & 3u) != 0u) {

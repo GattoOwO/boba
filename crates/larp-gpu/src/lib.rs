@@ -18,26 +18,71 @@
 mod submitzones;
 mod submitahead;
 pub mod framewaits;
+mod abtest;
 #[cfg(feature = "aftermath")]
 mod aftermath;
+mod again;
 mod allocators;
 mod askwhy;
 mod texheap;
+mod texslab;
+mod coldtargets;
 mod barriers;
+#[allow(dead_code)]
+mod bubbles;
+#[allow(dead_code)]
+pub(crate) mod bufahead;
 mod byteviews;
+#[allow(dead_code)]
+pub(crate) mod card_pool;
 mod cardawake;
+#[allow(dead_code)]
+pub(crate) mod copyslab;
 mod cullfirst;
+mod culltrace;
+#[allow(dead_code)]
+pub(crate) mod directslab;
+#[allow(dead_code)]
+pub(crate) mod heapahead;
+#[allow(dead_code)]
+pub(crate) mod hudless;
+#[allow(dead_code)]
+pub(crate) mod nvapi;
 pub mod nvprofile;
+#[allow(dead_code)]
+pub(crate) mod pacing;
+#[allow(dead_code)]
+pub(crate) mod present_queue;
+#[allow(dead_code)]
+pub(crate) mod ramtrim;
+pub(crate) mod raw_shadows;
+#[allow(dead_code)]
+pub(crate) mod rrdecode;
+#[allow(dead_code)]
+pub(crate) mod rrhit;
+/// Beer RR: whether the title's reflections run at full render resolution.
+pub use rrhit::set_full_res_reflections;
+// Beer RR (`LARP_RR_RAW_TITLE=beer`, off by default): driven by the draw path and
+// the DLSS evaluate. The surface guide layers and the hooks/full title modes are
+// not wired in Tequila, so parts of the module stay unused.
+#[allow(dead_code)]
+pub mod rrraw;
 mod pix;
 mod made;
 mod heaps;
 mod refill;
 mod sparse;
 pub mod cardmem;
+#[allow(dead_code)]
+pub(crate) mod cache_space;
 mod hostmem;
+mod depthahead;
 mod poolheap;
 mod ownedslab;
-mod directslab;
+#[allow(dead_code)]
+pub(crate) mod pagetable;
+#[allow(dead_code)]
+pub(crate) mod tonemap;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -52,6 +97,8 @@ mod bufobj;
 pub mod slotfree;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
 mod shows;
+/// Diagnostics: when each picture goes to the screen, the generated ones included.
+mod shown;
 /// Diagnostics: the slots a material's texture-index table names, by what each names.
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
@@ -60,16 +107,13 @@ pub mod dlss;
 pub mod dlssfg;
 pub mod framewarp;
 pub mod rr;
-pub mod rrraw;
 pub(crate) mod mip_bias;
 pub mod ffx;
 pub mod fsr;
 pub mod xess;
 pub mod xefg;
 mod fsrfg;
-mod cache_gc;
 pub mod capture;
-pub mod color_filter;
 pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
@@ -89,11 +133,10 @@ mod drivercache;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+pub mod reno4;
 pub mod hdr;
 mod finals;
 pub mod cardzones;
-/// The graphics pipe drained between listed mesh programs' dispatches.
-mod meshdrain;
 mod fillclose;
 mod formatviews;
 mod hairtables;
@@ -104,7 +147,6 @@ pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
-mod outputrate;
 pub mod overlay;
 mod perf_flags;
 pub mod pipeline;
@@ -121,16 +163,13 @@ pub mod root;
 pub mod rootsize;
 mod renderopt;
 mod rt;
+mod rtmiss;
 mod sampler;
-pub use sampler::{
-    ask_aniso16, ask_manual_mip_bias, ask_texture_sharpness, parse_texture_sharpness, sampler_options,
-    upscaler_bias_is_whole, with_asked_samplers,
-};
 pub mod shader_cache;
+pub mod shader_links;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;
-mod ram;
 mod shadow;
 mod safecopy;
 mod staging;
@@ -140,6 +179,7 @@ mod nullviews;
 mod skinstat;
 pub mod signature;
 pub mod texevents;
+pub mod texture_policy;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
@@ -147,15 +187,34 @@ mod texlevels;
 mod texture;
 mod titleviews;
 mod planes;
+pub mod cutlog;
+mod kernelcalls;
+mod depthmem;
+mod tickhold;
 mod stall;
-pub use stall::{disk_read, notices_from, settings_applied};
+mod busythreads;
 #[cfg(feature = "diagnostics")]
 pub use stall::ticks;
+pub(crate) mod stream6;
 pub mod streamed;
+#[allow(dead_code)]
+pub(crate) mod keptagain;
+#[allow(dead_code)]
+mod t4;
 pub mod tablefill;
-mod vendor;
-pub use vendor::{TranslationFixture, TranslationProfile, runs_under_wine, stand_in_for};
+#[allow(dead_code)]
+pub(crate) mod uber_dump;
+#[allow(dead_code)]
+pub(crate) mod uber_guard;
+#[allow(dead_code)]
+pub(crate) mod uber_spec;
+#[allow(dead_code)]
+pub(crate) mod untile_sw4kb;
+#[allow(dead_code)]
+pub(crate) mod viking_drop;
 mod vmcalls;
+#[allow(dead_code)]
+pub(crate) mod w4;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
@@ -163,11 +222,11 @@ pub mod wcdemand;
 mod writers;
 
 pub use draw::world_drawn_for;
-pub use heaps::on_ram_pressure;
 pub use host::{
-    alt_enter, ask_display_mode, card_wait_standing, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,
+    DeviceAhead, alt_enter, ask_display_mode, closes_game_window, display_mode_status, make_device_ahead,
+    is_blackwell_adapter, mesh_shader_support, on_background_thread, on_wine,
     on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
-    require_gameplay_device, session_end, set_frame_threads, window_input,
+    require_gameplay_device, set_frame_threads, window_input,
 };
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
@@ -242,4 +301,26 @@ fn enabled_by_default(name: &str) -> bool {
         let value = value.trim();
         value == "0" || value.eq_ignore_ascii_case("off")
     })
+}
+
+/// A default-on runtime optimization: on unless `name` is `0`, `off`, `false`
+/// or `no`. Callers cache it at their call site.
+pub(crate) fn optimization(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Counts one more failure of a kind in `times`. Its number when it is one
+/// to say, the 1st, 2nd, 4th, 8th ...: a log then tells how often it
+/// happened with a few lines.
+pub(crate) fn nth_said(times: &std::sync::atomic::AtomicU64) -> Option<u64> {
+    let nth = times.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    nth.is_power_of_two().then_some(nth)
+}
+
+#[cfg(test)]
+#[test]
+fn a_failure_is_said_at_each_doubling_of_its_count() {
+    let times = std::sync::atomic::AtomicU64::new(0);
+    let said: Vec<u64> = (0..20).filter_map(|_| nth_said(&times)).collect();
+    assert_eq!(said, [1, 2, 4, 8, 16]);
 }

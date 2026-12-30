@@ -60,142 +60,51 @@ const RECORD: usize = 32;
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
-    "LARP_MESH_DRAIN",
-    "LARP_QUEUE_COALESCE",
-    "LARP_CACHE_GC",
-    "LARP_CACHE_GC_GRACE_DAYS",
-    // The view-age switch (`texevents`): whether a streamed texture's view
-    // is made ahead and its slot held, or the young ones only counted. It
-    // is read at record time and reaches no pipeline's description, so an
-    // A/B of it keeps the manifest.
-    "LARP_VIEW_AGE",
-    // These waits affect command recording only, never the pipeline description.
-    "LARP_RTAS_COPY_BARRIER",
     // Profile storage is independent of pipeline descriptions. The actual
     // post-processing settings are hashed separately in identity_now.
     "LARP_DATA_DIR",
-    "LARP_LOADED_DETILE",
-    "LARP_SDL",
     "LARP_UPLOAD_ARENA_SHARED",
     "LARP_UPLOAD_ARENA_AHEAD",
     "LARP_HEAP_GROW_ONE",
+    "LARP_PC_HEAPS_QUICK",
     "LARP_UPLOAD_HEAP_RETAIN",
     "LARP_HOST_RAM_FLOOR_MB",
     "LARP_ASYNC_RESIDENT",
     "LARP_MIPS_READ_POOL",
-    "LARP_TEXEVENTS_DEFER_BLOCKED",
-    "LARP_TEXEVENTS_WAIT_LOG",
     "LARP_ADAPTIVE_MIP_LIMITS",
     "LARP_TEXTURE_ALLOC_INFO_CACHE",
     "LARP_TEXTURE_AT_CACHE",
     "LARP_TEXHEAP_FAST_SEARCH",
+    "LARP_TEXHEAP_AHEAD",
     "LARP_CARD_HEAP_MB",
-    "LARP_GEOMETRY_CHUNK_MB",
-    "LARP_GEOMETRY_FULLEST_FIRST",
-    "LARP_FED_DIRECT",
-    "LARP_RT_TRANSIENT_POOL",
-    "LARP_RT_COMPACT_SEGREGATE",
-    "LARP_GUARD_RT_DISPATCH",
-    "LARP_RT_FULL_TLAS",
-    "LARP_RT_SCOPED_BARRIERS",
-    "LARP_RT_PREBUILD_MEMO",
-    // Structure build diagnostics and ordering (#1568, #4910).
-    "LARP_RT_SERIAL_BUILDS", "LARP_RT_BUILD_LOG",
-    "LARP_RT_ORDER_POSITION_COPIES", "LARP_RT_MAX_BATCH", "LARP_RT_STAGE_POST_BUILD",
-    "LARP_INDIRECT_ADAPTIVE_SPLIT",
-    "LARP_CLAMP_HOIST",
-    "LARP_BIND_UNIFIED",
-    "LARP_INLINE_COMPUTE_V2", "LARP_INLINE_GRAPHICS_BIND",
-    "LARP_TEXTURE_ASYNC_UPLOAD",
-    "LARP_CARD_PRELUDE",
-    "LARP_SAFECOPY_SSE2_CUTOFF",
-    "LARP_SAFECOPY_COMPACT",
-    // Whether the title's cache write-back loop runs after its range is
-    // heard (`apps/larp` `heap_events`): no byte of any buffer follows.
-    "LARP_SKIP_TITLE_CLWB",
-    // Which thread holds which lock while a close's bytes are copied, and
-    // whether a close with the bytes its copy holds goes up again
-    // (`crate::shadow`): the same bytes on the card either way.
-    "LARP_UNLOCK_COPY_OFFLOCK",
-    "LARP_UNLOCK_SKIP_UNCHANGED",
-    // How a piece's system copy is read on its way up (`crate::pieces`).
-    "LARP_PIECES_READ_IN_PLACE",
-    "LARP_DESCRIPTOR_SINGLE_PASS",
-    "LARP_DESC_READ_YIELD",
-    "LARP_DESCRIPTOR_COARSE_STRIPES",
-    "LARP_DSTORAGE_STARVATION_GUARD",
-    "LARP_DSTORAGE_ZLIB_ROTATE",
-    "LARP_FRAME_BATCH_POOL",
-    "LARP_FRAME_BATCH_RECOVERY",
-    "LARP_SMALLPOOL_SCALE",
-    "LARP_ESC_EXIT",
-    "LARP_OPUS_AVX2_SILK",
-    "LARP_HOT_FLAGS_CACHE",
-    "LARP_THIN_BOOST_CAP_STREAMING",
-    "LARP_THIN_STEAL_SMALLEST",
-    "LARP_THIN_PREFIX_FLUSH",
-    // Who translates lists when, never what is translated.
-    "LARP_THIN_PRIORITY_HOLD",
-    "LARP_THIN_TAIL_BOOST",
-    "LARP_THIN_SPIN_US",
-    "LARP_THIN_BACKGROUND_MAX",
-    "LARP_THIN_BACKGROUND_PHASE",
-    "LARP_STREAM_SCORE",
-    "LARP_DSTORAGE_SHIELD",
-    "LARP_STREAM_POLL_PRIORITY",
-    "LARP_STREAM_POLL_YIELD",
-    "LARP_STREAM_SPEED_RULE",
-    "LARP_STREAM_OUTPUT_DETAIL",
-    "LARP_THIN_ADAPTIVE_SHED",
-    "LARP_THIN_EARLY_LARGE",
-    "LARP_STAGE_QUICK_META",
-    "LARP_COPY_SIMPLE_FAST_WRITE",
-    "LARP_COMPACT_TRANSIENT_CACHE",
-    "LARP_SWAP_BUFFERS",
-    "LARP_BUFFER_SEQ_ISOLATE",
-    "LARP_POOL_PACK",
-    "LARP_UHD_PACK",
-    "LARP_PLACED_UNMAP_EVICT",
-    "LARP_RESIDENCY_ALIAS_POOL",
-    "LARP_RESIDENCY_IDLE_LOW",
-    "LARP_RR_MENU_PLAIN",
-    "LARP_PLACED_DROP_EVICT",
-    "LARP_EVIDENCE_TELEMETRY",
-    "LARP_EVIDENCE_INVENTORY",
-    "LARP_EVIDENCE_TEST_SOURCE_FALLBACK",
     "LARP_TEX_BLOCK_MB",
     "LARP_RECORD_PRIORITY",
-    "LARP_PRIORITY_BOOST",
     "LARP_TITLE_PRIORITY_MAX",
     "LARP_CORES",
+    "LARP_JOB_CORES",
     "LARP_AUDIO_CORES",
     "LARP_AUDIO_LOGICAL_CAP",
-    "LARP_AUDIO_BUFFER_MS",
     "LARP_AUDIO_MMCSS",
     "LARP_AUDIO_TIMING",
     "LARP_MIXER_CADENCE",
     "LARP_THIN_PRIORITY",
     "LARP_THIN_CORES",
     "LARP_THIN_THREADS",
-    "LARP_THIN_CAP_16T",
     "LARP_THIN_EARLY_PRIORITY",
     "LARP_THIN_LARGEST_FIRST",
     "LARP_THIN_STREAM_YIELD",
-    "LARP_SL_REFLEX_LIMIT",
-    "LARP_SL_REFLEX_MARKERS_OPT",
-    "LARP_SL_REFLEX_SLEEP",
-    "LARP_D3D12_BG_MODE",
-    // Changes barriers and markers in lists, no pipeline. The launcher sets
-    // it for a few runs after a graphics failure.
-    "LARP_D3D12_DRED",
-    "LARP_REFLEX_WITH_XEFG",
-    "LARP_REFLEX_CPU_SLEEP",
-    "LARP_REFLEX_MIN_QUEUE",
     "LARP_THIN_TRACE_MS",
+    "LARP_THIN_QUANTUM",
+    "LARP_THIN_BACKLOG",
+    // The indirect clamp is compiled at run time (indirect.rs), not a title pipeline blob.
+    "LARP_INDIRECT_HEADROOM",
+    "LARP_CULL_TRACE",
     "LARP_PSO_BIND_TRACE_US",
     "LARP_PSO_PREBIND",
-    "LARP_PSO_ACTIVITY",
+    "LARP_PSO_PREBIND_DRAW",
     "LARP_BG_ECORES",
+    // When the device is made, not which one (`host::make_device_ahead`).
+    "LARP_DEVICE_AHEAD",
     "LARP_PIPELINE_BANNER",
     // Scheduling and input switches do not change a PSO (hodenbaer #1201).
     "LARP_PIPELINE_WORKERS",
@@ -204,61 +113,70 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SEND_AS_PREPARED",
     "LARP_SEND_AS_PREPARED_PARTS",
     "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
-    "LARP_SEND_AS_PREPARED_MAX_INFLIGHT",
     "LARP_DEFER_CLOSE",
     "VODKA_BATCH_DETILE",
     "LARP_SYNC_LOG",
     "LARP_NV_COMPILER_PRIO",
-    "LARP_THROTTLE_NV_COMPILER",
     "LARP_LAZY_PIPELINES",
     "LARP_LAZY_DRAWN_REPLAY",
     "LARP_CUT_PSO_PRELOAD",
     "LARP_WARM_SIBLINGS",
+    // The same keys and descriptions, found instead of made again (`super::repeats`).
+    "LARP_CREATE_REPEATS",
     "LARP_IN_WORLD_PIPELINE_WORKERS",
     "LARP_HITCH_MS",
-    "LARP_SNAPSHOT_WIPE",
-    "LARP_SNAPSHOT_SCATTER",
     "LARP_RR_PREWARM_SR",
     "LARP_RR_FRESH_FRAMES",
-    // The raw forms are pipelines of their own, made beside the title's.
-    "LARP_RR_RAW",
-    "LARP_RR_IN_ORDER",
-    // Read by diagnostics builds only: values of the raw passes, no pipeline of the title's.
-    "LARP_RR_RAW_KEEP", "LARP_RR_RAW_SPECMV", "LARP_RR_RAW_WORDS", "LARP_RR_RAW_FAULT",
-    "LARP_PREPARE_FORCE_PIPELINES",
-    "LARP_PRELOAD",
+    "LARP_KEEP_MIN_FREE_MB",
+    "LARP_BUDGET_ZERO_AT_CLOSE",
+    "LARP_T4_P78_BUILDS",
+    "LARP_W4_MEMO_V2",
+    "LARP_W4_STAGE_ELIDE",
+    "LARP_W4_PLACED_SRV_CACHE",
+    "LARP_W4_GUEST_READ_FAST",
+    "LARP_W4_STATS",
+    "LARP_OPT_RT_PREBUILD_MEMO",
+    "LARP_OPT_RT_KEPT_PLACE",
+    "LARP_OPT_RT_LIVE_LEAN",
+    "LARP_OPT_RT_NO_POSITIONS",
+    "LARP_OPT_RT_ONE_READ",
+    "LARP_OPT_RT_SAID_LOCAL",
+    "LARP_SMT_POLICY",
+    "LARP_LARGE_PAGES",
+    "LARP_BURST_PROMOTE",
+    "LARP_SUBMIT_PRELUDE_MERGE",
+    "LARP_NR_GUARDRAILS",
+    "LARP_NR_FORCE",
+    "LARP_NEURAL_RENDERING",
+    "LARP_NR_AHEAD",
+    "LARP_LOD2_GUARD",
+    "LARP_RT_BATCH_COPIES",
+    "LARP_RT_PARALLEL",
+    "LARP_MIP_HEAP_INDEX",
+    "LARP_DSTORAGE_PREFETCH",
+    "LARP_EARLY_SENDS_SIGNAL",
+    "LARP_SMOOTH_FRAME_PACING",
+    "LARP_SUBMIT_AHEAD_SEND_AS_PREPARED",
+    "LARP_SUBMIT_AHEAD_PREWAIT",
+    "LARP_LATE_MOST",
+    // Our own passes, compiled earlier.
+    "LARP_RT_COMPILE_AHEAD",
+    "LARP_INFLATE_CACHE_MB",
     "LARP_KEEP_GRAPHICS_PIPELINES",
-    "LARP_DRIVER_CACHE_TRIM", "LARP_DRIVER_CACHE_WARM", "LARP_KEEP_MIN_FREE_MB",
+    "LARP_DRIVER_CACHE_TRIM",
     "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
     // Resource placement and which thread records the same command lists.
-    "LARP_PLACE_MOVE", "LARP_COPY_ADMIT_RESERVE_MB", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_COPY_SLAB_REUSE",
-    "LARP_BIND_SPARE_TRIM", "LARP_IDLE_INDIRECT_CAP_MB",
-    "LARP_ASYNC_CLOSE", "LARP_CBV_SCRATCH_REUSE", "LARP_SECONDARY_MIP_BIAS",
-    // Changes pipelines, but so does the settings file: `Parts::aniso16` has the outcome.
-    "LARP_ANISO_16",
-    // Three switches in a table of the title's (`apps/larp`, `gi_ultra`); no shader changes.
-    "LARP_FULL_REFLECTIONS",
     "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS", "LARP_ALLOCATOR_RESETS",
-    // How many host lists take the same title recordings, in the same order.
-    "LARP_CARRIERS", "LARP_CARRIER_SMALL_WORDS", "LARP_CARRIER_MAX_WORDS", "LARP_CARRIER_MAX_SEGMENTS",
-    "LARP_CARRIER_RUN_WORDS",
-    "LARP_KEEP_DRAWN_PIPELINES",
-    "LARP_KEEP_WORLD_LOAD",
     "LARP_KEPT_MIPS_MB",
-    "LARP_KEPT_HOLES_CREDIT",
     "LARP_QUAD_PREWARM",
     "LARP_QUAD_VARIANT_WAIT",
     "LARP_PIPELINE_WAIT_MS",
+    "LARP_LASTING_WAIT_S",
     "LARP_PIPELINE_HOLD_PRIORITY",
-    "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
     "LARP_LOG_FILE",
-    "LARP_CARD_TIMES",
-    "LARP_CARD_AWAKE",
-    "LARP_TITLE_MIP_BIAS",
-    "LARP_CARD_WAIT",
-    "LARP_CARD_WAIT_BOUND_S",
+    "LARP_CARD_TIMES", "LARP_CARD_TIMES_KINDS", "LARP_CARD_TIMES_SLOW", "LARP_CARD_AWAKE",
     // Private recording paths, sample position and pacing have no effect
     // on translated title shaders or the pipeline descriptions they use.
     "LARP_CAPTURE",
@@ -275,68 +193,61 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
+    // Linked stages from the disk are the bytes the translator gives.
+    "LARP_LINK_CACHE",
     "LARP_STALL_S",
     "LARP_STACKS",
-    "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    "LARP_NODE_LOCK_PAIR",
     "LARP_SUBMIT_AHEAD",
-    // Which thread waits for a submission's lists.
-    "LARP_SUBMIT_AHEAD_TRANSLATE",
+    "LARP_RAW_SHADOWS",
+    "LARP_RR_RAW",
+    "LARP_RR_RAW_TITLE",
+    "LARP_RR_RAW_KEEP",
+    "LARP_RR_RAW_GUIDES",
+    "LARP_RR_RAW_SPECMV",
+    "LARP_RR_RAW_WORDS",
+    "LARP_RR_RAW_GLASS_ALBEDO",
+    "LARP_SUN_LEAF_SHADOWS",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
-    "LARP_WEATHER",
     "LARP_WEATHER_FIX",
+    "LARP_WEATHER_LOCK_LIMIT",
     "LARP_RAIN_FIX",
-    // A CPU patch of the title's letterbox height: no shader or pipeline changes.
-    "LARP_NO_LETTERBOX",
+    // Three switches in a table of the title's (`apps/larp`, `gi_ultra`); no shader changes.
+    "LARP_FULL_REFLECTIONS",
     "LARP_VSYNC",
-    "LARP_SL_PRELOAD",
-    "LARP_SWAPCHAIN_BUFFERS",
     "LARP_NO_TEARING",
     "LARP_PERF_OVERLAY",
     "LARP_PANEL_SCALE",
-    "LARP_PANEL_POSITION",
-    "LARP_MENU_SCALE",
-    "LARP_OVERLAY_OPACITY",
-    "LARP_PANEL_KEY",
+    "LARP_HUD_PLACEMENT",
+    "LARP_PERF_MINI",
+    "LARP_PANEL_CORNER",
+    "LARP_PANEL_SMALL_DETAIL",
     "LARP_HDR_PAPER_WHITE",
     "LARP_HDR_MAX_NITS",
     "LARP_HDR_REFRESH",
-    "LARP_COLOR_FILTER",
     "LARP_OVERLAY_THEME",
-    "LARP_SHARPENING",
-    "LARP_SHARPENER",
-    "LARP_SHARPEN_RCAS_TILE",
     "LARP_DLSS_PRESET",
     "LARP_XESS_FG",
-    // The hosted ultrawide UI plane only changes the title's buffer layout.
-    "LARP_UW_MAP",
+    "LARP_XESS_ALLOW_TEARING",
     // Frame pacing and memory reporting do not change pipeline descriptions.
     "LARP_FRAME_RATE",
-    "LARP_FRAME_PACING",
-    "LARP_FRAME_WAITABLE_TIMER",
-    "LARP_FRAME_FLIP_CAP_ONLY",
-    "LARP_FRAME_CATCH_UP",
-    "LARP_FLIP_REBASE",
-    "LARP_PRESENT_MAX_INFLIGHT",
     "LARP_MEM_LOG",
-    "LARP_INSTANCE_LIST_GUARD",
-    "LARP_WINDOW_FENCE",
-    "LARP_RECORD_POOL",
-    "LARP_NR_DIRECT_LEGACY",
     // Input and prompts. Keep these exact so an unrelated new switch
     // still participates in the identity by default.
-    "LARP_HIDE_PAD_CURSOR",
-    "LARP_MOUSE_RAW_BATCH",
+    "LARP_MOUSE_RAW_RECLAIM",
     "LARP_MOUSE_RAW_THREAD",
+    "LARP_TRUEKEYS",
     "LARP_INPUT_SCRIPT",
-    "LARP_CONTROLS",
+    "LARP_KEYS_ON_EVENT",
     "LARP_PROMPTS",
     "LARP_MNK_BINDINGS",
     "LARP_DS_TRIGGERS",
     "LARP_DS_TRIGGER_STRENGTH",
     "LARP_DS_TRIGGER_RUMBLE",
     "LARP_DS_HAPTICS",
+    "LARP_DS_BT_WAIT_OPT",
     "LARP_DS_LIGHTBAR",
     "LARP_DS_TOUCHPAD",
     "LARP_DS_SDL",
@@ -344,47 +255,18 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_OWNED",
     "LARP_DSTORAGE_CACHE_GB",
     "LARP_DSTORAGE_PRIORITY",
-    "LARP_DSTORAGE_WORKERS",
-    "LARP_DSTORAGE_BARRIER_PRIO",
-    "LARP_DSTORAGE_LAND_PROTECT",
-    "LARP_DSTORAGE_TOPOLOGY_V2",
-    "LARP_INFLATE_CACHE_MB",
     "LARP_INFLATE_STATS",
     "LARP_ARENA_KEEP",
-    // How long streamed title memory stays committed between hand-outs.
-    "LARP_STREAM_KEEP_COMMIT",
     "LARP_SUBRENDER_WORKERS",
     "LARP_ASYNC_COMPUTE",
-    "LARP_ASYNC_PRELUDE_SPLIT",
-    "LARP_CARD_CLOCK",
     "LARP_HEAP_DIRECT",
-    "LARP_HEAP_DIRECT_SHARDED",
-    "LARP_HEAP_SCATTER",
-    "LARP_HEAP_GAP",
-    // Which queue runs the same upload copies.
-    "LARP_PRELUDE_UPLOADS",
-    "LARP_COPY_QUEUE_PARALLEL",
-    "LARP_COMPUTE_RUN",
-    "LARP_WINE_STATIC_SAMPLER_ORDER",
-    "LARP_DSTORAGE_STORE_ZLIB",
-    "LARP_DSTORAGE_ZLIB_CAP_MB",
-    "LARP_DSTORAGE_ZLIB_RECLAIM",
-    "LARP_INFLATE",
-    "LARP_DSTORAGE_CACHE_CHECK",
-    "LARP_STAGED_MEMO",
-    "LARP_DEPTH_READ_STICKY",
-    "LARP_CARRY_STREAM_ISOLATE",
-    "LARP_TRANSIENT_SKIP_RETIRED",
-    "LARP_TRANSIENT_TABLE_CACHE",
-    "LARP_TRANSIENT_KEEP_ON_STREAM",
-    "LARP_STAND_PREFETCH",
-    "LARP_BUNDLE_RECORD_CACHE",
-    "LARP_DSP_SIMD",
+    "LARP_CUT_WAKE",
     "LARP_OBJECT_DIRECT",
+    "LARP_OBJECT_BLOCKS",
     "LARP_BARRIER_MERGE",
     "LARP_TRANSITION_RUNS",
     "LARP_COALESCE_LIST_BARRIERS",
-    "LARP_COALESCE_MIXED_BARRIERS",
+    "LARP_COALESCE_REPEAT_BARRIERS",
     "LARP_STRIPED_SWEEP",
     "LARP_VIEW_STRIPES",
     "LARP_UPLOAD_TAILS",
@@ -393,140 +275,664 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_COMPACT_TIMING",
     "LARP_GPU_DETILE",
     "LARP_DLSS_KEEP_SR",
-    "LARP_RR_HOLD_FRAMES",
-    "LARP_RR_SPECULAR_MOTION",
-    "LARP_RR_HIT",
-    "LARP_RR_CAMERA",
-    "LARP_RR_CHECK",
+    "LARP_UPSCALER_AHEAD",
     "LARP_DLSS_BIAS_MASK",
-    "LARP_DLSS_MASK_COMBINE",
     "LARP_MMCSS_RELAY",
-    "LARP_RESET_TARGET_VIEWS",
+    "LARP_RELAY_CORES",
     "LARP_ALIAS_TILED",
     "LARP_ALIAS_SHARE",
     "LARP_ALIAS_OWN",
     "LARP_ALIAS_WHOLE",
+    "LARP_ALIAS_MAP_WHOLE",
     "LARP_ALIAS_SHARE_MIN",
     // SDK discovery paths do not change the title's pipeline descriptions.
     "LARP_DLSS_PATH",
     "LARP_FSR_PATH",
     "LARP_XESS_PATH",
     "LARP_LATEWARP_PATH",
-    // Exit policy has no effect on pipeline descriptions.
-    "LARP_CLEAN_EXIT",
-    "LARP_CLEAN_EXIT_TIMEOUT_MS",
-    // Serializes a PSO's first bind at run time. Pipelines and blobs are unchanged (#2624).
-    "LARP_PSO_FIRST_BIND_LOCK",
     // CPU scheduling, audio, streaming and promoted-stage cache knobs.
+    "LARP_TWIN_FAST", "LARP_TWIN_OPT", "LARP_TWIN_SCOPED", "LARP_COPYBACK_OPT", "LARP_ASYNC_SCHED_OPT",
+    "LARP_RT_BATCH_OPT", "LARP_MIPS_BURST_MIN", "LARP_MIPS_FRAME_BUDGET_MB",
+    "LARP_DRIVER_CACHE_TRIM_PRESSURE", "LARP_PAGER_BG_DECOMMIT", "LARP_CARD_HEAP_PREFILL", "LARP_ALLOCATOR_LAZY_RESET",
     "LARP_DISABLE_ECOQOS",
+    "LARP_SUBMIT_AHEAD_UNTHROTTLE",
+    "LARP_DRAW_FAST_BINDINGS",
+    "LARP_HEAP_FAST_DRAIN",
+    "LARP_HEAP_DIRECT_STRIPES",
+    "LARP_HEAP_DIRECT_LINES",
+    "LARP_HEAP_DIRECT_POST_CUT",
+    "LARP_THIN_TAKEOVER",
+    "LARP_ADAPTIVE_SPIN",
+    "LARP_DSTORAGE_PREFETCH_VIEWS",
+    "LARP_GPU_DETILE_SCRATCH_AMPLE",
+    "LARP_QUAD_VARIANT_WAIT_BOUNDED",
+    "LARP_QUAD_VARIANT_WAIT_MS",
+    "LARP_IN_WORLD_WORKERS_WIDE",
+    "LARP_TWIN_STRIPS",
+    "LARP_TWIN_VERSIONING",
+    "LARP_VIEW_IDLE_FRAMES",
+    "LARP_RESET_LET_GO",
+    "LARP_WATCH_PARALLEL",
+    "LARP_OBJECT_WATCH",
+    "LARP_WATCH_PRUNE",
+    "LARP_SHADOW_DYNAMIC_COPY",
+    "LARP_HEAPFEED_COALESCE",
+    "LARP_HEAPFEED_SMALL_MAX",
+    "LARP_SUBRENDER_FIFO_RESERVE",
+    "LARP_XMA_PRIORITY",
     "LARP_PROMOTED_STAGE_CACHE",
-    "LARP_PROMOTED_CONTENT_REPLAY",
-    // Which of a list's own slots show a view: the same descriptors.
-    "LARP_VIEW_CACHE_HOST_KEY",
-    "LARP_HEAP_PASS_DEFER_WAIT",
-    "LARP_ENTRY_BUSY_DIRECT",
     "LARP_TEXEVENT_THREADS",
     "LARP_XMA_SIMD",
     "LARP_SUBRENDER_LPT",
     "LARP_SUBRENDER_FAST_POP",
     "LARP_SUBRENDER_A2_FIRST",
     "LARP_SUBRENDER_BOOST_PRIORITY",
-    "LARP_SUBRENDER_WAVE_BOOST",
-    "LARP_SUBRENDER_TARGETED_WAKE",
-    "LARP_SUBRENDER_LATE_PRODUCER",
-    "LARP_SUBRENDER_SKIP_YIELD",
-    "LARP_SUBRENDER_DEFER_WAKE",
     "LARP_LPT_HOIST_DEP",
     "LARP_LPT_DYNAMIC_POP",
     "LARP_LIGHTING_SPLIT",
     "LARP_LIGHTING_SPLIT_3WAY",
     "LARP_LIGHTING_SPLIT_4WAY",
     "LARP_LIGHTING_3WAY_SYNC",
-    "LARP_LIGHTING_A1_SYNC",
     "LARP_LIGHTING_BOOST",
     "LARP_LIGHTING_PROF",
+    "LARP_LIGHTING_REFLECTION_SYNC",
     "LARP_P11_SPLIT",
     "LARP_RT_PHASE_BOOST",
+    // Wave 3: swap-chain buffering and the flip queue's rebasing change
+    // presentation only, never a pipeline description.
+    "LARP_SWAP_BUFFERS",
+    "LARP_FLIP_REBASE",
+    "LARP_UPLOAD_OVERLAP",
+    "LARP_BUFFER_COPY_UNGATED",
+    "LARP_DEFER_POOL_RESET",
+    "LARP_PLACED_RECLAIM",
+    "LARP_SMALL_CARD_HEADROOM",
+    "LARP_REFLEX_FRAME_LIMIT",
+    // Wave 4: host memory commit, allocator retirement and idle trimming of
+    // `Pool::Bind` spares change memory residency only.
+    "LARP_XMEM_LAZY_COMMIT",
+    "LARP_ALLOCATOR_RETIRE",
+    "LARP_SPARE_IDLE_TRIM",
+    "LARP_DRIVER_CACHE_TRIM_AFTER_STARTUP",
+    "LARP_IA_DEDUP",
+    "LARP_PLACED_UNMAP_EVICT",
+    "LARP_SHADOW_UNMAP_DROP",
+    "LARP_OFF_GRID_VIEWS",
+    "LARP_SLAB_REUSE",
+    // Wave 5: buffer sequencing, mip drains, write-combined demand, the
+    // descriptor mirror, completion reaping, residency and DirectStorage
+    // scheduling change runtime work only, never a pipeline description.
+    "LARP_BUFFER_SEQ_ISOLATE",
+    "LARP_MIPS_FAST_EMPTY_DRAIN",
+    "LARP_WCDEMAND_FAST",
+    "LARP_WC_KEEP",
+    "LARP_OPT_RELEASE_HELD",
+    "LARP_OPT_VIEW_MIRROR",
+    "LARP_OPT_FAST_HEAP_TABLES",
+    "LARP_HOST_BOUNDED_REAP",
+    "LARP_RESIDENCY_PRIORITY",
+    "LARP_DSTORAGE_FAST_EMPTY_PROBE",
+    "LARP_DSTORAGE_SKIP_EMPTY_WAKE",
+    "LARP_DSTORAGE_LOW_IO_PRIO",
+    "LARP_DSTORAGE_MIP_NORMAL_PRIO",
+    // Native 4K FPS Wave 1 runtime GPU queue/barrier/allocator optimizations
+    "LARP_S3_FAST_CLEAR",
+    "LARP_ALLOCATOR_POOL_OPT",
+    "LARP_ALLOCATOR_AFFINE",
+    "LARP_TWIN_SKIP_CLEAN",
+    "LARP_DEPTH_COPIES_AHEAD",
+    "LARP_RT_BARRIER_COALESCE",
+    "LARP_LIST_START_DEDUP",
+    // Native 4K FPS Wave 2 (VODKA v0.7.7 CPU/VRAM/RT/Audio/DStorage/FG ports + feedback fixes)
+    "LARP_SEND_AS_PREPARED_MAX_INFLIGHT",
+    "LARP_PLACE_MOVE",
+    "LARP_COPY_ADMIT_RESERVE_MB",
+    "LARP_COPY_SLAB_BUDGET",
+    "LARP_COPY_SLAB_BINS",
+    "LARP_COPY_SLAB_REUSE",
+    "LARP_BIND_SPARE_TRIM",
+    "LARP_IDLE_INDIRECT_CAP_MB",
+    "LARP_ASYNC_CLOSE",
+    "LARP_NR_DIRECT_LEGACY",
+    "LARP_NR_ENCODE_ONE_TAP",
+    "LARP_ASYNC_PRELUDE_SPLIT",
+    "LARP_CARD_CLOCK",
+    "LARP_HEAP_SCATTER",
+    "LARP_PRELUDE_UPLOADS",
+    "LARP_HEAP_GAP",
+    "LARP_DSTORAGE_STORE_ZLIB",
+    "LARP_DSTORAGE_ZLIB_CAP_MB",
+    "LARP_INFLATE",
+    "LARP_DSTORAGE_CACHE_CHECK",
+    "LARP_STAGED_MEMO",
+    "LARP_TRANSIENT_TABLE_CACHE",
+    "LARP_BUNDLE_RECORD_CACHE",
+    "LARP_DSP_SIMD",
+    "LARP_COALESCE_MIXED_BARRIERS",
+    "LARP_HEAP_PASS_DEFER_WAIT",
+    "LARP_ENTRY_BUSY_DIRECT",
     "LARP_RT_COMPACT_PREBUILT",
     "LARP_RT_COMPACT_MOST",
     "LARP_RT_SLAB_HEAPS",
-    // Read at run time only, never by the translator or a host description:
-    // the Streamline swap chain's buffer count (`streamline`), whether helper
-    // lists join the submission's batch (`host`), whether a dispatch tracing
-    // an unbuilt top level is dropped (`rt`) and the camera-turn patch of the
-    // title's code (`hooks`). (The display mode, DLSS jitter, PlayStation pad
-    // and cache folder switches are in #2051 and #304.)
-    "LARP_SL_BUFFERS",
-    "LARP_SL_FLIP_METERING",
-    "LARP_MFG_UNLOCKER_FORCE",
-    "LARP_OCCLUSION_AVX512",
-    "LARP_PENGVIN_MIXER",
-    "LARP_PENGVIN_JOBS",
-    "LARP_PENGVIN_VISIBILITY",
-    "LARP_PENGVIN_CONTENTION",
-    "LARP_PENGVIN_CLAIMS",
-    "LARP_PENGVIN_SIMULATION",
-    "LARP_PENGVIN_SIM_HEAVY",
-    "LARP_PENGVIN_DRAW_ORDER",
-    "LARP_PENGVIN_SPIN_FIXES",
-    "LARP_PENGVIN_FRAMEHEAP_SLICES",
-    "LARP_CITY_PERF",
-    "LARP_LOD_SCALE",
-    "LARP_SMALL_CULL",
-    "LARP_VEHICLE_LOD_BIAS",
-    "LARP_WORLD_DIST_SCALE",
-    "LARP_LOW_SHADOWS",
-    "LARP_SHADOW_CASCADES",
-    "LARP_SHADOW_DIST",
-    "LARP_GRASS_SHADOWS",
-    "LARP_SHADOW_EXTRAS",
-    "LARP_LOW_VOLUMETRIC",
-    "LARP_VOLUMETRIC_QUALITY",
-    "LARP_TREE_TESS",
-    "LARP_TREE_QUALITY",
-    "LARP_FOLIAGE_TIER",
-    "LARP_TESS_LOW",
-    "LARP_ITER_TIER",
-    "LARP_PENGVIN_JOB_WORKERS",
-    "LARP_PENGVIN_TEXTURE_TABLE",
-    "LARP_PENGVIN_BATCHES",
-    "LARP_PENGVIN_POSE_LOCKS",
-    "LARP_PENGVIN_CHORES",
-    "LARP_PENGVIN_CCD_LOOKUP",
-    "LARP_PENGVIN_ENTITY_LOOKUP",
-    "LARP_PENGVIN_ENTITY_COMPONENTS",
-    "LARP_PENGVIN_ASYNC_POOL",
-    "LARP_PENGVIN_SKELETON_GUARD",
-    "LARP_DSP_FMA",
-    "LARP_DSP_SIMD",
+    "LARP_CARD_HEAPS_FIT",
+    "LARP_DISCARD_ZERO",
+    "LARP_EXPOSURE_UAV_BARRIER",
+    "LARP_HAIR_SNAPSHOT",
+    // Wave 13C (LMB v0.7.0) + Wave A runtime-only switches (none change a pipeline description).
+    "LARP_GATHER_BARRIERS",
+    // How many groups a dispatch asks, not the program they run.
+    "LARP_MERGED_GROUPS",
+    "LARP_BIND_PLAN",
+    "LARP_DESC_BATCH_32",
+    "LARP_CONST_RAW_SRV_CACHE",
+    // How many groups its records ask, not the program they run.
+    "LARP_PAIRED_GROUPS",
+    "LARP_PLACED_WORDS_FAST",
+    "LARP_DLSS_SANITIZE",
+    "LARP_DLSS_SANITIZE_FILL",
+    "LARP_RR_FOLD_CLEAN",
+    "LARP_SUBMIT_AHEAD_WAIT",
+    "LARP_VRAM_TRIM",
+    "LARP_OVERLAY_PAD_CHORD",
+    "LARP_PAD_MENU_CHORD",
+    "LARP_ACHIEVEMENTS",
+    "LARP_RESIDENCY_RECLAIM",
+    "LARP_FIRST_LOAD_HEADROOM_MB",
+    "LARP_FIRST_PERSON_WATCH",
+    "LARP_INDIRECT_ADAPTIVE_SPLIT",
+    "LARP_SPLIT_FIT",
+    "LARP_CLAMP_REUSE",
+    "LARP_SL_REFLEX_MARKERS_OPT",
+    "LARP_SL_REFLEX_SLEEP",
+    "LARP_FRAME_CATCH_UP",
+    "LARP_GEOMETRY_CHUNK_MB",
+    "LARP_MODS_DISABLE_JOB_HOOKS",
+    "LARP_PATCH_INSERTQ",
+    "LARP_TEXTURE_BIAS",
+    "LARP_HDR_BRIGHTNESS",
+    "LARP_HELD_RUN_MERGE",
+    "LARP_DS_SPEAKER",
+    "LARP_DS_BT_SPEAKER",
+    "LARP_DS_SPEAKER_GAIN_DB",
+    "LARP_DS_POLICE_RADIO",
+    "LARP_DS_PS5_FEEL",
+    // Wave B runtime-only switches (none change a pipeline description).
+    "LARP_THIN_WAIT_HELP",
+    "LARP_COLD_PSO_EVICT",
+    "LARP_COLD_PSO_AFTER_S",
+    "LARP_SHORT_SLEEP_HIRES",
+    // Native 4K FPS Wave 4 (LMB v0.6.3 store provenance, deep barriers, uber-spec, offlock/v2/slabs/heapahead/ramtrim/nvapi/untile)
+    "LARP_PROMOTED_SRV_EXACT",
+    "LARP_STORE_PROVENANCE",
+    "LARP_DEEP_BARRIERS",
+    "LARP_COPY_BATCH_BARRIERS",
+    "LARP_TWIN_GIVE_LATE",
+    "LARP_UBER_DUMP",
+    "LARP_UBER_PRECOMPILED_DIR",
+    "LARP_HOST_OFFLOCK_PREP",
+    "LARP_WDDM_BATCH",
+    "LARP_NATIVE_FENCE_WAIT",
+    "LARP_NODE_WAIT_S",
+    "LARP_V2_DESC_FAST",
+    "LARP_DESC_LEND",
+    "LARP_DESC_WAIT_MS",
+    "LARP_DESC_HOLD",
+    "LARP_V2_BIND_DEDUP",
+    "LARP_STAGE_FAST",
+    "LARP_FAST_BIND",
+    "LARP_TABLE_MEMO",
+    "LARP_COPY_MEMO",
+    "LARP_DRAW_BYTE_VIEWS_CACHE",
+    "LARP_HEAP_AHEAD",
+    "LARP_HEAP_SLOT_FOLLOW",
+    "LARP_HEAP_PASS_CLAIM",
+    "LARP_WIDE_SMALL",
+    "LARP_BUFFER_AHEAD",
+    "LARP_COPY_SLABS",
+    "LARP_ONE_MAKER",
+    "LARP_CARD_POOL",
+    "LARP_RT_HEAP_LEND",
+    "LARP_DIRECT_SLAB",
+    "LARP_RT_RECORD_SCRATCH",
+    "LARP_RT_PARALLEL_BLAS",
+    "LARP_RT_LIVE_CACHE",
+    "LARP_RT_FAST_READ",
+    "LARP_OPT_FEED_KEEP_UPLOAD",
+    "LARP_HEAPFEED_FAST_COPY",
+    "LARP_RAM_TRIM",
+    "LARP_GPU_UNTILE_SW4KB",
+    "LARP_CVV",
+    // Native 4K FPS Wave 5 (LMB PresentQueue, HUDLess, RRHit, Pacing, SL tag grace, inline copyback)
+    "LARP_PRESENT_QUEUE",
+    "LARP_SL_TAG_DROP_GRACE",
+    "LARP_DLSS_INT8_DIR",
+    // Who makes the generated frames: no pipeline of the title's is made another way.
+    "LARP_DLSS_INT8_FG_ENGINE",
+    "LARP_XEMFG",
+    "LARP_STREAMLINE_DIR",
+    "LARP_TITLE_TEX_UPGRADES",
+    "LARP_FG_CAMERA",
+    "LARP_FG_DEPTH_SEPARATION",
+    "LARP_STREAM_SPEED_RULE",
+    "LARP_SUBRENDER_SKIP_YIELD",
+    "LARP_FRAME_CAP",
+    "LARP_UNFOCUSED_FPS",
+    "LARP_ANISO_16",
+    "LARP_SAMPLER_ONE_TAP",
+    "LARP_FSR_AUTO_EXPOSURE",
+    "LARP_FSR_PRE_EXPOSURE",
+    "LARP_UPSCALER_SANITIZE",
+    "LARP_COPYBACK_INLINE",
+    "LARP_COPYBACK_STAGED",
+    "LARP_FG_SPIN_US",
+    // Native 4K FPS Wave 6 (LMB v0.6.3 1%/0.1%-low, CPU locks, streaming, RT, bubbles, packfile)
+    "LARP_D3D_BG_WORK",
+    "LARP_IN_PLAY_WORKERS",
+    "LARP_SHADOW_WAIT",
+    "LARP_DRAWN_KEEP_RUNS",
+    "LARP_DRAWN_IMPORT",
+    "LARP_TTAS_SPINFIX",
+    "LARP_JOB_FUTEX",
+    "LARP_PHASE_AWARE_SPIN",
+    "LARP_SYSDEP_EXACT_WAKE",
+    "LARP_SYSDEP_LINKED_RECHECK",
+    "LARP_JOIN_WAKE",
+    "LARP_JOINWAKE_5DF640",
+    "LARP_LOCK_SHARD",
+    "LARP_SUBRENDER_UNLOCK_WAKE",
+    "LARP_STREAM_POOL_12G",
+    "LARP_PACKFILE_CACHE",
+    "LARP_CATALOG_MMAP",
+    "LARP_FILES_BUFFERED",
+    "LARP_TEXEVENTS_OURS_ASYNC",
+    "LARP_COPIED_VIEW_REMAKE",
+    "LARP_TEX_UPLOAD_BOUND_MB",
+    "LARP_BINK_POOL",
+    "LARP_FILM_BLACK",
+    "LARP_REFUSAL_PARK",
+    "LARP_RT_TRANSIENT_POOL",
+    "LARP_RT_LIVE_CHUNKED",
+    "LARP_RT_FAST_BUILD_TLAS",
+    "LARP_RT_PREFER_STATIC_TRACE",
+    "LARP_RT_LEAN_BARRIERS",
+    "LARP_RT_SPARE_SLABS",
+    "LARP_BARRIERS_SORTED_RT",
+    "LARP_UPLOAD_POOL",
+    "LARP_CONSTANTS_ONCE",
+    "LARP_PLANE_MAIN_HEAP",
+    "LARP_ENDED_VIEW_SWEEP",
+    "LARP_OPT_COPY_BATCH",
+    "LARP_TWIN_ASKED_GATE",
+    "LARP_HEAPFEED_SHARD_INFLIGHT",
+    "LARP_HEAPFEED_FAST",
+    "LARP_HEAP_MISSED_AGAIN",
+    "LARP_OWNERLESS_VIEWS",
+    "LARP_KEPT_AGAIN",
+    "LARP_NEAR_BASE_TARGET",
+    "LARP_RANGE_PATCH",
+    "LARP_PROMO_FAST_USE_AT",
+    "LARP_SINGLE_READ_STAND",
+    "LARP_DESCRIPTOR_STRIPES",
+    "LARP_DESC_SHAPE_FAST",
+    "LARP_HYDRATE_PSOS",
+    // Tequila v0.4.0 runtime stability, pacing, VRAM & visual clamp switches
+    "LARP_HEAP_RECOVER",
+    "LARP_RR_FORCE",
+    "LARP_RR_HIT_ONE",
+    "LARP_RR_HIT_SHARED",
+    "LARP_RR_WATER",
+    "LARP_CHILD_GUARD",
+    "LARP_MODS_KEEP_JOB_HOOKS",
+    "LARP_RECSET_GUARD",
+    "LARP_RT_ULTRA",
+    "LARP_RT_EXPERIMENTAL",
+    "LARP_RT_Q3_PROBES",
+    "LARP_RT_TL_REFIT",
+    "LARP_RT_TL_REFIT_EVERY",
+    "LARP_MIPS_PRECREATE",
+    "LARP_KEPT_FLOOR_MB",
+    "LARP_SHADOW_RCU",
+    "LARP_SHADOW_RADIX",
+    "LARP_COMMIT_GIVE_BACK",
+    "LARP_DLSS_MASK_COMBINE",
+    "LARP_FAST_HEAP_PASS",
+    "LARP_PARALLEL_HEAP_PASS",
+    "LARP_HEAP_PASS_TRACE_MS",
+    "LARP_HEAP_PASS_HELP",
+    "LARP_OBJECT_SLAB",
+    "LARP_OBJECT_ONCE",
+    "LARP_TEXTURE_READY",
+    "LARP_SLAB_AHEAD",
+    "LARP_CARD_MAPPED_HEAPS",
+    "LARP_RT_HEAP_BORROW",
+    "LARP_COMMAND_MEMORY_AHEAD",
+    "LARP_DEPTH_MEMORY_AHEAD",
+    "LARP_NR_ROOM_FIRST",
+    "LARP_TEXTURE_SLAB",
+    "LARP_COLD_TARGETS",
+    "LARP_PC_COPIES",
+    "LARP_HITCH_STACKS",
+    "LARP_RT_MISS_TRACE",
+    "LARP_DLSS_COLOUR_CHECK",
+    "LARP_SLOW_ZONES",
+    "LARP_SLOW_ZONES_US",
+    "LARP_KERNEL_ZONES",
+    "LARP_AB",
+    "LARP_FRAME_REPORTS",
+    "LARP_COPY_WAIT_SPIN_US",
+    "LARP_TICK_HOLD_MARGIN_US",
+    "LARP_TICK_HOLD_KEEP",
+    "LARP_TICK_HOLD_BY_FRAME",
+    "LARP_TICK_HOLD_VSYNC",
+    "LARP_TICK_HOLD_USEFUL",
+    "LARP_TITLE_SETTINGS",
+    "LARP_TEST_DEDICATED_MB",
+    "LARP_HAIR_TILE_SHADOWS",
+    "LARP_WATER_DISTURBER_ORDER",
+    "LARP_TICK_HOLD_STEADY",
+    "LARP_TICK_HOLD_TURN",
+    "LARP_REFLEX_SIM_END",
+    "LARP_TICK_HOLD_TIMES",
+    "LARP_HEAP_HELD_SNAP",
+    "LARP_SLOW_SUBMIT_MS",
+    "LARP_TWIN_BATCH_BARRIERS",
+    "LARP_TWIN_COALESCE",
+    "LARP_TWIN_LEDGER",
+    "LARP_RT_GI_ULTRA",
+    "LARP_TREES_ABOVE_RETAIL",
+    "LARP_THIN_LIGHT_ABOVE_RETAIL",
+    "LARP_SUN_SHADOWS_MEDIUM",
+    "LARP_SUN_SHADOWS_ABOVE_MEDIUM",
+    "LARP_SOFT_SHADOWS_LOW",
+    "LARP_SOFT_SHADOWS_ABOVE_LOW",
+    "LARP_SSS_ABOVE_OFF",
+    "LARP_TITLE_MIP_BIAS",
+    "LARP_LENS_FLARES_ABOVE_RETAIL",
+    "LARP_VRS_ALLOW",
+    "LARP_TREE_TESSELLATION_ALLOW",
+    "LARP_VOLUMETRICS_UNCLAMPED_ALLOW",
+    // Wave A H5: opt-in CPU-side title, loader and tupdate patches. None of
+    // them changes a pipeline description (`LARP_SHADER_REPLACE_SKIP` does,
+    // through `shader_replace::identity`, and stays out of this list; so does
+    // `LARP_STEADY_SHADOW_EDGES`).
+    "LARP_RECOMP",
+    "LARP_TLS_ELIDE",
+    "LARP_TLS_KEEP_INDEX",
+    "LARP_TLS_LEGACY_47118ED",
     "LARP_PSO_CACHE",
     "LARP_PSO_CACHE_VERIFY",
     "LARP_CAS_TO_LOCK_ADD",
+    "LARP_RAGE_REFCOUNT_PATCH",
+    "LARP_RT_COLLECTOR_PREFETCH",
+    "LARP_FAST_SCAN_4D9D9F0",
+    "LARP_FAST_SCAN_4DA9EC0",
     "LARP_DIV4_PATCH",
     "LARP_FAST_TANF",
-    "LARP_FAST_SCAN_4DA9EC0",
-    "LARP_FAST_SCAN_4D9D9F0",
-    "LARP_RT_COLLECTOR_PREFETCH",
-    "LARP_TUPDATE_HLE",
-    "LARP_JOIN_WAKE",
-    "LARP_JOIN_WAKE_LEAN",
-    "LARP_JOIN_WAKE_MS",
-    "LARP_JOINWAKE_5DF640",
-    "LARP_MAIN_PRIO",
-    "LARP_WIDE_SMALL",
-    "LARP_HAIR_SUN_SHADOW",
-    "LARP_HIRES_SLEEP",
-    "LARP_CARD_RESERVE",
-    "LARP_LOADED_DEDUP",
-    "LARP_FG_SPIN_US",
+    "LARP_ANIM_LPT_PRIO",
+    "LARP_STREAM_BIT_TEST_OR",
+    "LARP_RECORD_POOL",
+    // Wave C: switches read only by CPU waits, audio, input, achievements,
+    // texture decode, memory copies, frame pacing and the shader emitter's
+    // diagnostics. None changes a pipeline description.
+    "LARP_CS_SPIN_FLOOR",
+    "LARP_WAIT_SPIN_US",
+    "LARP_AUDIO_PACER_HIRES",
+    "LARP_LOAD_POLL_US",
+    "LARP_LOAD_HAND_OVER",
+    "LARP_APU_AHEAD",
+    "LARP_ASYNC_OPUS",
+    "LARP_NATIVE_OPUS",
+    "LARP_OPUS_AVX2_SILK",
+    "LARP_ACHIEVEMENT_TOASTS",
+    "LARP_ACHIEVEMENT_SIZE",
+    "LARP_ACHIEVEMENT_PLACE",
+    "LARP_ACHIEVEMENT_VOLUME",
+    "LARP_ACHIEVEMENT_PROGRESS",
+    "LARP_CONTROLLER_LED",
+    "LARP_XBOX_LED",
+    "LARP_CACHE_MAX_GB",
+    "LARP_SAFECOPY_SSE2_CUTOFF",
+    "LARP_SAFECOPY_VEX128",
+    "LARP_DLSS_RR_SCALE",
+    "LARP_DLSS_RR_PRESET",
+    "LARP_REFLEX_CPU_SLEEP",
+    "LARP_SL_REFLEX_LIMIT",
+    "LARP_RECORD_POOL_FALLBACK",
+    "LARP_VERIFY",
+    "LARP_PRINT_AFTER",
+    "LARP_PASS_STATS",
+    // Resource placement, streaming and command recording.
+    "LARP_ALIAS_DIRECT",
+    "LARP_ALIAS_HDR_PAIRS",
+    "LARP_ALIAS_LET_GO",
+    "LARP_ALIAS_OVERLAP_LIMIT",
+    "LARP_ALIAS_RR_GUIDES",
+    "LARP_ARRAY_VIEWS",
+    "LARP_BCPACK_OLD_BC7",
+    "LARP_BUFFER_AHEAD_FRAME_MB",
+    "LARP_BUFFER_AHEAD_FRAME_N",
+    "LARP_BUFFER_AHEAD_IDLE_MB",
+    "LARP_BUFFER_AHEAD_LEAD_MS",
+    "LARP_BUFFER_AHEAD_SKIP_MADE",
+    "LARP_BUNDLE_RUNS",
+    "LARP_BUNDLE_SUBRANGES",
+    "LARP_BURY_LAG",
+    "LARP_CACHE_DIR",
+    "LARP_CARD_WAIT",
+    "LARP_CARD_WAIT_BOUND_S",
     "LARP_COALESCE_SENDS",
+    "LARP_COLD_SKIP",
+    "LARP_COPY_ENHANCED_BARRIER",
+    "LARP_COPY_SLABS_MB",
+    "LARP_CULL_FIRST",
+    "LARP_DIRTY_4K",
     "LARP_DROP_UNBUILT_RT",
+    "LARP_DSTORAGE_WORKERS",
+    "LARP_EPOCH_SHIFT",
+    "LARP_FAST_VALUE_WATCH",
+    "LARP_FILLED_LEVELS",
+    "LARP_FILL_RUNS",
+    "LARP_HEAPFEED_FAST_COPY_MIN",
+    "LARP_HEAPFEED_FAST_COPY_SPIN_US",
+    "LARP_HEAPFEED_FAST_COPY_THREADS",
+    "LARP_HEAP_COALESCE",
+    "LARP_KEPT_MIPS_AUTO_GB",
+    "LARP_LIGHTING_4WAY_C_AFTER_A1",
+    "LARP_LIGHT_REFRESH",
+    "LARP_OBJECT_DEDUP",
+    "LARP_ONE_QUEUE",
+    "LARP_OPT_FEED_UNLOCKED",
+    "LARP_OPT_FENCE_WAIT",
+    "LARP_PLANE_RANGES",
+    "LARP_POOL_PACK",
+    "LARP_PROMOTED_SPLIT_GEN",
+    "LARP_RESIDENCY_ALIAS_POOL",
+    "LARP_RTAS_COPY_BARRIER",
+    "LARP_RT_FAST_TRACE",
+    "LARP_RT_POSITIONS_MB",
+    "LARP_RT_WHOLE",
+    "LARP_SHADOW_PAD_ELIDE",
+    "LARP_SUBRENDER_A1_FIRST",
+    "LARP_SWEEP",
+    "LARP_TEXTURE_POLICY",
+    "LARP_THIN_TAKEOVER_SLOW",
+    "LARP_THROTTLE_NV_COMPILER",
+    "LARP_UHD_PACK",
+    "LARP_UNCAPPED_VIEWS",
+    "LARP_VB_SLOT_DIRTY",
+    "LARP_VIEW_AGE",
+    "LARP_VIEW_IDLE_VRAM",
+    "LARP_WAIT_PIPELINES",
+    "LARP_WIDE_PIN",
+    "LARP_WINE_NO_SPARSE",
+    // Audio, input, presentation and thread scheduling.
+    "LARP_AUDIO_ASYNC",
+    "LARP_AUDIO_BUFFER_MS",
+    "LARP_AUDIO_PRIORITY",
+    "LARP_BORDERLESS_COMPOSED",
+    "LARP_BORDERLESS_EXACT",
+    "LARP_BORDERLESS_STRETCH",
+    "LARP_DENORMALS",
+    "LARP_DISPLAY_MODE",
+    "LARP_DLSS_JITTER",
+    "LARP_DUALSENSE",
+    "LARP_FG_HITCH_RESET",
+    "LARP_FG_HUDLESS",
+    "LARP_FG_UI_ALPHA",
+    "LARP_FG_PAIRS_IN_TURN",
+    "LARP_FG_HUDLESS_KEEP",
+    "LARP_HAPTICS_GAIN_DB",
+    "LARP_HIDE_PAD_CURSOR",
+    "LARP_HUDLESS_RING_GROWS",
+    "LARP_JOBPOOL_SCALE",
+    "LARP_JOBPOOL_WAIT",
+    "LARP_JOIN_WAKE_MS",
+    "LARP_MAIN_PRIO",
+    "LARP_MFG_STREAMLINE_MOST",
+    "LARP_OPUS",
+    "LARP_OVERLAY_LEGACY",
+    "LARP_PATCH_CLZERO",
+    "LARP_PRIORITY_BOOST",
+    "LARP_REFLEX",
+    "LARP_REFLEX_WITH_XEFG",
+    "LARP_RELAUNCHED_FROM",
+    "LARP_SDL_PATH",
+    "LARP_SL_BUFFERS",
+    "LARP_SL_TAGS_LAST",
+    "LARP_SL_ON_DEMAND",
+    "LARP_FG_ONLY_GENERATED",
+    "LARP_SYSDEP_RENDER_PARK",
+    "LARP_TTAS_SPIN_CAP",
     "LARP_TURN_LIMIT",
-    // Recovery from faults in the title's scripts (`larp-loader`).
+    "LARP_UI_PLANE_4K",
+    "LARP_HDR_UI_LIGHT",
+    "LARP_VEH_FREELIST_GUARD",
+    "LARP_VEH_LOCK",
+    "LARP_WARP_HUDLESS",
+    // LMB v0.8.0 + VODKA v0.9.0-rc.2 runtime-only switches (none change a pipeline description).
+    "LARP_ALLOW_TAA_OFF",
+    "LARP_ASYNC_METER",
+    "LARP_AUDIO_DEVICE_MS",
+    "LARP_AUDIO_LOCK",
+    "LARP_AUDIO_MIXER_DEMOTE",
+    "LARP_AUDIO_PRIO",
+    "LARP_BATCH_REMAKE",
+    "LARP_CARRY_STREAM_ISOLATE",
+    "LARP_DEFERRED_DRAIN",
+    "LARP_DEPTH_READ_STICKY",
+    "LARP_DESCRIPTOR_COARSE_STRIPES",
+    "LARP_DLSS_SR_IDLE_RELEASE",
+    "LARP_DRAW_BORROW_FED",
+    "LARP_DRIVER_CACHE_WARM",
+    "LARP_DSTORAGE_BARRIER_PRIO",
+    "LARP_DSTORAGE_LAND_PROTECT",
+    "LARP_DSTORAGE_SHIELD",
+    "LARP_DSTORAGE_TWO_HIT",
+    "LARP_GUEST_LARGE_PAGES",
+    "LARP_HEAP_DIRECT_SHARDED",
+    "LARP_KEPT_RAM_GATE",
+    "LARP_LOW_MEMORY",
+    "LARP_MENU_FG_PAUSE",
+    "LARP_MENU_PAINT_OFF_PRESENT",
+    "LARP_FG_AHEAD",
+    "LARP_PATCH_WAITS",
+    "LARP_PIECES_READ_IN_PLACE",
+    "LARP_PIECES_FALL_BACK",
+    "LARP_PLACED_DROP_EVICT",
+    "LARP_POOL_CLEARABLE_UAV_RTV",
+    "LARP_PSO_FIRST_BIND_LOCK",
+    "LARP_RR_BRIEF_MISS",
+    "LARP_RR_CUT_GUIDES",
+    "LARP_RR_HOLD_FRAMES",
+    "LARP_RR_MENU_PLAIN",
+    "LARP_RR_PLAIN_AHEAD",
+    "LARP_RT_FULL_TLAS",
+    "LARP_SKIP_TITLE_CLWB",
+    "LARP_STAND_PREFETCH",
+    "LARP_STREAM_KEEP_COMMIT",
+    "LARP_STREAM_POOL_16G_CAP",
+    "LARP_SUBRENDER_DEFER_WAKE",
+    "LARP_TEXEVENTS_DEFER_BLOCKED",
+    "LARP_TEXEVENTS_WAIT_LOG",
+    "LARP_THIN_EARLY_LARGE",
+    "LARP_THIN_PRIORITY_HOLD",
+    "LARP_THIN_TAIL_BOOST",
+    "LARP_TRANSIENT_KEEP_ON_STREAM",
+    "LARP_UNLOCK_COPY_OFFLOCK",
+    "LARP_V2_NARROW_RT_BARRIERS",
+    "LARP_VIEW_CACHE_HOST_KEY",
+    "LARP_VIEW_FINISH_GUARD",
+    "LARP_WINDOW_FENCE",
+    "LARP_VEH_REALLOC_FREE",
+    "LARP_VEHICLE_REPAIR_GUARD",
+    "LARP_TEST_REPAIR_MS",
+    "LARP_XESS_JITTER",
+    "LARP_XMA_HOLD_MS",
+    "LARP_XMA_REFILL",
+    // Capture, tracing and runtime diagnostics.
+    "LARP_AFTERMATH",
+    "LARP_AFTERMATH_PATH",
+    "LARP_ALIAS_POOL_DUMP",
+    "LARP_ASK_WHY",
+    "LARP_CAPTURE_SCENE",
+    "LARP_CLZERO_STATS",
+    "LARP_CUT_LOG",
+    "LARP_D3D12_DRED",
+    "LARP_DLSS_LOG",
+    "LARP_DUMP_DRAW_BYTES",
+    "LARP_DUMP_TARGETS",
+    "LARP_FENCE_PATHS",
+    "LARP_FRAME_BENCH",
+    "LARP_FRAME_TIMES",
+    "LARP_WIDE_MAP",
+    "LARP_GANTT_FRAME",
+    "LARP_GAP_WAIT_ALL",
+    "LARP_GPU_TIMING",
+    "LARP_GUARD_HOT",
+    "LARP_GUARD_RT_DISPATCH",
+    "LARP_HAPTICS_LOG",
+    "LARP_HEAP_CHECK",
+    "LARP_JOBPOOL_LOG",
+    "LARP_KEPT_CHECK",
+    "LARP_LIGHTING_PARITY",
+    "LARP_LIST_TYPE_GUARD",
+    "LARP_MIP_TRACE",
+    "LARP_NAME_OBJECTS",
+    "LARP_NOTE_BUFFERS",
+    "LARP_PAD_EFFECTS_LOG",
+    "LARP_PARACHUTE_GUARD",
     "LARP_SCRIPT_GUARD",
+    "LARP_PHASE_LOG",
+    "LARP_PIX",
+    "LARP_POOL_FULL_GUARD",
+    "LARP_RECORD",
+    "LARP_RECORD_BACKLOG_MB",
+    "LARP_RECORD_CHUNK_MB",
+    "LARP_RECORD_CONSTANTS",
+    "LARP_RECORD_COPIES",
+    "LARP_RECORD_CROP",
+    "LARP_RECORD_DEPTH",
+    "LARP_RECORD_FIRST",
+    "LARP_RECORD_FLASH",
+    "LARP_RECORD_POOL_MB",
+    "LARP_RECORD_RING_MB",
+    "LARP_RECORD_TOGGLE_GB",
+    "LARP_RR_PROBE",
+    "LARP_RR_PROBE_DIR",
+    "LARP_SHADER_NAMES",
+    "LARP_SHADER_SAVE",
+    "LARP_SHOWN_TIMES",
+    "LARP_STREAMED_FINAL_CHECK",
+    "LARP_TRACE_FOV",
+    "LARP_VIEW_SHAPES",
+    "LARP_VIEW_SHAPES_FRAMES",
+    "LARP_WATCH_PICKS",
+    "LARP_WCHEAP_FINAL_CHECK",
+    "LARP_WRITERS",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
+/// (`LARP_RECOMP_*`: the per-subsystem `larp-recomp` overrides of `LARP_RECOMP`.)
+const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP", "LARP_RECOMP_"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -594,7 +1000,6 @@ pub(crate) static MISMATCHED: AtomicU64 = AtomicU64::new(0);
 type Entries = HashMap<[u8; 16], [u8; 16]>;
 
 struct Loaded {
-    generation: u64,
     mode: Mode,
     path: PathBuf,
     identity: [u8; IDENTITY],
@@ -633,21 +1038,11 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
-    if crate::host::host().is_none() || !crate::shader_cache::check_warm_index() {
-        return;
-    }
-    let generation = larp_shader::emit::settings_generation();
     let Some(identity) = identity_now(dir) else { return };
     let (loaded, found) = load_from(dir, identity, mode);
-    if generation != loaded.generation || !crate::shader_cache::check_warm_index() {
-        return;
-    }
     let count = state(&loaded).entries.len();
     if MANIFEST.set(loaded).is_err() {
         return;
-    }
-    if super::evidence::session().is_some() && found == "current" {
-        let _ = ORIGINAL_ENTRIES.set(count);
     }
     let ms = began.elapsed().as_millis() as u64;
     if count > 0 {
@@ -658,9 +1053,6 @@ pub(crate) fn load() {
             ms,
             "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
         );
-        if mode == Mode::On {
-            super::make::warm_manifest_loaded();
-        }
     } else {
         tracing::info!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
     }
@@ -698,39 +1090,17 @@ fn load_from(dir: &Path, identity: [u8; IDENTITY], mode: Mode) -> (Loaded, &'sta
         Err(reason) => (Entries::new(), reason),
     };
     let state = Mutex::new(State { entries, dirty: false });
-    let loaded = Loaded {
-        generation: larp_shader::emit::settings_generation(),
-        mode,
-        path,
-        identity,
-        state,
-        trimmed: Once::new(),
-    };
-    (loaded, found)
-}
-
-fn active() -> Option<&'static Loaded> {
-    MANIFEST.get().filter(|loaded| {
-        loaded.generation == larp_shader::emit::settings_generation() && crate::shader_cache::warm_index_allowed()
-    })
-}
-
-// Never count entries built or published during this run as warm reuse.
-static ORIGINAL_ENTRIES: OnceLock<usize> = OnceLock::new();
-
-pub(super) fn original_entries() -> Option<usize> {
-    active()?;
-    ORIGINAL_ENTRIES.get().copied()
+    (Loaded { mode, path, identity, state, trimmed: Once::new() }, found)
 }
 
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
 pub(crate) fn mode() -> Mode {
-    active().map_or(Mode::Off, |loaded| loaded.mode)
+    MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
 }
 
 /// The blob's name the manifest has for the title pipeline with `key`.
 pub(crate) fn expected(key: &str) -> Option<String> {
-    let loaded = active()?;
+    let loaded = MANIFEST.get()?;
     let key = hex16(key)?;
     let name = *state(loaded).entries.get(&key)?;
     Some(to_hex(&name))
@@ -743,7 +1113,7 @@ pub(crate) fn expected(key: &str) -> Option<String> {
 /// kept either, and drops the key's entry: a later run never reads that blob,
 /// and would pass the pipeline over for an older one of another name.
 pub(crate) fn note(key: &str, name: Option<String>, run_own: bool) {
-    let Some(loaded) = active() else { return };
+    let Some(loaded) = MANIFEST.get() else { return };
     let mut state = state(loaded);
     if described_into(&mut state.entries, key, name.as_deref(), run_own) {
         state.dirty = true;
@@ -766,7 +1136,7 @@ fn note_into(entries: &mut Entries, key: &str, name: &str) -> bool {
 
 /// Drops the entry of the title pipeline with `key`.
 pub(crate) fn forget(key: &str) {
-    let (Some(loaded), Some(key)) = (active(), hex16(key)) else { return };
+    let (Some(loaded), Some(key)) = (MANIFEST.get(), hex16(key)) else { return };
     let mut state = state(loaded);
     if state.entries.remove(&key).is_some() {
         state.dirty = true;
@@ -794,24 +1164,14 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
 /// An executable change can rebuild the manifest entirely from existing
 /// blobs. Neither new blob writes nor new title creations are required.
 pub(super) fn waiting() -> bool {
-    active().is_some_and(|loaded| state(loaded).dirty)
+    MANIFEST.get().is_some_and(|loaded| state(loaded).dirty)
 }
 
 /// Writes the manifest if it changed (`blobs::save_created`): the number of
 /// entries written, `None` without a manifest or a change. A failed write
 /// is tried again at the next save.
 pub(crate) fn flush() -> Option<io::Result<usize>> {
-    let loaded = active()?;
-    let drained = crate::cache_gc::ready();
-    let result = flush_loaded(loaded);
-    if drained && !matches!(result, Some(Err(_))) && !state(loaded).dirty {
-        // A no-op checkpoint can be a fully warm start. GC independently
-        // requires this exact snapshot to exist and verify on disk.
-        crate::cache_gc::schedule(&loaded.path, decode, write_whole, || {
-            active().is_some() && super::blobs::gc_idle()
-        }, super::blobs::gc_removed);
-    }
-    result
+    flush_loaded(MANIFEST.get()?)
 }
 
 fn flush_loaded(loaded: &Loaded) -> Option<io::Result<usize>> {
@@ -957,7 +1317,7 @@ fn trim_manifests(current: &Path) {
 }
 
 /// 32 lower-case hex digits as 16 bytes; `None` for anything else.
-fn hex16(text: &str) -> Option<[u8; 16]> {
+pub(super) fn hex16(text: &str) -> Option<[u8; 16]> {
     let digits = text.as_bytes();
     if digits.len() != 32 {
         return None;
@@ -974,7 +1334,7 @@ fn hex16(text: &str) -> Option<[u8; 16]> {
     Some(bytes)
 }
 
-fn to_hex(bytes: &[u8; 16]) -> String {
+pub(super) fn to_hex(bytes: &[u8; 16]) -> String {
     use std::fmt::Write;
     bytes.iter().fold(String::with_capacity(32), |mut text, b| {
         let _ = write!(text, "{b:02x}");
@@ -1003,11 +1363,13 @@ struct Parts {
     /// What the static samplers' places in a name are this run
     /// (`super::samplers::identity`): the list's, none, or this run's own.
     samplers: &'static [u8],
-    /// Whether the static samplers filter at 16x (`crate::sampler::aniso16`):
-    /// asked by the settings file or the environment.
-    aniso16: bool,
     /// The loaded D3D12 runtime's modules: path and bytes.
     modules: [Vec<u8>; 2],
+    /// The host adapter's vendor and device and its user-mode driver's
+    /// version (`super::blobs::driver`): a driver update leaves both D3D12
+    /// modules as they were, but the driver refuses every blob made by the
+    /// one before (`D3D12_ERROR_DRIVER_VERSION_MISMATCH`). Zeros if unknown.
+    driver: [u8; 16],
     /// The `LARP_` and `VKD3D_` variables that may change a description.
     env: Vec<(Vec<u8>, Vec<u8>)>,
 }
@@ -1028,10 +1390,10 @@ impl Parts {
         part(&[u8::from(self.diagnostics)]);
         part(&self.replacements);
         part(self.samplers);
-        part(&[u8::from(self.aniso16)]);
         for module in &self.modules {
             part(module);
         }
+        part(&self.driver);
         part(&(self.env.len() as u64).to_le_bytes());
         for (key, value) in &self.env {
             part(key);
@@ -1064,8 +1426,8 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         replacements: crate::shader_replace::identity(),
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
-        aniso16: crate::sampler::aniso16(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
+        driver: super::blobs::driver().identity(),
         env: blob_env(std::env::vars_os()),
     };
     Some(parts.identity())
@@ -1073,30 +1435,46 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 
 /// The settings a translation runs with, matching `crate::shader_cache::build`.
 fn translation_settings() -> [u8; 32] {
-    crate::shader_cache::translation_settings()
+    translation_settings_for(larp_shader::emit::host_float_bits())
 }
 
-#[cfg(test)]
-fn translation_settings_for(settings: &larp_shader::emit::EffectiveSettings) -> [u8; 32] {
-    larp_shader::emit::settings_hash(settings)
-}
-
-/// Compile-time hash of every shader-translation and host-pipeline-description
-/// source file (`crates/larp-gpu/build.rs`). Survives unrelated CPU-hook,
-/// overlay, and launcher rebuilds while automatically invalidating whenever
-/// shader translation, root signatures, samplers, or PSO descriptions change.
-fn exe_hash() -> io::Result<[u8; 32]> {
-    let hex = env!("BOBA_PIPELINE_ABI_HASH");
-    let mut out = [0u8; 32];
-    for (slot, pair) in out.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
-        let nibble = |b: u8| match b {
-            b'0'..=b'9' => b - b'0',
-            b'a'..=b'f' => b - b'a' + 10,
-            _ => 0,
-        };
-        *slot = (nibble(pair[0]) << 4) | nibble(pair[1]);
+fn translation_settings_for(float_bits: u32) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
+    crate::descriptor::host::probe_view_limit();
+    hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
+    hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+    hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+    hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
+    hash.update(&float_bits.to_le_bytes());
+    crate::shader_cache::hash_amd_settings(&mut hash);
+    hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+    hash.update(&[u8::from(larp_shader::emit::host_native_16bit())]);
+    hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+    hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
+    for name in larp_shader::SWITCHES {
+        hash.update(&(name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        match std::env::var_os(name) {
+            Some(value) => {
+                let value = value.as_encoded_bytes();
+                hash.update(&[1]);
+                hash.update(&(value.len() as u64).to_le_bytes());
+                hash.update(value);
+            }
+            None => {
+                hash.update(&[0]);
+            }
+        }
     }
-    Ok(out)
+    *hash.finalize().as_bytes()
+}
+
+fn exe_hash() -> io::Result<[u8; 32]> {
+    let file = File::open(std::env::current_exe()?)?;
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(file)?;
+    Ok(*hash.finalize().as_bytes())
 }
 
 /// The loaded module `name`: its path and the bytes of its file, or that it
@@ -1149,7 +1527,8 @@ fn module_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
 fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
-        // Shared translation settings include the override and the selected mask.
+        // translation_settings_for already hashes the selected pass mask.
+        // For example, RX 9070 auto and an explicit "on" emit the same DXIL.
         && key != "LARP_AMD_FAST_FP"
         && !RUNTIME_ONLY.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
@@ -1158,17 +1537,7 @@ fn affects_blobs(key: &OsStr) -> bool {
 /// Those of `vars` that [`affects_blobs`], sorted by name and value.
 fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut env: Vec<_> = vars
-        .filter(|(key, value)| {
-            // Runtime carrier selection leaves base translation alone. Only
-            // enabled variants require preparing a different set of PSOs.
-            if ["LARP_INLINE_COMPUTE_BIND", "LARP_INLINE_COMPUTE_V2", "LARP_INLINE_GRAPHICS_BIND"]
-                .iter().any(|name| key.eq_ignore_ascii_case(OsStr::new(name)))
-            {
-                value == "1"
-            } else {
-                affects_blobs(key)
-            }
-        })
+        .filter(|(key, _)| affects_blobs(key))
         .map(|(key, value)| (key.as_encoded_bytes().to_vec(), value.as_encoded_bytes().to_vec()))
         .collect();
     env.sort();
@@ -1183,118 +1552,6 @@ mod tests {
         let mut bytes = snapshot(identity, entries.into_iter());
         finish_snapshot(&mut bytes);
         bytes
-    }
-
-    mod cache_gc {
-        use super::*;
-
-        #[test]
-        fn profile_b_preserves_profile_a_compute_blobs_past_grace() -> io::Result<()> {
-            use std::fs;
-            let dir = fixture("gc-profiles")?;
-            let root = dir.join("pipelines/blobs");
-            let a = manifest_path(&root, &[1; IDENTITY]);
-            let b = manifest_path(&root, &[2; IDENTITY]);
-            let hash = |kind| super::super::super::blobs::name(kind, b"root", &[b"program"], "state");
-            let compute = hash("compute");
-            let graphics = hash("graphics");
-            let path = |key: &str| root.join(&key[..2]).join(&key[2..]);
-            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86400);
-            for key in [&compute, &graphics] {
-                let file = path(key);
-                fs::create_dir_all(file.parent().unwrap())?;
-                let mut payload = b"VICBLOB1".to_vec();
-                payload.extend(1u64.to_le_bytes());
-                payload.extend([0; 17]);
-                fs::write(&file, payload)?;
-                File::options().write(true).open(&file)?.set_modified(old)?;
-            }
-            fs::write(&a, encode(&[1; IDENTITY], vec![(name(1), hex16(&graphics).unwrap())]))?;
-            let run = |path: &Path| crate::cache_gc::test_collect(path, decode, write_whole, || true);
-            assert_eq!(run(&a), Ok((0, 0)));
-            fs::write(&b, encode(&[2; IDENTITY], vec![(name(1), name(2))]))?;
-            assert_eq!(run(&b), Ok((0, 0)));
-            assert!(path(&compute).exists() && path(&graphics).exists());
-            // Even after manifest retention drops A, only the known graphics
-            // name is eligible. No process-local compute set is involved.
-            fs::remove_file(a)?;
-            assert_eq!(run(&b), Ok((1, 0)));
-            assert!(path(&compute).exists() && !path(&graphics).exists());
-            fs::remove_dir_all(dir)
-        }
-
-        #[test]
-        fn only_a_complete_live_union_authorizes_deletion() -> io::Result<()> {
-            use std::fs;
-            let dir = fixture("gc")?;
-            let root = dir.join("pipelines/blobs");
-            let bucket = root.join("01");
-            fs::create_dir_all(&bucket)?;
-            let current = manifest_path(&root, &[1; IDENTITY]);
-            let other = manifest_path(&root, &[2; IDENTITY]);
-            let blob = |n: u8| bucket.join(format!("{n:02x}").repeat(15));
-            let key = |n| { let mut key = [n; 16]; key[0] = 1; key };
-            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86400);
-            let make_old = |path: &Path, bytes: &[u8]| -> io::Result<()> {
-                fs::write(path, bytes)?;
-                File::options().write(true).open(path)?.set_modified(old)
-            };
-            let mut payload = b"VICBLOB1".to_vec();
-            payload.extend(1u64.to_le_bytes());
-            payload.extend([0; 17]);
-            for i in 1..=4 {
-                make_old(&blob(i), &payload)?;
-            }
-            fs::write(blob(5), &payload)?;
-            make_old(&blob(6).with_extension("tmp"), &payload)?;
-            make_old(&blob(7), b"unrelated")?;
-            make_old(&blob(8).with_extension("bin"), &payload)?;
-            let shaders = dir.join("shaders/ab");
-            fs::create_dir_all(&shaders)?;
-            let shader = |n: u8| shaders.join(format!("{n:02x}").repeat(31));
-            make_old(&shader(1), b"VSH4")?;
-            make_old(&shader(2), b"VSH5")?;
-            make_old(&shader(3), b"VSH6")?;
-            fs::write(shader(4), b"VSH4")?;
-            let run = |idle| crate::cache_gc::test_collect(&current, decode, write_whole, idle);
-            let idle = || true;
-            assert_eq!(run(idle), Err("missing current manifest"));
-            fs::write(&other, encode(&[2; IDENTITY], vec![(name(1), key(2))]))?;
-            assert_eq!(run(idle), Err("missing current manifest"));
-            fs::write(&current, encode(&[1; IDENTITY], vec![]))?;
-            assert_eq!(run(idle), Err("empty current manifest"));
-            fs::write(&current, encode(&[1; IDENTITY], vec![(name(1), key(1))]))?;
-            let valid = fs::read(&other)?;
-            let mut corrupt = valid.clone();
-            corrupt[HEADER] ^= 1;
-            fs::write(&other, corrupt)?;
-            assert_eq!(run(idle), Err("invalid retained manifest"));
-            fs::write(&other, valid)?;
-            assert_eq!(run(|| false), Err("pipeline work resumed"));
-            // A previously validated profile is the only source of proof
-            // that blobs 3, 5 and 8 ever belonged to graphics pipelines.
-            let old_profile = manifest_path(&root, &[3; IDENTITY]);
-            fs::write(&old_profile, encode(&[3; IDENTITY], vec![
-                (name(1), key(3)), (name(2), key(5)), (name(3), key(8)),
-            ]))?;
-            assert_eq!(run(idle), Ok((0, 1)));
-            fs::remove_file(old_profile)?;
-            let history = root.join("gc-graphics-v1.bin");
-            let saved = fs::read(&history)?;
-            let mut damaged = saved.clone();
-            damaged[8] ^= 1;
-            fs::write(&history, damaged)?;
-            assert_eq!(run(idle), Err("damaged graphics history"));
-            assert!(blob(3).exists());
-            fs::write(&history, saved)?;
-            assert_eq!(run(idle), Ok((2, 0)));
-            assert!(blob(1).exists() && blob(2).exists() && blob(4).exists());
-            assert!(!blob(3).exists() && !blob(8).with_extension("bin").exists());
-            assert!(blob(5).exists() && blob(6).with_extension("tmp").exists() && blob(7).exists());
-            assert!(!shader(1).exists() && shader(2).exists() && shader(3).exists() && shader(4).exists());
-            assert!(current.exists() && other.exists());
-            fs::remove_dir_all(dir)
-        }
     }
 
     #[test]
@@ -1322,29 +1579,23 @@ mod tests {
             diagnostics: false,
             replacements: [3; 32],
             samplers: b"title places",
-            aniso16: true,
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
+            driver: super::super::blobs::Driver { vendor: 0x10de, device: 0x2684, umd: 0x0020_0010_000f_1234 }.identity(),
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
         }
     }
 
     #[test]
     fn a_host_float_mode_changes_the_translation_identity() {
-        let settings = larp_shader::emit::effective_settings();
-        let with_bits = |bits| {
-            let mut copy = settings.clone();
-            copy.float_bits = bits;
-            translation_settings_for(&copy)
-        };
-        assert_ne!(with_bits(0), with_bits(1));
-        assert_ne!(with_bits(1), with_bits(0b111));
-        assert_eq!(with_bits(0b101), with_bits(0b101));
+        assert_ne!(translation_settings_for(0), translation_settings_for(1));
+        assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
+        assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
     }
 
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 17] = [
+        let flips: [(&str, Flip); 20] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
@@ -1356,9 +1607,12 @@ mod tests {
             ("replacements", |p| p.replacements[5] ^= 1),
             ("samplers refused", |p| p.samplers = b"this run's places"),
             ("samplers unordered", |p| p.samplers = b"unordered"),
-            ("the title's own anisotropy", |p| p.aniso16 = false),
             ("d3d12", |p| p.modules[0].push(b'!')),
             ("d3d12core", |p| p.modules[1] = b"D3D12Core.dll: C:/w/D3D12Core.dll".to_vec()),
+            ("driver updated", |p| p.driver[8] ^= 1),
+            ("another device", |p| p.driver[4] ^= 1),
+            ("another vendor", |p| p.driver[0] ^= 1),
+            ("driver unknown", |p| p.driver = [0; 16]),
             ("env value", |p| p.env[0].1 = b"2".to_vec()),
             ("env added", |p| p.env.push((b"VKD3D_CONFIG".to_vec(), b"fault".to_vec()))),
             ("env split", |p| p.env[0] = (b"LARP_X1".to_vec(), Vec::new())),
@@ -1374,37 +1628,16 @@ mod tests {
     }
 
     #[test]
-    fn clamp_hoist_and_unified_bind_do_not_key_shader_or_pipeline_settings() {
-        for name in ["LARP_CLAMP_HOIST", "LARP_BIND_UNIFIED"] {
-            for value in ["0", "1"] {
-                assert!(blob_env([(OsString::from(name), OsString::from(value))].into_iter()).is_empty());
-            }
-        }
-    }
-
-    #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
-            "LARP_LOADED_DETILE", "LARP_SDL", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS",
             "LARP_UPLOAD_ARENA_SHARED", "LARP_UPLOAD_ARENA_AHEAD", "LARP_HEAP_GROW_ONE", "LARP_UPLOAD_HEAP_RETAIN",
             "LARP_ASYNC_RESIDENT", "LARP_MIPS_READ_POOL", "LARP_TEXTURE_ALLOC_INFO_CACHE", "LARP_TEXHEAP_FAST_SEARCH",
-            "LARP_GEOMETRY_CHUNK_MB", "LARP_GEOMETRY_FULLEST_FIRST",
-            "LARP_FED_DIRECT", "LARP_RT_TRANSIENT_POOL",
-            "LARP_RT_COMPACT_SEGREGATE", "LARP_RT_SCOPED_BARRIERS", "LARP_GUARD_RT_DISPATCH",
-            "LARP_RT_PREBUILD_MEMO", "LARP_RT_SERIAL_BUILDS", "LARP_RT_BUILD_LOG", "LARP_INDIRECT_ADAPTIVE_SPLIT", "LARP_CLAMP_HOIST",
-            "LARP_TEXTURE_ASYNC_UPLOAD", "LARP_CARD_PRELUDE", "LARP_BIND_UNIFIED",
-            "LARP_SAFECOPY_SSE2_CUTOFF", "LARP_DSTORAGE_STARVATION_GUARD", "LARP_OPUS_AVX2_SILK", "LARP_HOT_FLAGS_CACHE",
-            "LARP_THIN_BOOST_CAP_STREAMING", "LARP_THIN_STEAL_SMALLEST", "LARP_THIN_PREFIX_FLUSH",
-            "LARP_STAGE_QUICK_META", "LARP_COPY_SIMPLE_FAST_WRITE", "LARP_COMPACT_TRANSIENT_CACHE",
-            "LARP_EVIDENCE_TELEMETRY", "LARP_EVIDENCE_INVENTORY", "LARP_EVIDENCE_TEST_SOURCE_FALLBACK",
             "LARP_CARD_HEAP_MB", "LARP_TEX_BLOCK_MB", "LARP_COMPACT_TIMING", "LARP_COMPACT_TEXTURES",
-            "LARP_PREPARE_FORCE_PIPELINES", "LARP_WEATHER",
-            "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
-            "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
+            "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES",
+            "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_HIDE_PIPELINE_BANNER",
-            "LARP_LOG_HITCH_DETAIL",
-            "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_RAIN_FIX", "LARP_VSYNC", "LARP_NO_TEARING", "larp_log", "PATH", "LARPX",
+            "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_WEATHER_LOCK_LIMIT", "LARP_RAIN_FIX", "LARP_VSYNC", "LARP_NO_TEARING", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
@@ -1437,414 +1670,157 @@ mod tests {
             decode(&bytes, &changed.identity())
         };
         for key in [
-            "LARP_LOADED_DETILE", "LARP_SDL", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS", "LARP_HDR_REFRESH",
-            "LARP_NO_TEARING", "LARP_NO_LETTERBOX", "LARP_PERF_OVERLAY", "LARP_PANEL_SCALE", "LARP_PANEL_KEY", "LARP_COLOR_FILTER", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
-            "LARP_FG_SPIN_US", "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
-            "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
+            "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS", "LARP_HDR_REFRESH",
+            "LARP_NO_TEARING", "LARP_PERF_OVERLAY", "LARP_PANEL_SCALE", "LARP_HUD_PLACEMENT", "LARP_PERF_MINI", "LARP_PANEL_CORNER", "LARP_PANEL_SMALL_DETAIL", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
+            "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
+            "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR", "LARP_DS_BT_WAIT_OPT",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_DSTORAGE_PRIORITY",
-            "LARP_DSTORAGE_WORKERS", "LARP_DSTORAGE_BARRIER_PRIO", "LARP_DSTORAGE_LAND_PROTECT",
-            "LARP_DSTORAGE_TOPOLOGY_V2",
-            "LARP_DSTORAGE_ZLIB_ROTATE",
-            "LARP_FRAME_BATCH_POOL",
-            "LARP_FRAME_BATCH_RECOVERY",
-            "LARP_SMALLPOOL_SCALE",
-            "LARP_ESC_EXIT",
             "LARP_SUBRENDER_WORKERS", "LARP_ADAPTIVE_MIP_LIMITS",
             "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB", "LARP_RECORD_PRIORITY", "LARP_TEXTURE_AT_CACHE",
-            "LARP_PRIORITY_BOOST", "LARP_TITLE_PRIORITY_MAX", "LARP_CORES", "LARP_AUDIO_CORES", "LARP_AUDIO_LOGICAL_CAP",
-            "LARP_AUDIO_BUFFER_MS", "LARP_AUDIO_MMCSS", "LARP_AUDIO_TIMING",
-            "LARP_MIXER_CADENCE", "LARP_PIPELINE_RECOVERY", "LARP_RAIN_FIX",
+            "LARP_TITLE_PRIORITY_MAX", "LARP_CORES", "LARP_AUDIO_CORES", "LARP_AUDIO_LOGICAL_CAP",
+            "LARP_AUDIO_MMCSS", "LARP_AUDIO_TIMING",
+            "LARP_MIXER_CADENCE", "LARP_PIPELINE_RECOVERY", "LARP_RAIN_FIX", "LARP_FULL_REFLECTIONS",
             "LARP_PIPELINE_WORKERS", "LARP_IN_WORLD_PIPELINE_WORKERS", "LARP_PRELOAD_THREADS", "LARP_PRELOAD_CPU",
-            "LARP_CONTROLS", "LARP_NV_COMPILER_PRIO", "LARP_LAZY_PIPELINES", "LARP_LAZY_DRAWN_REPLAY",
+            "LARP_NV_COMPILER_PRIO", "LARP_LAZY_PIPELINES", "LARP_LAZY_DRAWN_REPLAY",
             "LARP_CUT_PSO_PRELOAD", "LARP_WARM_SIBLINGS",
+            "LARP_DEVICE_AHEAD",
             "LARP_DATA_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD", "LARP_AMD_FAST_FP",
             "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS", "LARP_ALLOCATOR_RESETS",
-            "LARP_DLSS_MASK_COMBINE", "LARP_KEPT_HOLES_CREDIT",
-            "LARP_RESET_TARGET_VIEWS", "LARP_DLSS_BIAS_MASK", "LARP_ALIAS_SHARE", "LARP_ALIAS_OWN", "LARP_ALIAS_WHOLE", "LARP_ALIAS_SHARE_MIN",
-            "LARP_PLACED_DROP_EVICT",
-            "LARP_RR_MENU_PLAIN",
-            "LARP_RESIDENCY_ALIAS_POOL", "LARP_RESIDENCY_IDLE_LOW",
-            "LARP_POOL_PACK", "LARP_UHD_PACK", "LARP_SWAP_BUFFERS", "LARP_BUFFER_SEQ_ISOLATE", "LARP_PLACED_UNMAP_EVICT",
+            "LARP_DLSS_BIAS_MASK", "LARP_ALIAS_SHARE", "LARP_ALIAS_OWN", "LARP_ALIAS_WHOLE", "LARP_ALIAS_SHARE_MIN",
             "LARP_THIN_STREAM_YIELD", "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
-            "LARP_DRIVER_CACHE_TRIM", "LARP_DRIVER_CACHE_WARM", "LARP_KEEP_MIN_FREE_MB", "LARP_INFLATE_CACHE_MB", "LARP_INFLATE_STATS", "LARP_ARENA_KEEP",
+            "LARP_THIN_QUANTUM", "LARP_THIN_BACKLOG", "LARP_INDIRECT_HEADROOM", "LARP_CULL_TRACE",
+            "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB", "LARP_INFLATE_CACHE_MB", "LARP_INFLATE_STATS", "LARP_ARENA_KEEP",
             "LARP_CAPTURE", "LARP_CAPTURE_FULLRES", "LARP_CAPTURE_WORLD", "LARP_CAPTURE_WORLD_EVERY",
             "LARP_CAPTURE_FRAMES",
             "LARP_REPLAY_CAPTURE", "LARP_REPLAY_AFTER", "LARP_REPLAY_LIVE", "LARP_REPLAY_UNPACED",
             "LARP_TABLE_REPLAY_CAPTURE", "LARP_TABLE_REPLAY_AFTER",
-            "LARP_RR_RAW", "LARP_RR_IN_ORDER", "LARP_RR_HOLD_FRAMES", "LARP_RR_RAW_KEEP", "LARP_RR_RAW_SPECMV",
-            "LARP_RR_RAW_WORDS", "LARP_RR_RAW_FAULT",
-            "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND", "LARP_PSO_FIRST_BIND_LOCK",
-            "LARP_UW_MAP", "LARP_FRAME_RATE", "LARP_FRAME_PACING", "LARP_FRAME_CATCH_UP", "LARP_FLIP_REBASE", "LARP_PRESENT_MAX_INFLIGHT",
-            "LARP_SL_PRELOAD", "LARP_SWAPCHAIN_BUFFERS", "LARP_MEM_LOG", "LARP_LOG_FILE",
+            "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND", "LARP_PSO_PREBIND_DRAW",
+            "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
+            "LARP_CREATE_REPEATS",
+            "LARP_FRAME_RATE", "LARP_MEM_LOG", "LARP_LOG_FILE",
             "LARP_TRANSITION_RUNS", "LARP_COALESCE_LIST_BARRIERS",
-            "LARP_SHARPENING", "LARP_SHARPENER", "LARP_SHARPEN_RCAS_TILE",
             "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH",
             "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS",
-            "LARP_CLEAN_EXIT", "LARP_CLEAN_EXIT_TIMEOUT_MS",
-            "LARP_DISABLE_ECOQOS", "LARP_PROMOTED_STAGE_CACHE", "LARP_VIEW_CACHE_HOST_KEY",
-            "LARP_HEAP_PASS_DEFER_WAIT", "LARP_ENTRY_BUSY_DIRECT", "LARP_HEAP_SCATTER", "LARP_HEAP_GAP",
-            "LARP_COMPUTE_RUN",
-            "LARP_WINE_STATIC_SAMPLER_ORDER",
-            "LARP_PRELUDE_UPLOADS", "LARP_COPY_QUEUE_PARALLEL", "LARP_HEAP_DIRECT", "LARP_HEAP_DIRECT_SHARDED",
-            "LARP_ASYNC_PRELUDE_SPLIT", "LARP_CARD_CLOCK",
-            "LARP_DSTORAGE_ZLIB_RECLAIM",
-            "LARP_DSTORAGE_STORE_ZLIB", "LARP_DSTORAGE_ZLIB_CAP_MB", "LARP_INFLATE", "LARP_DSTORAGE_CACHE_CHECK",
-            "LARP_CARRY_STREAM_ISOLATE",
-            "LARP_DEPTH_READ_STICKY",
-            "LARP_STAGED_MEMO", "LARP_TRANSIENT_TABLE_CACHE", "LARP_BUNDLE_RECORD_CACHE", "LARP_DSP_SIMD", "LARP_COALESCE_MIXED_BARRIERS",
+            "LARP_TWIN_FAST", "LARP_TWIN_OPT", "LARP_TWIN_SCOPED", "LARP_COPYBACK_OPT", "LARP_ASYNC_SCHED_OPT",
+            "LARP_RT_BATCH_OPT", "LARP_MIPS_BURST_MIN", "LARP_MIPS_FRAME_BUDGET_MB",
+            "LARP_DRIVER_CACHE_TRIM_PRESSURE", "LARP_PAGER_BG_DECOMMIT", "LARP_CARD_HEAP_PREFILL", "LARP_ALLOCATOR_LAZY_RESET",
+            "LARP_DISABLE_ECOQOS", "LARP_PROMOTED_STAGE_CACHE",
+            "LARP_SUBMIT_AHEAD_UNTHROTTLE", "LARP_DRAW_FAST_BINDINGS",
+            "LARP_HEAP_FAST_DRAIN", "LARP_HEAP_DIRECT_STRIPES",
+            "LARP_THIN_TAKEOVER", "LARP_ADAPTIVE_SPIN",
+            "LARP_DSTORAGE_PREFETCH_VIEWS", "LARP_GPU_DETILE_SCRATCH_AMPLE",
+            "LARP_QUAD_VARIANT_WAIT_BOUNDED", "LARP_QUAD_VARIANT_WAIT_MS",
+            "LARP_IN_WORLD_WORKERS_WIDE", "LARP_TWIN_STRIPS", "LARP_TWIN_VERSIONING",
+            "LARP_VIEW_IDLE_FRAMES", "LARP_WATCH_PARALLEL", "LARP_WATCH_PRUNE",
+            "LARP_SHADOW_DYNAMIC_COPY", "LARP_HEAPFEED_COALESCE", "LARP_HEAPFEED_SMALL_MAX",
+            "LARP_SUBRENDER_FIFO_RESERVE", "LARP_XMA_PRIORITY",
             "LARP_TEXEVENT_THREADS", "LARP_XMA_SIMD",
             "LARP_SUBRENDER_LPT", "LARP_SUBRENDER_FAST_POP", "LARP_SUBRENDER_A2_FIRST",
-            "LARP_SUBRENDER_BOOST_PRIORITY", "LARP_SUBRENDER_SKIP_YIELD", "LARP_SUBRENDER_DEFER_WAKE",
+            "LARP_SUBRENDER_BOOST_PRIORITY",
             "LARP_LPT_HOIST_DEP", "LARP_LPT_DYNAMIC_POP",
             "LARP_LIGHTING_SPLIT", "LARP_LIGHTING_SPLIT_3WAY", "LARP_LIGHTING_SPLIT_4WAY",
-            "LARP_LIGHTING_3WAY_SYNC", "LARP_LIGHTING_A1_SYNC", "LARP_LIGHTING_BOOST", "LARP_LIGHTING_PROF",
+            "LARP_LIGHTING_3WAY_SYNC", "LARP_LIGHTING_BOOST", "LARP_LIGHTING_PROF",
             "LARP_P11_SPLIT", "LARP_RT_PHASE_BOOST",
             "LARP_SEND_AS_PREPARED", "LARP_SEND_AS_PREPARED_PARTS", "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
-            "LARP_SEND_AS_PREPARED_MAX_INFLIGHT",
-            "LARP_SL_REFLEX_LIMIT", "LARP_SL_REFLEX_MARKERS_OPT", "LARP_SL_REFLEX_SLEEP",
-            "LARP_D3D12_BG_MODE", "LARP_D3D12_DRED", "LARP_REFLEX_WITH_XEFG", "LARP_REFLEX_CPU_SLEEP",
-            "LARP_REFLEX_MIN_QUEUE",
+            "LARP_SWAP_BUFFERS", "LARP_FLIP_REBASE",
+            "LARP_UPLOAD_OVERLAP", "LARP_BUFFER_COPY_UNGATED",
+            "LARP_DEFER_POOL_RESET", "LARP_PLACED_RECLAIM",
+            "LARP_SMALL_CARD_HEADROOM", "LARP_REFLEX_FRAME_LIMIT",
+            "LARP_XMEM_LAZY_COMMIT", "LARP_ALLOCATOR_RETIRE", "LARP_SPARE_IDLE_TRIM",
+            "LARP_DRIVER_CACHE_TRIM_AFTER_STARTUP", "LARP_IA_DEDUP",
+            "LARP_PLACED_UNMAP_EVICT", "LARP_SHADOW_UNMAP_DROP", "LARP_SLAB_REUSE",
+            "LARP_BUFFER_SEQ_ISOLATE", "LARP_MIPS_FAST_EMPTY_DRAIN", "LARP_WCDEMAND_FAST", "LARP_WC_KEEP",
+            "LARP_OPT_RELEASE_HELD", "LARP_OPT_VIEW_MIRROR", "LARP_OPT_FAST_HEAP_TABLES",
+            "LARP_HOST_BOUNDED_REAP", "LARP_RESIDENCY_PRIORITY",
+            "LARP_DSTORAGE_FAST_EMPTY_PROBE", "LARP_DSTORAGE_SKIP_EMPTY_WAKE",
+            "LARP_DSTORAGE_LOW_IO_PRIO", "LARP_DSTORAGE_MIP_NORMAL_PRIO",
+            "LARP_S3_FAST_CLEAR", "LARP_ALLOCATOR_POOL_OPT", "LARP_ALLOCATOR_AFFINE",
+            "LARP_TWIN_SKIP_CLEAN", "LARP_RT_BARRIER_COALESCE", "LARP_LIST_START_DEDUP",
+            "LARP_DLSS_SANITIZE", "LARP_GATHER_BARRIERS", "LARP_BIND_PLAN", "LARP_DESC_BATCH_32",
+            "LARP_CONST_RAW_SRV_CACHE", "LARP_PLACED_WORDS_FAST", "LARP_SUBMIT_AHEAD_WAIT",
+            "LARP_VRAM_TRIM", "LARP_OVERLAY_PAD_CHORD", "LARP_ACHIEVEMENTS",
+            "LARP_RESIDENCY_RECLAIM", "LARP_FIRST_LOAD_HEADROOM_MB",
+            "LARP_INDIRECT_ADAPTIVE_SPLIT", "LARP_SL_REFLEX_MARKERS_OPT", "LARP_SL_REFLEX_SLEEP",
+            "LARP_COALESCE_REPEAT_BARRIERS", "LARP_TWIN_LEDGER", "LARP_XESS_ALLOW_TEARING",
+            "LARP_FRAME_CATCH_UP", "LARP_GEOMETRY_CHUNK_MB", "LARP_MODS_DISABLE_JOB_HOOKS",
+            "LARP_PATCH_INSERTQ", "LARP_TEXTURE_BIAS", "LARP_ANISO_16", "LARP_SAMPLER_ONE_TAP",
+            "LARP_HDR_BRIGHTNESS", "LARP_MODS_KEEP_JOB_HOOKS", "LARP_HELD_RUN_MERGE",
+            "LARP_RECOMP", "LARP_RECOMP_TABLES", "LARP_RECOMP_TUPDATE_OPT", "LARP_RECOMP_LOOKUP",
+            "LARP_TLS_ELIDE", "LARP_TLS_KEEP_INDEX", "LARP_TLS_LEGACY_47118ED",
+            "LARP_PSO_CACHE", "LARP_PSO_CACHE_VERIFY", "LARP_CAS_TO_LOCK_ADD", "LARP_RAGE_REFCOUNT_PATCH",
+            "LARP_RT_COLLECTOR_PREFETCH", "LARP_FAST_SCAN_4D9D9F0", "LARP_FAST_SCAN_4DA9EC0",
+            "LARP_DIV4_PATCH", "LARP_FAST_TANF", "LARP_ANIM_LPT_PRIO", "LARP_STREAM_BIT_TEST_OR",
+            "LARP_RECORD_POOL",
+            "LARP_PARALLEL_HEAP_PASS", "LARP_HEAP_PASS_TRACE_MS", "LARP_DESC_LEND", "LARP_DESC_WAIT_MS",
+            "LARP_DESC_HOLD",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
         for key in [
             "LARP_INPUT_SCRIPT_2", "LARP_DS_UNKNOWN", "LARP_MIP_BIAS", "LARP_SHADER_REPLACE", "LARP_DLSS_INT8",
-            "LARP_MODS_DIR", "LARP_MODS_DIR_ONLY", "LARP_NO_MODS", "LARP_MNK",
+            "LARP_MODS_DIR", "LARP_NO_MODS", "LARP_MNK",
             "LARP_CAPTURE_UNKNOWN", "LARP_CAPTURE_WORLD_UNKNOWN", "LARP_CAPTUREX",
             "LARP_REPLAY_UNKNOWN", "LARP_TABLE_REPLAY_UNKNOWN",
             "LARP_FSR_PATH_EXTRA",
             "LARP_MIXER_CADENCE_UNKNOWN", "LARP_PIPELINE_RECOVERY_UNKNOWN",
-            "LARP_UW_MAP_UNKNOWN", "LARP_FG_SPIN_US_EXTRA", "LARP_FRAME_RATE_UNKNOWN", "LARP_FRAME_PACING_UNKNOWN", "LARP_MEM_LOG_UNKNOWN",
+            "LARP_FRAME_RATE_UNKNOWN", "LARP_MEM_LOG_UNKNOWN",
             "LARP_SEND_AS_PREPARED_UNKNOWN",
+            "LARP_SWAP_BUFFERS_UNKNOWN", "LARP_FLIP_REBASE_UNKNOWN",
+            "LARP_XMEM_LAZY_COMMIT_UNKNOWN", "LARP_ALLOCATOR_RETIRE_UNKNOWN",
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
+            "LARP_SHADER_REPLACE_SKIP", crate::pipeline::PROMOTED_CBV_BOUNDS_ENV, "LARP_MESH_TRIM",
+            "LARP_SHADER_REPLACE_SKIP", "LARP_STEADY_SHADOW_EDGES", crate::pipeline::PROMOTED_CBV_BOUNDS_ENV,
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
         }
     }
 
     #[test]
-    fn runtime_switches_preserve_blob_and_manifest_identity() {
-        let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for key in [
-            "LARP_CACHE_GC", "LARP_CACHE_GC_GRACE_DAYS",
-            "LARP_D3D12_DRED",
-            "LARP_MESH_DRAIN",
-            "LARP_THROTTLE_NV_COMPILER",
-            "LARP_TEXEVENTS_DEFER_BLOCKED",
-            "LARP_TEXEVENTS_WAIT_LOG",
-            "LARP_DSTORAGE_WORKERS", "LARP_INFLATE",
-            "LARP_DSTORAGE_BARRIER_PRIO", "LARP_DSTORAGE_LAND_PROTECT",
-            "LARP_DSTORAGE_TOPOLOGY_V2",
-            "LARP_DSTORAGE_ZLIB_ROTATE",
-            "LARP_FRAME_BATCH_POOL",
-            "LARP_FRAME_BATCH_RECOVERY",
-            "LARP_SMALLPOOL_SCALE",
-            "LARP_ESC_EXIT",
-            "LARP_SNAPSHOT_WIPE", "LARP_SNAPSHOT_SCATTER",
-            "LARP_INSTANCE_LIST_GUARD", "LARP_WINDOW_FENCE", "LARP_RECORD_POOL", "LARP_NR_DIRECT_LEGACY",
-            "LARP_LIGHTING_SPLIT", "LARP_P11_SPLIT", "LARP_FRAME_CATCH_UP", "LARP_PSO_FIRST_BIND_LOCK",
-            "LARP_PANEL_POSITION", "LARP_MENU_SCALE", "LARP_OVERLAY_OPACITY",
-            "LARP_FRAME_PACING", "LARP_PSO_ACTIVITY",
-            "LARP_FRAME_WAITABLE_TIMER",
-            "LARP_FRAME_FLIP_CAP_ONLY",
-            "LARP_SAFECOPY_COMPACT",
-            "LARP_DESCRIPTOR_SINGLE_PASS",
-            "LARP_DESC_READ_YIELD",
-            "LARP_TRANSIENT_SKIP_RETIRED",
-            "LARP_DESCRIPTOR_COARSE_STRIPES",
-            "LARP_TRANSIENT_KEEP_ON_STREAM",
-            "LARP_STAND_PREFETCH",
-            "LARP_PROMOTED_CONTENT_REPLAY",
-            "LARP_SUBRENDER_WAVE_BOOST",
-            "LARP_SUBRENDER_TARGETED_WAKE",
-            "LARP_SUBRENDER_LATE_PRODUCER",
-            "LARP_SL_FLIP_METERING",
-            "LARP_MFG_UNLOCKER_FORCE",
-            "LARP_OCCLUSION_AVX512",
-            "LARP_PSO_CACHE",
-            "LARP_PSO_CACHE_VERIFY",
-            "LARP_CAS_TO_LOCK_ADD",
-            "LARP_DIV4_PATCH",
-            "LARP_FAST_TANF",
-            "LARP_FAST_SCAN_4DA9EC0",
-            "LARP_FAST_SCAN_4D9D9F0",
-            "LARP_RT_COLLECTOR_PREFETCH",
-            "LARP_TUPDATE_HLE",
-            "LARP_JOIN_WAKE",
-            "LARP_JOIN_WAKE_LEAN",
-            "LARP_JOIN_WAKE_MS",
-            "LARP_JOINWAKE_5DF640",
-            "LARP_MAIN_PRIO",
-            "LARP_WIDE_SMALL",
-            "LARP_HAIR_SUN_SHADOW",
-            "LARP_HIRES_SLEEP",
-            "LARP_CARD_RESERVE",
-            "LARP_LOADED_DEDUP",
-            "LARP_STREAM_OUTPUT_DETAIL",
-        ] {
-            assert!(RUNTIME_ONLY.contains(&key), "{key}");
-            for spelling in [key.to_owned(), key.replace("LARP_", "Larp_")] {
-                assert!(!affects_blobs(OsStr::new(&spelling)));
-                assert!(affects_blobs(OsStr::new(&format!("{spelling}_EXTRA"))));
-                for value in ["0", "off", "false", "no", "1"] {
-                    let mut changed = base.clone();
-                    changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
-                    assert_eq!(base.identity(), changed.identity());
-                    assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
-                }
-            }
-        }
-        assert!(affects_blobs(OsStr::new("LARP_MFG_UNLOCKER")));
-    }
-
-    #[test]
-    fn list_scheduling_switches_preserve_blob_and_manifest_identity() {
-        let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for key in [
-            "LARP_THIN_CAP_16T",
-            "LARP_STREAM_SCORE",
-            "LARP_DSTORAGE_SHIELD",
-            "LARP_STREAM_POLL_PRIORITY",
-            "LARP_STREAM_POLL_YIELD",
-            "LARP_STREAM_SPEED_RULE",
-            "LARP_THIN_ADAPTIVE_SHED",
-            "LARP_THIN_TAIL_BOOST",
-            "LARP_THIN_PRIORITY_HOLD", "LARP_THIN_SPIN_US", "LARP_THIN_BACKGROUND_MAX",
-            "LARP_THIN_BACKGROUND_PHASE", "LARP_THIN_EARLY_LARGE", "LARP_SUBMIT_AHEAD_TRANSLATE",
-        ] {
-            assert!(RUNTIME_ONLY.contains(&key));
-            assert!(!affects_blobs(OsStr::new(key)));
-            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
-            for value in ["0", "off", "false", "no", "1", "4", "50", "title", "soft", "force"] {
-                let mut changed = base.clone();
-                changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
-                assert_eq!(base.identity(), changed.identity());
-                assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
-            }
-        }
-    }
-
-    #[test]
-    fn nonrt_vram_switches_preserve_blob_and_manifest_identity() {
-        let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for key in [
-            "LARP_PLACE_MOVE", "LARP_COPY_ADMIT_RESERVE_MB", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_COPY_SLAB_REUSE",
-            "LARP_BIND_SPARE_TRIM", "LARP_IDLE_INDIRECT_CAP_MB",
-            "LARP_ASYNC_CLOSE", "LARP_CBV_SCRATCH_REUSE", "LARP_SECONDARY_MIP_BIAS", "LARP_ANISO_16", "LARP_FULL_REFLECTIONS",
-        ] {
-            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
-            for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
-                assert!(!affects_blobs(OsStr::new(&spelling)));
-                for value in ["0", "1", "auto", "dry", "16", "768", "sharp", "soft", "off"] {
-                    let mut changed = base.clone();
-                    changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
-                    assert_eq!(base.identity(), changed.identity());
-                    assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn rt_memory_settings_preserve_blob_and_manifest_identity() {
-        let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for key in [
-            "LARP_RT_COMPACT_PREBUILT", "LARP_RT_COMPACT_MOST", "LARP_RT_SLAB_HEAPS", "LARP_RT_FULL_TLAS",
-            "LARP_RT_ORDER_POSITION_COPIES", "LARP_RT_MAX_BATCH", "LARP_RT_STAGE_POST_BUILD",
-        ] {
-            assert!(!affects_blobs(OsStr::new(key)));
-            for value in ["0", "1", "256"] {
-                let mut changed = base.clone();
-                changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
-                assert_eq!(base.identity(), changed.identity());
-                assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
-            }
-        }
-    }
-
-    /// The same copies on one queue or the other (`all` included), and
-    /// whether the host's copy queue is taken to run beside its graphics
-    /// queue: neither changes a shader or a pipeline.
-    #[test]
-    fn prelude_uploads_switch_preserves_blob_and_manifest_identity() {
-        let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for (key, values) in
-            [("LARP_PRELUDE_UPLOADS", ["0", "1", "off", "on", "all"]), ("LARP_COPY_QUEUE_PARALLEL", ["0", "1", "", "x", "all"])]
-        {
-            assert!(RUNTIME_ONLY.contains(&key), "{key}");
-            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))), "{key}");
-            for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
-                assert!(!affects_blobs(OsStr::new(&spelling)), "{spelling}");
-                for value in values {
-                    let mut changed = base.clone();
-                    changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
-                    assert_eq!(base.identity(), changed.identity(), "{spelling}={value}");
-                    assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
-                }
-            }
-        }
-    }
-
-    /// Title recordings that share host lists record the same commands with the
-    /// same shaders and pipelines: the switch and its sizes leave every blob's
-    /// name and the manifest's identity alone, so turning it on or off is no
-    /// cold start.
-    #[test]
-    fn carrier_switches_preserve_blob_and_manifest_identity() {
-        let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for (key, values) in [
-            ("LARP_CARRIERS", ["0", "1", "off", "on"]),
-            ("LARP_CARRIER_SMALL_WORDS", ["0", "256", "384", "512"]),
-            ("LARP_CARRIER_MAX_WORDS", ["384", "4096", "8192", "65536"]),
-            ("LARP_CARRIER_MAX_SEGMENTS", ["1", "8", "32", "64"]),
-            ("LARP_CARRIER_RUN_WORDS", ["1", "768", "1536", "4096"]),
-        ] {
-            assert!(RUNTIME_ONLY.contains(&key), "{key}");
-            // (Only the names listed: another that begins the same is not excused.)
-            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))), "{key}");
-            for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
-                assert!(!affects_blobs(OsStr::new(&spelling)), "{spelling}");
-                for value in values {
-                    let mut changed = base.clone();
-                    changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
-                    assert_eq!(base.identity(), changed.identity(), "{spelling}={value}");
-                    assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn heap_direct_sharded_switch_preserves_blob_and_manifest_identity() {
-        let key = "LARP_HEAP_DIRECT_SHARDED";
-        assert!(RUNTIME_ONLY.contains(&key));
-        assert!(!affects_blobs(OsStr::new(key)));
-        assert!(affects_blobs(OsStr::new("LARP_HEAP_DIRECT_SHARDED_EXTRA")));
-        let base = parts();
-        for value in ["0", "1", "off"] {
-            let mut changed = base.clone();
-            changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
-            assert_eq!(base.identity(), changed.identity());
-        }
-    }
-
-    /// Which thread copies title bytes when, and whether a cache write-back
-    /// runs: the same bytes reach the same buffers, and no shader or
-    /// pipeline follows from any of them.
-    #[test]
-    fn title_copy_switches_preserve_blob_and_manifest_identity() {
-        let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for key in
-            ["LARP_SKIP_TITLE_CLWB", "LARP_UNLOCK_COPY_OFFLOCK", "LARP_UNLOCK_SKIP_UNCHANGED", "LARP_PIECES_READ_IN_PLACE"]
-        {
-            assert!(RUNTIME_ONLY.contains(&key), "{key}");
-            // (Only the names listed: another that begins the same is not excused.)
-            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))), "{key}");
-            for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
-                assert!(!affects_blobs(OsStr::new(&spelling)), "{spelling}");
-                for value in ["0", "1", "off", "on", ""] {
-                    let mut changed = base.clone();
-                    changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
-                    assert_eq!(base.identity(), changed.identity(), "{spelling}={value}");
-                    assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn stream_keep_commit_switch_preserves_blob_and_manifest_identity() {
-        let key = "LARP_STREAM_KEEP_COMMIT";
-        let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        assert!(RUNTIME_ONLY.contains(&key));
-        assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
-        for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
-            assert!(!affects_blobs(OsStr::new(&spelling)), "{spelling}");
-            for value in ["0", "1", "off"] {
-                let mut changed = base.clone();
-                changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
-                assert_eq!(base.identity(), changed.identity(), "{spelling}={value}");
-                assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
-            }
-        }
-    }
-
-    #[test]
-    fn view_age_and_rtas_copy_barrier_preserve_the_warm_manifest() {
-        for name in ["LARP_VIEW_AGE", "LARP_RTAS_COPY_BARRIER"] {
-            assert!(RUNTIME_ONLY.contains(&name));
-            assert!(!affects_blobs(OsStr::new(name)));
-        }
-    }
-
-    #[test]
-    fn swap_chain_submission_rt_and_turn_switches_preserve_the_warm_manifest() {
-        let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for key in ["LARP_SL_BUFFERS", "LARP_COALESCE_SENDS", "LARP_DROP_UNBUILT_RT", "LARP_TURN_LIMIT"] {
-            assert!(RUNTIME_ONLY.contains(&key), "{key}");
-            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))), "{key}_EXTRA");
-            for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
-                assert!(!affects_blobs(OsStr::new(&spelling)), "{spelling}");
-                for value in ["0", "1", "3", "off"] {
-                    let mut changed = base.clone();
-                    changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
-                    assert_eq!(base.identity(), changed.identity(), "{spelling}={value}");
-                    assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn worker_counts_preserve_the_warm_manifest() {
-        // A warm start adds workers unless one of the first three asks for a
-        // count. Asking must not itself make the next start a cold one.
-        for name in [
-            "LARP_PIPELINE_WORKERS", "LARP_PRELOAD_THREADS", "LARP_PRELOAD_CPU",
-            "LARP_IN_WORLD_PIPELINE_WORKERS", "LARP_PIPELINE_RECOVERY",
-        ] {
-            assert!(!affects_blobs(OsStr::new(name)), "{name}");
-        }
-    }
-
-    #[test]
-    fn inline_compute_only_changes_warm_identity_when_enabled() {
-        for name in ["LARP_INLINE_COMPUTE_V2", "LARP_INLINE_GRAPHICS_BIND"] {
-            let env = |v: &str| blob_env([(OsString::from(name), OsString::from(v))].into_iter());
-            assert!(env("0").is_empty() && env("off").is_empty());
-            assert_eq!(env("1").len(), 1);
-        }
-        let env = |v: &str| blob_env([(OsString::from("LARP_INLINE_COMPUTE_BIND"), OsString::from(v))].into_iter());
-        assert!(env("0").is_empty());
-        assert!(env("off").is_empty());
-        assert_ne!(env("1"), env("0"));
-        assert!(!RUNTIME_ONLY.contains(&"LARP_INLINE_COMPUTE_BIND"));
-    }
-
-    #[test]
     fn runtime_knobs_never_name_a_description_input() {
-        let inputs = larp_shader::SWITCHES
-            .iter()
-            .chain(larp_shader::emit::key::LATER_SWITCHES)
-            .copied()
-            .filter(|&name| name != "LARP_AMD_FAST_FP")
-            .chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
+        let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
         }
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
+        }
+    }
+
+    #[test]
+    fn runtime_only_switches_are_listed_once() {
+        let mut seen = std::collections::HashSet::new();
+        for knob in RUNTIME_ONLY {
+            assert!(seen.insert(*knob), "{knob} is listed twice");
+        }
+        for knob in [
+            "LARP_BUFFER_SEQ_ISOLATE", "LARP_MIPS_FAST_EMPTY_DRAIN", "LARP_WCDEMAND_FAST", "LARP_WC_KEEP",
+            "LARP_OPT_RELEASE_HELD", "LARP_OPT_VIEW_MIRROR", "LARP_OPT_FAST_HEAP_TABLES",
+            "LARP_HOST_BOUNDED_REAP", "LARP_RESIDENCY_PRIORITY",
+            "LARP_DSTORAGE_FAST_EMPTY_PROBE", "LARP_DSTORAGE_SKIP_EMPTY_WAKE",
+            "LARP_DSTORAGE_LOW_IO_PRIO", "LARP_DSTORAGE_MIP_NORMAL_PRIO",
+            "LARP_S3_FAST_CLEAR", "LARP_ALLOCATOR_POOL_OPT", "LARP_ALLOCATOR_AFFINE",
+            "LARP_TWIN_SKIP_CLEAN", "LARP_RT_BARRIER_COALESCE", "LARP_LIST_START_DEDUP",
+            "LARP_DLSS_SANITIZE", "LARP_GATHER_BARRIERS", "LARP_BIND_PLAN", "LARP_DESC_BATCH_32",
+            "LARP_CONST_RAW_SRV_CACHE", "LARP_PLACED_WORDS_FAST", "LARP_SUBMIT_AHEAD_WAIT",
+            "LARP_VRAM_TRIM", "LARP_OVERLAY_PAD_CHORD", "LARP_ACHIEVEMENTS",
+            "LARP_RESIDENCY_RECLAIM", "LARP_FIRST_LOAD_HEADROOM_MB",
+            "LARP_INDIRECT_ADAPTIVE_SPLIT", "LARP_SL_REFLEX_MARKERS_OPT", "LARP_SL_REFLEX_SLEEP",
+            "LARP_COALESCE_REPEAT_BARRIERS", "LARP_TWIN_LEDGER", "LARP_XESS_ALLOW_TEARING",
+            "LARP_FRAME_CATCH_UP", "LARP_GEOMETRY_CHUNK_MB", "LARP_MODS_DISABLE_JOB_HOOKS",
+            "LARP_PATCH_INSERTQ", "LARP_CORES", "LARP_TEXTURE_BIAS", "LARP_ANISO_16", "LARP_SAMPLER_ONE_TAP",
+            "LARP_HDR_BRIGHTNESS", "LARP_MODS_KEEP_JOB_HOOKS", "LARP_HELD_RUN_MERGE",
+            "LARP_RECOMP", "LARP_TLS_ELIDE", "LARP_TLS_KEEP_INDEX", "LARP_TLS_LEGACY_47118ED",
+            "LARP_PSO_CACHE", "LARP_RECORD_POOL", "LARP_STREAM_BIT_TEST_OR",
+            "LARP_COLD_PSO_EVICT", "LARP_COLD_PSO_AFTER_S", "LARP_THIN_WAIT_HELP",
+            "LARP_SHORT_SLEEP_HIRES", "LARP_DS_SPEAKER", "LARP_CS_SPIN_FLOOR", "LARP_WAIT_SPIN_US",
+            "LARP_AUDIO_PACER_HIRES", "LARP_JOB_FUTEX", "LARP_TTAS_SPINFIX", "LARP_JOIN_WAKE",
+            "LARP_JOINWAKE_5DF640", "LARP_PHASE_AWARE_SPIN", "LARP_SYSDEP_LINKED_RECHECK",
+            "LARP_PARALLEL_HEAP_PASS", "LARP_HEAP_PASS_TRACE_MS", "LARP_DESC_LEND", "LARP_DESC_WAIT_MS",
+            "LARP_DESC_HOLD",
+        ] {
+            assert!(RUNTIME_ONLY.contains(&knob), "{knob} must be runtime-only");
         }
     }
 
@@ -2150,16 +2126,5 @@ mod tests {
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
-    }
-
-    #[test]
-    fn pipeline_abi_hash_is_32_nonzero_bytes() {
-        let hex = env!("BOBA_PIPELINE_ABI_HASH");
-        assert_eq!(hex.len(), 64);
-        assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-        let bytes = exe_hash().expect("compile-time pipeline ABI hash");
-        assert_ne!(bytes, [0u8; 32]);
-        let roundtrip: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(roundtrip, hex);
     }
 }
