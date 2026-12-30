@@ -448,7 +448,7 @@ pub fn install(
     });
     if is_new && needs_loader {
         report.notes.push(
-            "Its scripts or plugins need a mod loader that reads them from beside tequila.exe."
+            "Its scripts or plugins need a mod loader that reads them from beside boba.exe."
                 .to_owned(),
         );
     }

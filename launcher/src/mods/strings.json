@@ -24,7 +24,7 @@
   "envOffTitle": "LARP_NO_MODS=1 is set.",
   "envOffText": "No mod loads until you remove that environment variable and restart the launcher.",
   "readOnlyTitle": "Read only.",
-  "readOnlyText": "tequila.exe is inside the game folder, where Tequila never writes. Move tequila.exe out of it to manage mods here.",
+  "readOnlyText": "boba.exe is inside the game folder, where BOBA never writes. Move boba.exe out of it to manage mods here.",
 
   "cancel": "Cancel",
 
@@ -55,7 +55,7 @@
   "unreadable": "This file could not be read. Another program may be using it.",
   "duplicate": "Another copy of this mod is in the disabled folder. Remove one of them.",
   "missingDlls": "May not load: needs {0}.",
-  "needsVise": "Will not load: needs VISE, which Tequila does not include.",
+  "needsVise": "Will not load: needs VISE, which BOBA does not include.",
   "needsVcRuntime": "May not load: install the Microsoft Visual C++ Redistributable (x64).",
 
   "added": "Added {0}. Changes apply the next time the game starts.",
