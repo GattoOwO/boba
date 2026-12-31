@@ -779,7 +779,7 @@ fn look(told: &Told, w: &Wanted, now: u64) -> Result<Found, Missing> {
     if since > FRESH {
         return Err(Missing { why: "the engine draws no surfaces".into(), since: Some(since) });
     }
-    let [a, b, c] = surfaces.textures.each_ref().map(Weak::upgrade);
+    let [a, b, c] = surfaces.textures.each_ref().map(Tex::still);
     let textures = a.zip(b).zip(c).map(|((a, b), c)| [a, b, c]).ok_or("the engine's surfaces are gone")?;
     let view = camera(told, w, now);
     if view.is_none() {

@@ -410,6 +410,8 @@ pub(crate) struct Tex {
     used: AtomicU64,
     /// The last active world-play frame something used it.
     play_used: AtomicU64,
+    /// The engine let it go: it goes [`FRAMES`] later ([`Tex::still`]).
+    let_go: AtomicBool,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -492,6 +494,12 @@ fn twin_format(format: u32, plane: u32) -> u32 {
 }
 
 impl Tex {
+    /// One that was remembered from a frame before, for a list that is recorded now. `None`: it is gone, or the engine let it go. Such a one is there
+    /// for [`FRAMES`] more, which the lists begun before need; one begun with it now may reach the card after that.
+    pub(super) fn still(of: &Weak<Tex>) -> Option<Arc<Tex>> {
+        of.upgrade().filter(|t| !t.let_go.load(Relaxed))
+    }
+
     pub(crate) fn depth(&self) -> bool {
         self.flags & DEPTH != 0
     }
@@ -1638,6 +1646,7 @@ impl Textures {
             rests: false,
             used: AtomicU64::new(0),
             play_used: AtomicU64::new(self.play_frame.load(Relaxed)),
+            let_go: AtomicBool::new(false),
         };
         self.name(&tex, std::iter::once(&tex.resource));
         if let Some(twins) = tex.twins() {
@@ -2270,6 +2279,7 @@ impl Textures {
     }
 
     fn retire(&self, t: Arc<Tex>) {
+        t.let_go.store(true, Relaxed);
         if let Some(p) = &t.in_place {
             // (Nobody reads it there any more, and by the frame's end the memory may be somebody else's.)
             self.wrote.lock().unwrap_or_else(|e| e.into_inner()).retain(|o| o.id != t.id);

@@ -703,7 +703,7 @@ impl State {
         let out = Out { loose: dlss && chain.streamline.is_some() && through::unsynced(), ..chain.out() };
         tickhold::synced_to(if chain.intel.is_some() || out.loose { None } else { refresh::waited(chain.window) });
         let began = Instant::now();
-        let paced = self.generated.on() || chain.intel.is_some() || makes;
+        let paced = paces_itself(self.generated.on(), chain.intel.is_some(), makes, dlss, chain.streamline.is_some());
         let (done, mut more) = match &mut chain.intel {
             Some(intel) => intel.proxy.presenting(|| out.present(paced, false)),
             None => (out.present(paced, false), 0),
@@ -2161,6 +2161,28 @@ fn borderless_frame_generation_keeps_picture_dimensions() {
     assert_eq!(present_canvas(picture, meant, inside, false), Canvas::of(meant, inside));
 }
 
+/// Whether a present is left to whoever paces the generated pictures, without [`refresh::wait`] before it. While DLSS's are asked for through Streamline's
+/// buffers that is also so of a frame shown alone: a wait on the screen's refreshes before such a present made runs of frames of 50 ms and more.
+fn paces_itself(ours: bool, intels: bool, makes: bool, dlss: bool, streamlines: bool) -> bool {
+    ours || intels || makes || dlss && streamlines
+}
+
 #[cfg(test)]
 #[path = "screen_tests.rs"]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod streamline_wait_tests {
+    use super::paces_itself;
+
+    #[test]
+    fn a_frame_shown_alone_through_streamline_waits_for_no_refresh_while_dlss_is_asked_for() {
+        assert!(paces_itself(false, false, false, true, true));
+        assert!(!paces_itself(false, false, false, false, true));
+        assert!(!paces_itself(false, false, false, true, false));
+        assert!(!paces_itself(false, false, false, false, false));
+        assert!(paces_itself(true, false, false, false, false));
+        assert!(paces_itself(false, true, false, false, false));
+        assert!(paces_itself(false, false, true, true, true));
+    }
+}
